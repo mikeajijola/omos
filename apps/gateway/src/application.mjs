@@ -18,8 +18,10 @@ import { sha } from "./compiler.mjs";
 import { scheduleBridge } from "./schedule-bridge.mjs";
 import { WorkspaceProfile } from "./local-profile.mjs";
 import {
+  formatWorkTitle,
   resolveWorkStatus,
   resolveWorkSteps,
+  sanitizeWorkObjective,
   shouldBypassWorkCache,
 } from "./gateway/work-status.mjs";
 import { handlePersonalDocumentsRequest } from "./gateway/personal-documents.mjs";
@@ -120,6 +122,9 @@ export async function createApplication({
   token = null,
   createClient = null,
   repoDir = null,
+  maxBranchRunners = undefined,
+  idleTimeoutMs = undefined,
+  busyRetryDelayMs = null,
 }) {
   // The browser UI is one channel adapter in front of the shared gateway. All
   // native services come from it so every channel sees the same conversations.
@@ -132,6 +137,9 @@ export async function createApplication({
     token: token || env.OMOS_GATEWAY_TOKEN || null,
     publicOrigin,
     createClient,
+    maxBranchRunners,
+    idleTimeoutMs,
+    busyRetryDelayMs,
   });
   const { native, sessions, background } = gateway;
   const profile = new WorkspaceProfile(
@@ -280,8 +288,12 @@ export async function createApplication({
         bucket.inFlight = null;
       }
     },
-    async get(action, { fresh = false } = {}) {
-      const bucket = this._bucket(action);
+    async get(action, { fresh = false, actorId = null } = {}) {
+      const useActorIsolation = Boolean(
+        actorId && native?.hasIsolatedActorRuntime?.(actorId),
+      );
+      const bucketKey = useActorIsolation ? `${action}::${actorId}` : action;
+      const bucket = this._bucket(bucketKey);
       const now = Date.now();
       if (!fresh && this.ttlMs > 0 && bucket.value && now < bucket.expiresAt) {
         return bucket.value;
@@ -291,7 +303,11 @@ export async function createApplication({
       }
       const version = bucket.version;
       const promise = native
-        .request("snapshot", { action })
+        .request(
+          "snapshot",
+          { action },
+          useActorIsolation ? { actorId } : {},
+        )
         .then((result) => {
           if (this.ttlMs > 0 && bucket.version === version) {
             bucket.value = result;
@@ -1828,7 +1844,9 @@ async function routeBridge({
   }
   if (method === "GET" && pathname === "/api/chat") {
     const id = url.searchParams.get("conversationId");
-    const turn = await sessions.restoreTurn(id);
+    const turn = await sessions.restoreTurn(id, {
+      actorId: requestActor.actorId,
+    });
     if (turn) {
       const saved = await sessions.read(id, { actorId: requestActor.actorId });
       res.writeHead(200, {
@@ -1954,10 +1972,21 @@ async function routeBridge({
       } else {
         const version = scopeCache?.version ?? 0;
         const compute = (async () => {
+          const scopedActorId = isScoped ? requestActor.actorId : null;
+          const useActorIsolation = Boolean(
+            scopedActorId && native?.hasIsolatedActorRuntime?.(scopedActorId),
+          );
           const [state, allSessions] = await Promise.all([
             nativeSnapshotCache
-              ? nativeSnapshotCache.get("fossil.status", { fresh })
-              : native.request("snapshot", { action: "fossil.status" }),
+              ? nativeSnapshotCache.get("fossil.status", {
+                  fresh,
+                  actorId: scopedActorId,
+                })
+              : native.request(
+                  "snapshot",
+                  { action: "fossil.status" },
+                  useActorIsolation ? { actorId: scopedActorId } : {},
+                ),
             sessions.list(
               isScoped
                 ? { actorId: requestActor.actorId, fresh }
@@ -1976,13 +2005,18 @@ async function routeBridge({
             task?.shared === true ||
             task?.definition?.visibility === "company" ||
             task?.definition?.shared === true;
-          const visibleTasks = isScoped
-            ? (state.tasks || []).filter(
-                (task) =>
-                  Boolean(sessionFor(task.session)) ||
-                  isSharedCompanyTask(task),
-              )
-            : state.tasks || [];
+          // When the actor has a dedicated isolated personal.fossil runtime,
+          // every task in `state.tasks` already belongs exclusively to that
+          // actor. Otherwise (legacy shared fossil), strictly filter by owned
+          // sessions or explicit company-visibility tasks.
+          const visibleTasks =
+            isScoped && !useActorIsolation
+              ? (state.tasks || []).filter(
+                  (task) =>
+                    Boolean(sessionFor(task.session)) ||
+                    isSharedCompanyTask(task),
+                )
+              : state.tasks || [];
           const files = state.files || [];
           const evidenceIndex = buildEvidenceIndex(files);
           const taskEvidenceMap = new Map();
@@ -1990,7 +2024,7 @@ async function routeBridge({
           for (const task of visibleTasks) {
             const evidencePaths = collectTaskEvidence(task, evidenceIndex);
             taskEvidenceMap.set(task.id, evidencePaths);
-            if (isScoped) {
+            if (isScoped && !useActorIsolation) {
               for (const ep of evidencePaths) {
                 ownedDeliverablePaths.add(ep);
               }
@@ -1999,12 +2033,14 @@ async function routeBridge({
           const isSharedDeliverable = (file) =>
             file.startsWith("documents/shared/") ||
             file.startsWith("artifacts/shared/");
-          const artifactFiles = isScoped
-            ? evidenceIndex.deliverables.filter(
-                (file) =>
-                  ownedDeliverablePaths.has(file) || isSharedDeliverable(file),
-              )
-            : evidenceIndex.deliverables;
+          const artifactFiles =
+            isScoped && !useActorIsolation
+              ? evidenceIndex.deliverables.filter(
+                  (file) =>
+                    ownedDeliverablePaths.has(file) ||
+                    isSharedDeliverable(file),
+                )
+              : evidenceIndex.deliverables;
           const artifactIdByPath = new Map(
             artifactFiles.map((file) => [
               file,
@@ -2029,17 +2065,24 @@ async function routeBridge({
               liveSession,
               liveChecked: true,
             });
+            const rawObjective = String(task?.definition?.objective || "");
+            const cleanObjective =
+              sanitizeWorkObjective(rawObjective) || rawObjective.trim();
+            const cleanTitle =
+              formatWorkTitle(rawObjective, 140) ||
+              rawObjective.slice(0, 140) ||
+              "Workspace task";
             return {
               id: task.id,
               kind: "work",
               source: "omos",
-              title: task.definition.objective.slice(0, 140),
+              title: cleanTitle,
               createdAt: new Date(
                 task.created_at_ms || Date.now(),
               ).toISOString(),
               metadata: {},
               content: {
-                intent: task.definition.objective,
+                intent: cleanObjective,
                 contractVersion: task.definition.version,
                 schedulable:
                   !task.parent_task_id &&
@@ -2107,9 +2150,23 @@ async function routeBridge({
     (pathname === "/api/native/definition" ||
       pathname === "/api/native/records")
   ) {
+    const scopedActorId =
+      requestActor.isScopedEmployee && requestActor.actorId
+        ? requestActor.actorId
+        : null;
+    const actorRpcOpts =
+      scopedActorId && native?.hasIsolatedActorRuntime?.(scopedActorId)
+        ? { actorId: scopedActorId }
+        : {};
     const definition = nativeSnapshotCache
-      ? await nativeSnapshotCache.get("fossil.definition")
-      : await native.request("snapshot", { action: "fossil.definition" });
+      ? await nativeSnapshotCache.get("fossil.definition", {
+          actorId: scopedActorId,
+        })
+      : await native.request(
+          "snapshot",
+          { action: "fossil.definition" },
+          actorRpcOpts,
+        );
     if (pathname.endsWith("/definition"))
       return send(res, 200, {
         workspace: definition.workspace_id,
@@ -2129,15 +2186,19 @@ async function routeBridge({
     return send(
       res,
       200,
-      await native.request("workspace", {
-        version: "omos.workspace-api/v1",
-        workspace: definition.workspace_id,
-        definition_hash: definition.model_data.basis.definition_hash,
-        revision,
-        action: "query",
-        entity,
-        offset,
-      }),
+      await native.request(
+        "workspace",
+        {
+          version: "omos.workspace-api/v1",
+          workspace: definition.workspace_id,
+          definition_hash: definition.model_data.basis.definition_hash,
+          revision,
+          action: "query",
+          entity,
+          offset,
+        },
+        actorRpcOpts,
+      ),
     );
   }
   if (method === "GET" && pathname === "/api/native/content") {
@@ -2175,27 +2236,59 @@ async function routeBridge({
       );
       return send(res, 200, personalFile);
     }
+    const scopedActorId =
+      requestActor.isScopedEmployee && requestActor.actorId
+        ? requestActor.actorId
+        : null;
+    const actorRpcOpts =
+      scopedActorId && native?.hasIsolatedActorRuntime?.(scopedActorId)
+        ? { actorId: scopedActorId }
+        : {};
     const definition = nativeSnapshotCache
-      ? await nativeSnapshotCache.get("fossil.definition")
-      : await native.request("snapshot", { action: "fossil.definition" });
+      ? await nativeSnapshotCache.get("fossil.definition", {
+          actorId: scopedActorId,
+        })
+      : await native.request(
+          "snapshot",
+          { action: "fossil.definition" },
+          actorRpcOpts,
+        );
     const revision =
       url.searchParams.get("revision") || definition.trunk_revision;
-    const reply = await native.request("workspace", {
-      version: "omos.workspace-api/v1",
-      workspace: definition.workspace_id,
-      definition_hash: definition.model_data.basis.definition_hash,
-      revision,
-      action: "read",
-      path: selected,
-      offset,
-      limit: 16384,
-    });
+    const reply = await native.request(
+      "workspace",
+      {
+        version: "omos.workspace-api/v1",
+        workspace: definition.workspace_id,
+        definition_hash: definition.model_data.basis.definition_hash,
+        revision,
+        action: "read",
+        path: selected,
+        offset,
+        limit: 16384,
+      },
+      actorRpcOpts,
+    );
     return send(res, 200, { revision, ...reply.data });
   }
   if (method === "GET" && pathname === "/api/native/context") {
+    const scopedActorId =
+      requestActor.isScopedEmployee && requestActor.actorId
+        ? requestActor.actorId
+        : null;
+    const actorRpcOpts =
+      scopedActorId && native?.hasIsolatedActorRuntime?.(scopedActorId)
+        ? { actorId: scopedActorId }
+        : {};
     const state = nativeSnapshotCache
-      ? await nativeSnapshotCache.get("fossil.status")
-      : await native.request("snapshot", { action: "fossil.status" });
+      ? await nativeSnapshotCache.get("fossil.status", {
+          actorId: scopedActorId,
+        })
+      : await native.request(
+          "snapshot",
+          { action: "fossil.status" },
+          actorRpcOpts,
+        );
     const files = state.files || [];
     const memory =
       requestActor.isScopedEmployee && requestActor.actorId

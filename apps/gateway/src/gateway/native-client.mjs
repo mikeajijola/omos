@@ -3,9 +3,15 @@ import { EventEmitter } from "node:events";
 import { createInterface } from "node:readline";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { tailUtf8 } from "./strings.mjs";
 import { normalizeTrustTier } from "./thread-repo.mjs";
+import {
+  ensureActorNativeHome,
+  isScopedActorId,
+  resolveActorHomePaths,
+} from "./actor-workspace.mjs";
 
 export const CONTROL_PLANE_SECRET_ENV_KEYS = Object.freeze([
   "OMOS_GATEWAY_TOKEN",
@@ -252,11 +258,16 @@ export class NativeClient extends EventEmitter {
 }
 
 // Lightweight Native Host Pool:
-// - Keeps 1 warm primary NativeClient dedicated to `main` trunk turns and
-//   fast read/background RPCs so `main` never blocks behind heavy stream turns.
-// - Lazily spawns/reuses up to `maxBranchRunners` (default 4, configurable via
-//   OMOS_MAX_BRANCH_RUNNERS) for concurrent `stream/<slug>` branch turns,
-//   tearing down idle branch runners after `idleTimeoutMs` (default 5 min).
+// - Keeps 1 warm primary NativeClient dedicated to unscoped `local-owner` main
+//   trunk turns and shared read/background RPCs.
+// - Lazily spawns/reuses up to `maxBranchRunners` (default 12, configurable via
+//   OMOS_MAX_BRANCH_RUNNERS) for:
+//     * Scoped fleet employees (each running with isolated HOME under
+//       `<baseHome>/actors/<actorId>/` and dedicated `personal.fossil`),
+//     * Cross-channel concurrency for the SAME person (Web + Telegram + WhatsApp
+//       running simultaneously without TurnInProgress),
+//     * Concurrent `stream/<slug>` branch turns and non-private trust tiers,
+//   tearing down idle pooled runners after `idleTimeoutMs` (default 5 min).
 export class NativePool extends EventEmitter {
   constructor({
     binary,
@@ -265,34 +276,80 @@ export class NativePool extends EventEmitter {
     maxBranchRunners,
     idleTimeoutMs,
     createClient = null,
+    companyControlPlane = null,
   } = {}) {
     super();
     this.isPool = true;
+    this.binary = binary;
+    this.project = project;
+    this.env = env || process.env;
+    this.baseHomeDir = this.env.HOME || os.homedir();
+    this.companyControlPlane = companyControlPlane || null;
+    this.hasCustomCreateClient = typeof createClient === "function";
     this.maxBranchRunners =
       Number.isInteger(maxBranchRunners) && maxBranchRunners >= 1
         ? maxBranchRunners
-        : Math.max(1, Number(env.OMOS_MAX_BRANCH_RUNNERS || 4));
+        : Math.max(1, Number(this.env.OMOS_MAX_BRANCH_RUNNERS || 12));
     this.idleTimeoutMs =
       Number.isFinite(idleTimeoutMs) && idleTimeoutMs >= 0
         ? idleTimeoutMs
-        : Number(env.OMOS_BRANCH_RUNNER_IDLE_MS || 5 * 60 * 1000);
+        : Number(this.env.OMOS_BRANCH_RUNNER_IDLE_MS || 5 * 60 * 1000);
     const trunkContractReview =
-      env.OMOS_TRUNK_CONTRACT_REVIEW === "0" ? "0" : "1";
+      this.env.OMOS_TRUNK_CONTRACT_REVIEW === "0" ? "0" : "1";
+    this.trunkContractReview = trunkContractReview;
+
+    this._buildRunnerEnv = ({
+      lane = "branch",
+      trustTier = "private",
+      actorHome = null,
+      envOverrides = null,
+    } = {}) => {
+      const workspaceDir = actorHome
+        ? path.join(actorHome, ".fx", "workspace")
+        : null;
+      const merged = {
+        ...this.env,
+        ...(actorHome ? { HOME: actorHome } : {}),
+        ...(workspaceDir ? { OMOS_WORKSPACE_DIR: workspaceDir } : {}),
+        ...(trustTier ? { OMOS_TRUST_TIER: trustTier } : {}),
+        ...(lane === "primary"
+          ? {
+              OMOS_CONTRACT_REVIEW: trunkContractReview,
+              FX_CONTRACT_REVIEW: trunkContractReview,
+            }
+          : {}),
+        ...(envOverrides && typeof envOverrides === "object"
+          ? envOverrides
+          : {}),
+      };
+      return buildNativeEnv(merged);
+    };
+
     this.createClient =
       createClient ||
-      (({ lane = "branch" } = {}) =>
-        new NativeClient({
+      (({
+        lane = "branch",
+        trustTier = "private",
+        actorHome = null,
+        envOverrides = null,
+      } = {}) => {
+        const sanitizedEnv = this._buildRunnerEnv({
+          lane,
+          trustTier,
+          actorHome,
+          envOverrides,
+        });
+        const actorWorkDir = actorHome
+          ? path.join(actorHome, ".fx", "workspace")
+          : null;
+        const cwd =
+          actorWorkDir && fs.existsSync(actorWorkDir) ? actorWorkDir : project;
+        return new NativeClient({
           binary,
-          project,
-          env:
-            lane === "primary"
-              ? {
-                  ...env,
-                  OMOS_CONTRACT_REVIEW: trunkContractReview,
-                  FX_CONTRACT_REVIEW: trunkContractReview,
-                }
-              : env,
-        }));
+          project: cwd,
+          env: sanitizedEnv,
+        });
+      });
 
     this.closing = false;
     this.capabilities = new Set();
@@ -302,8 +359,43 @@ export class NativePool extends EventEmitter {
     this.runnerByTurn = new Map(); // turnId -> runner entry
     this.primaryActiveTurnId = null;
 
-    this.primary = this.createClient({ lane: "primary", trustTier: "private" });
+    this.primary = this.createClient({
+      lane: "primary",
+      trustTier: "private",
+      actorId: null,
+      actorHome: null,
+      env: this._buildRunnerEnv({ lane: "primary", trustTier: "private" }),
+    });
     this._wirePrimary(this.primary);
+  }
+
+  setCompanyControlPlane(companyControlPlane) {
+    this.companyControlPlane = companyControlPlane || null;
+  }
+
+  _normalizeActorKey(actorId) {
+    return isScopedActorId(actorId) ? actorId.trim() : null;
+  }
+
+  hasIsolatedActorRuntime(actorId) {
+    const clean = this._normalizeActorKey(actorId);
+    if (!clean) return false;
+    const hasLiveRunner = this.runners.some(
+      (r) =>
+        !r.closed &&
+        !r.client.offline &&
+        r.actorId === clean &&
+        r.client !== this.primary,
+    );
+    if (hasLiveRunner) return true;
+    if (!this.hasCustomCreateClient) {
+      const paths = resolveActorHomePaths({
+        actorId: clean,
+        baseHomeDir: this.baseHomeDir,
+      });
+      if (fs.existsSync(paths.personalFossilPath)) return true;
+    }
+    return false;
   }
 
   _recordCapabilities(result) {
@@ -338,12 +430,36 @@ export class NativePool extends EventEmitter {
     });
   }
 
-  _spawnBranchRunner(claimedTurnId, { trustTier = "private" } = {}) {
+  _spawnBranchRunner(
+    claimedTurnId,
+    {
+      trustTier = "private",
+      actorId = null,
+      actorHome = null,
+      envOverrides = null,
+    } = {},
+  ) {
     const tier = normalizeTrustTier(trustTier, "private");
-    const client = this.createClient({ lane: "branch", trustTier: tier });
+    const cleanActorId = this._normalizeActorKey(actorId);
+    const runnerEnv = this._buildRunnerEnv({
+      lane: "branch",
+      trustTier: tier,
+      actorHome,
+      envOverrides,
+    });
+    const client = this.createClient({
+      lane: "branch",
+      trustTier: tier,
+      actorId: cleanActorId,
+      actorHome,
+      envOverrides,
+      env: runnerEnv,
+    });
     const runner = {
       id: "runner-" + randomUUID().slice(0, 8),
       client,
+      actorId: cleanActorId,
+      actorHome: actorHome || null,
       trustTier: tier,
       activeTurnId: claimedTurnId || null,
       lastUsedAt: Date.now(),
@@ -352,22 +468,32 @@ export class NativePool extends EventEmitter {
       closed: false,
     };
 
-    client.on("event", (event) => {
+    const isSharedPrimary = client === this.primary;
+    const onEvent = (event) => {
       const ended = event?.data?.type === "turn_end";
-      this.emit("event", event);
+      if (!isSharedPrimary) {
+        this.emit("event", event);
+      }
       if (ended && event.turn && runner.activeTurnId === event.turn) {
         this.releaseTurn(event.turn);
       }
-    });
-
-    client.on("protocol-error", (err) => this.emit("protocol-error", err));
-
-    client.on("offline", (err) => {
+    };
+    const onProtocolError = (err) => {
+      if (!isSharedPrimary) {
+        this.emit("protocol-error", err);
+      }
+    };
+    const onOffline = (err) => {
       if (runner.closed) return;
       runner.closed = true;
       if (runner.idleTimer) {
         clearTimeout(runner.idleTimer);
         runner.idleTimer = null;
+      }
+      if (typeof client.off === "function") {
+        client.off("event", onEvent);
+        client.off("protocol-error", onProtocolError);
+        client.off("offline", onOffline);
       }
       const idx = this.runners.indexOf(runner);
       if (idx !== -1) this.runners.splice(idx, 1);
@@ -379,7 +505,18 @@ export class NativePool extends EventEmitter {
         this.emit("runner-offline", { turnId: failedTurn, error: err });
       }
       this._pumpWaiters();
-    });
+    };
+    runner._cleanupListeners = () => {
+      if (typeof client.off === "function") {
+        client.off("event", onEvent);
+        client.off("protocol-error", onProtocolError);
+        client.off("offline", onOffline);
+      }
+    };
+
+    client.on("event", onEvent);
+    client.on("protocol-error", onProtocolError);
+    client.on("offline", onOffline);
 
     runner.initPromise = Promise.resolve(client.request("initialize")).then(
       (res) => {
@@ -389,6 +526,18 @@ export class NativePool extends EventEmitter {
     );
     this.runners.push(runner);
     return runner;
+  }
+
+  _findLruEvictableRunner({ actorId = null, trustTier = "private" } = {}) {
+    const idleOthers = this.runners.filter(
+      (r) =>
+        !r.closed &&
+        r.activeTurnId === null &&
+        (r.actorId !== actorId || r.trustTier !== trustTier),
+    );
+    if (!idleOthers.length) return null;
+    idleOthers.sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    return idleOthers[0];
   }
 
   _scheduleIdleTeardown(runner) {
@@ -417,9 +566,12 @@ export class NativePool extends EventEmitter {
       clearTimeout(runner.idleTimer);
       runner.idleTimer = null;
     }
+    if (typeof runner._cleanupListeners === "function") {
+      runner._cleanupListeners();
+    }
     const idx = this.runners.indexOf(runner);
     if (idx !== -1) this.runners.splice(idx, 1);
-    if (typeof runner.client.close === "function") {
+    if (typeof runner.client.close === "function" && runner.client !== this.primary) {
       await runner.client.close().catch(() => {});
     }
   }
@@ -435,11 +587,13 @@ export class NativePool extends EventEmitter {
           break;
         }
         const tier = normalizeTrustTier(waiter.trustTier, "private");
+        const cleanActorId = this._normalizeActorKey(waiter.actorId);
         const free = this.runners.find(
           (r) =>
             !r.closed &&
             !r.client.offline &&
             r.activeTurnId === null &&
+            r.actorId === cleanActorId &&
             r.trustTier === tier,
         );
         if (free) {
@@ -459,6 +613,9 @@ export class NativePool extends EventEmitter {
           try {
             const spawned = this._spawnBranchRunner(waiter.turnId, {
               trustTier: tier,
+              actorId: cleanActorId,
+              actorHome: waiter.actorHome || null,
+              envOverrides: waiter.envOverrides || null,
             });
             waiter.resolve(spawned);
           } catch (err) {
@@ -467,18 +624,19 @@ export class NativePool extends EventEmitter {
           progressed = true;
           break;
         }
-        const evictable = this.runners.find(
-          (r) =>
-            !r.closed &&
-            r.activeTurnId === null &&
-            r.trustTier !== tier,
-        );
+        const evictable = this._findLruEvictableRunner({
+          actorId: cleanActorId,
+          trustTier: tier,
+        });
         if (evictable) {
           this.waiters.splice(i, 1);
           void this._teardownRunner(evictable);
           try {
             const spawned = this._spawnBranchRunner(waiter.turnId, {
               trustTier: tier,
+              actorId: cleanActorId,
+              actorHome: waiter.actorHome || null,
+              envOverrides: waiter.envOverrides || null,
             });
             waiter.resolve(spawned);
           } catch (err) {
@@ -492,15 +650,35 @@ export class NativePool extends EventEmitter {
     }
   }
 
-  async _acquireBranchRunner(turnId, { trustTier = "private" } = {}) {
+  async acquireRunnerForTurn({
+    turnId,
+    laneKey = null,
+    actorId = null,
+    trustTier = "private",
+    envOverrides = null,
+  } = {}) {
     if (this.closing) throw Error("Gateway pool is shutting down");
     const tier = normalizeTrustTier(trustTier, "private");
+    const cleanActorId = this._normalizeActorKey(actorId);
+    let actorHome = null;
+
+    if (cleanActorId) {
+      const homeInfo = await ensureActorNativeHome({
+        actorId: cleanActorId,
+        baseHomeDir: this.baseHomeDir,
+        companyControlPlane: this.companyControlPlane,
+        binary: this.hasCustomCreateClient ? null : this.binary,
+        env: this.env,
+      });
+      actorHome = homeInfo.homeDir;
+    }
 
     const free = this.runners.find(
       (r) =>
         !r.closed &&
         !r.client.offline &&
         r.activeTurnId === null &&
+        r.actorId === cleanActorId &&
         r.trustTier === tier,
     );
     if (free) {
@@ -515,7 +693,12 @@ export class NativePool extends EventEmitter {
     }
 
     if (this.runners.length < this.maxBranchRunners) {
-      const spawned = this._spawnBranchRunner(turnId, { trustTier: tier });
+      const spawned = this._spawnBranchRunner(turnId, {
+        trustTier: tier,
+        actorId: cleanActorId,
+        actorHome,
+        envOverrides,
+      });
       try {
         await spawned.initPromise;
         return spawned;
@@ -526,12 +709,18 @@ export class NativePool extends EventEmitter {
       }
     }
 
-    const evictable = this.runners.find(
-      (r) => !r.closed && r.activeTurnId === null && r.trustTier !== tier,
-    );
+    const evictable = this._findLruEvictableRunner({
+      actorId: cleanActorId,
+      trustTier: tier,
+    });
     if (evictable) {
       await this._teardownRunner(evictable);
-      const spawned = this._spawnBranchRunner(turnId, { trustTier: tier });
+      const spawned = this._spawnBranchRunner(turnId, {
+        trustTier: tier,
+        actorId: cleanActorId,
+        actorHome,
+        envOverrides,
+      });
       try {
         await spawned.initPromise;
         return spawned;
@@ -545,7 +734,11 @@ export class NativePool extends EventEmitter {
     const runner = await new Promise((resolve, reject) => {
       this.waiters.push({
         turnId,
+        laneKey,
+        actorId: cleanActorId,
+        actorHome,
         trustTier: tier,
+        envOverrides,
         resolve,
         reject,
         cancelled: false,
@@ -553,6 +746,87 @@ export class NativePool extends EventEmitter {
     });
     await runner.initPromise;
     return runner;
+  }
+
+  async _acquireBranchRunner(turnId, options = {}) {
+    return this.acquireRunnerForTurn({ turnId, ...options });
+  }
+
+  async _acquireReadClientForActor(actorId) {
+    const cleanActorId = this._normalizeActorKey(actorId);
+    if (!cleanActorId) return this.primary;
+
+    // Prefer an idle live runner for this actor; otherwise reuse an active one
+    // (ui-host handles read-only snapshot/workspace RPCs concurrently with active turns).
+    const live =
+      this.runners.find(
+        (r) =>
+          !r.closed &&
+          !r.client.offline &&
+          r.actorId === cleanActorId &&
+          r.activeTurnId === null &&
+          r.client !== this.primary,
+      ) ||
+      this.runners.find(
+        (r) =>
+          !r.closed &&
+          !r.client.offline &&
+          r.actorId === cleanActorId &&
+          r.client !== this.primary,
+      );
+    if (live) {
+      live.lastUsedAt = Date.now();
+      await live.initPromise;
+      if (!live.activeTurnId && !live.closed) {
+        this._scheduleIdleTeardown(live);
+      }
+      return live.client;
+    }
+
+    if (this.hasCustomCreateClient) {
+      return this.primary;
+    }
+
+    const paths = resolveActorHomePaths({
+      actorId: cleanActorId,
+      baseHomeDir: this.baseHomeDir,
+    });
+    if (!fs.existsSync(paths.personalFossilPath)) {
+      return this.primary;
+    }
+
+    const homeInfo = await ensureActorNativeHome({
+      actorId: cleanActorId,
+      baseHomeDir: this.baseHomeDir,
+      companyControlPlane: this.companyControlPlane,
+      binary: this.binary,
+      env: this.env,
+    });
+
+    if (this.runners.length >= this.maxBranchRunners) {
+      const evictable = this._findLruEvictableRunner({
+        actorId: cleanActorId,
+        trustTier: "private",
+      });
+      if (!evictable) {
+        return this.primary;
+      }
+      await this._teardownRunner(evictable);
+    }
+
+    const spawned = this._spawnBranchRunner(null, {
+      trustTier: "private",
+      actorId: cleanActorId,
+      actorHome: homeInfo.homeDir,
+    });
+    try {
+      await spawned.initPromise;
+      this._scheduleIdleTeardown(spawned);
+      return spawned.client;
+    } catch (err) {
+      await this._teardownRunner(spawned);
+      throw err;
+    }
   }
 
   releaseTurn(turnId) {
@@ -593,13 +867,22 @@ export class NativePool extends EventEmitter {
     if (method === "prompt" || method === "coordinate") {
       const turnId = options.id || randomUUID();
       const trustTier = normalizeTrustTier(options.trustTier, "private");
-      const lane =
-        options.lane === "branch" || trustTier !== "private"
-          ? "branch"
-          : "primary";
+      const actorId = this._normalizeActorKey(options.actorId);
+      const mustUsePooledRunner =
+        Boolean(actorId) ||
+        options.lane === "branch" ||
+        trustTier !== "private" ||
+        Boolean(this.primaryActiveTurnId) ||
+        Boolean(this.primary.offline);
 
-      if (lane === "branch") {
-        const runner = await this._acquireBranchRunner(turnId, { trustTier });
+      if (mustUsePooledRunner) {
+        const runner = await this.acquireRunnerForTurn({
+          turnId,
+          laneKey: options.laneKey || null,
+          actorId,
+          trustTier,
+          envOverrides: options.envOverrides || null,
+        });
         this.turnClients.set(turnId, runner.client);
         this.runnerByTurn.set(turnId, runner);
         try {
@@ -607,6 +890,7 @@ export class NativePool extends EventEmitter {
             ...options,
             id: turnId,
             trustTier,
+            ...(actorId ? { actorId } : {}),
           });
         } catch (err) {
           this.releaseTurn(turnId);
@@ -657,10 +941,26 @@ export class NativePool extends EventEmitter {
       return target.request(method, params, options);
     }
 
+    if (
+      (method === "snapshot" ||
+        method === "workspace" ||
+        method === "session.events") &&
+      options?.actorId &&
+      this.hasIsolatedActorRuntime(options.actorId)
+    ) {
+      const target = await this._acquireReadClientForActor(options.actorId);
+      return target.request(method, params, options);
+    }
+
     return this.primary.request(method, params, options);
   }
 
   stats() {
+    const runnersByActor = {};
+    for (const r of this.runners) {
+      const key = r.actorId || "local-owner";
+      runnersByActor[key] = (runnersByActor[key] || 0) + 1;
+    }
     return {
       primaryBusy: Boolean(this.primaryActiveTurnId),
       branchRunnersTotal: this.runners.length,
@@ -668,6 +968,7 @@ export class NativePool extends EventEmitter {
         .length,
       maxBranchRunners: this.maxBranchRunners,
       queuedBranchTurns: this.waiters.filter((w) => !w.cancelled).length,
+      runnersByActor,
       capabilities: [...this.capabilities],
     };
   }
@@ -678,17 +979,20 @@ export class NativePool extends EventEmitter {
       waiter.cancelled = true;
       waiter.reject(Error("Gateway pool closed"));
     }
-    const toClose = [this.primary];
+    const toClose = new Set([this.primary]);
     for (const runner of this.runners.splice(0)) {
       runner.closed = true;
       if (runner.idleTimer) {
         clearTimeout(runner.idleTimer);
         runner.idleTimer = null;
       }
-      toClose.push(runner.client);
+      if (typeof runner._cleanupListeners === "function") {
+        runner._cleanupListeners();
+      }
+      toClose.add(runner.client);
     }
     await Promise.allSettled(
-      toClose.map((c) =>
+      [...toClose].map((c) =>
         typeof c?.close === "function" ? c.close() : Promise.resolve(),
       ),
     );

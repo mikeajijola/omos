@@ -201,6 +201,8 @@ spec:
               value: "1"
             - name: OMOS_TRUNK_CONTRACT_REVIEW
               value: "1"
+            - name: OMOS_MAX_BRANCH_RUNNERS
+              value: "12"
             - name: OMOS_PERMISSION_MODE
               value: "auto"
             - name: FX_PERMISSION_MODE

@@ -1,5 +1,33 @@
 // Pure Work status normalization and cache-bypass helpers for GET /api/work.
 // Reconciles Fossil contract state with live background workers and active foreground turns.
+import { stripInternalPromptWrappers } from "./strings.mjs";
+
+export { stripInternalPromptWrappers };
+
+/**
+ * Remove internal gateway XML prompt wrappers (<company_promotion_hint>,
+ * <personal_uploads>, <uploaded_files>, <thread_repo_status>, etc.) from a
+ * Work task objective before surfacing it in the UI.
+ */
+export function sanitizeWorkObjective(text) {
+  if (typeof text !== "string") return "";
+  const cleaned = stripInternalPromptWrappers(text)
+    .replace(/\r\n/g, "\n")
+    .trim();
+  return cleaned;
+}
+
+/**
+ * Format a clean, single-line Work tab title from a raw Fossil objective.
+ */
+export function formatWorkTitle(text, maxChars = 140) {
+  const cleaned = sanitizeWorkObjective(text)
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxChars) return cleaned;
+  return cleaned.slice(0, maxChars);
+}
 
 const COMPLETED_TASK_STATES = new Set([
   "accepted",
@@ -222,10 +250,11 @@ export function resolveWorkSteps({
     resolvedStatus || resolveWorkStatus({ task, worker });
 
   return obligations.map((obligation) => {
-    const label =
+    const rawLabel =
       typeof obligation === "string"
         ? obligation
         : String(obligation?.description || obligation?.label || "Step");
+    const label = sanitizeWorkObjective(rawLabel) || rawLabel || "Step";
     if (effectiveStatus === "completed") {
       return { label, status: "completed" };
     }

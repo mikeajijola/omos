@@ -942,6 +942,10 @@ resource "kubernetes_stateful_set_v1" "gateway" {
             value = "1"
           }
           env {
+            name  = "OMOS_MAX_BRANCH_RUNNERS"
+            value = "12"
+          }
+          env {
             name  = "OMOS_BROWSER_ALLOW_LOCAL_FALLBACK"
             value = "0"
           }

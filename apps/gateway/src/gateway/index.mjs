@@ -18,6 +18,7 @@ import {
   CompanyControlPlane,
   createCompanyControlPlane,
 } from "./company-control-plane.mjs";
+import { sanitizeWorkObjective } from "./work-status.mjs";
 
 // The standalone, channel-agnostic layer in front of omos. It owns the native
 // host pool, durable thread-repository state, control-plane primitives
@@ -288,6 +289,12 @@ export async function createGateway({
       sessions.setCompanyControlPlane(resolvedCompanyControlPlane);
     }
     if (
+      typeof native.setCompanyControlPlane === "function" &&
+      resolvedCompanyControlPlane
+    ) {
+      native.setCompanyControlPlane(resolvedCompanyControlPlane);
+    }
+    if (
       resolvedCompanyControlPlane?.enabled &&
       resolvedCompanyControlPlane.started &&
       typeof resolvedCompanyControlPlane.ensureActorPromotionConfig ===
@@ -340,8 +347,8 @@ export async function createGateway({
       if (prev === sig) return;
       seenWorkerStates.set(taskId, sig);
       const title =
-        worker.record?.objective ||
-        worker.record?.title ||
+        sanitizeWorkObjective(worker.record?.objective || "") ||
+        sanitizeWorkObjective(worker.record?.title || "") ||
         `Background task ${taskId}`;
       try {
         if (pendingCount > 0) {
@@ -669,3 +676,19 @@ export {
   MAX_LOGO_BYTES,
 } from "./branding-store.mjs";
 export { executeAdminCommand } from "./admin-omnichannel.mjs";
+export {
+  ensureActorNativeHome,
+  resolveActorHomePaths,
+  listProvisionedActorHomes,
+  isScopedActorId,
+  toSafeActorDirName,
+  syncActorCompanyKeyToHome,
+} from "./actor-workspace.mjs";
+export {
+  sanitizeWorkObjective,
+  formatWorkTitle,
+  resolveWorkStatus,
+  resolveWorkSteps,
+  shouldBypassWorkCache,
+  formatWorkStatusLabel,
+} from "./work-status.mjs";

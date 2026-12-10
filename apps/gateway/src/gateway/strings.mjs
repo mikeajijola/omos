@@ -45,3 +45,42 @@ export function tailUtf8(prev, next, maxBytes) {
   }
   return combined.subarray(start).toString("utf8");
 }
+
+const INTERNAL_XML_TAG_NAMES =
+  "thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|uploaded_files|system-reminder|system-update";
+
+const INTERNAL_XML_BLOCKS_RE = new RegExp(
+  `<(?:${INTERNAL_XML_TAG_NAMES})\\b[^>]*>[\\s\\S]*?<\\/(?:${INTERNAL_XML_TAG_NAMES})>`,
+  "gi",
+);
+const LEADING_UNCLOSED_XML_RE = new RegExp(
+  `^\\s*<(?:${INTERNAL_XML_TAG_NAMES})\\b[^>]*>[\\s\\S]*$`,
+  "i",
+);
+const LEADING_OPEN_XML_TAG_RE = new RegExp(
+  `^\\s*<(?:${INTERNAL_XML_TAG_NAMES})\\b[^>]*>`,
+  "i",
+);
+const SPEAKER_PREFIX_RE = /^\s*\[(?:Speaker|Trust|Channel|From):[^\]]*\]\s*/i;
+
+export function stripInternalPromptWrappers(text) {
+  if (typeof text !== "string") return "";
+  let s = text.replace(INTERNAL_XML_BLOCKS_RE, " ");
+  // Handle truncated native preview strings where the opening tag was cut off before closing tag.
+  if (LEADING_UNCLOSED_XML_RE.test(s)) {
+    const afterCloseBracket = s.replace(LEADING_OPEN_XML_TAG_RE, "");
+    // If nothing looks like an actual user prompt after the truncated tag, drop it cleanly.
+    if (
+      /^(?:\s*$|[\s\S]{0,60}(?:Isolated\s+stream\s+branch|The\s+following\s+streams|Focus\s+strictly|Your\s+central\s+company\s+promotion|For\s+logins,\s+passwords))/i.test(
+        afterCloseBracket,
+      )
+    ) {
+      return "";
+    }
+    s = afterCloseBracket;
+  }
+  while (SPEAKER_PREFIX_RE.test(s)) {
+    s = s.replace(SPEAKER_PREFIX_RE, "");
+  }
+  return s.trim();
+}

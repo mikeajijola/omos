@@ -3,7 +3,12 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { flattenUtf8, tailUtf8 } from "./strings.mjs";
+import {
+  flattenUtf8,
+  stripInternalPromptWrappers,
+  tailUtf8,
+} from "./strings.mjs";
+import { resolveActorHomePaths } from "./actor-workspace.mjs";
 import {
   ThreadRepoStore,
   defaultTrustTierForChatType,
@@ -13,6 +18,8 @@ import {
 } from "./thread-repo.mjs";
 import { routeInboundTurn } from "./branch-router.mjs";
 import { resolveActorBrowserMcpUrl } from "./surface-lifecycle.mjs";
+
+export { stripInternalPromptWrappers };
 
 const CONTEXT_OVERFLOW_RE =
   /input\s+token\s+count\s+exceeds|exceeds\s+the\s+maximum\s+number\s+of\s+tokens|context_length_exceeded|maximum\s+context\s+length|prompt\s+is\s+too\s+long|too\s+many\s+input\s+tokens|request\s+too\s+large/i;
@@ -35,38 +42,8 @@ export function isWorkspaceBusyError(errOrText) {
   return WORKSPACE_BUSY_RE.test(code) || WORKSPACE_BUSY_RE.test(msg);
 }
 
-const INTERNAL_XML_BLOCKS_RE =
-  /<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|system-reminder|system-update)\b[^>]*>[\s\S]*?<\/(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|system-reminder|system-update)>/gi;
-const LEADING_UNCLOSED_XML_RE =
-  /^\s*<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|system-reminder|system-update)\b[^>]*>[\s\S]*$/i;
-const SPEAKER_PREFIX_RE = /^\s*\[(?:Speaker|Trust|Channel|From):[^\]]*\]\s*/i;
 const MICRO_ACK_RE =
   /^(?:ok|okay|k|kk|yes|yep|yeah|yup|no|nope|nah|sure|thanks|thank\s+you|thx|ty|go|go\s+ahead|continue|proceed|do\s+it|done|great|nice|cool|awesome|sounds\s+good|got\s+it|alright|right|fine|👍|👌|✅|\.+|!+|\?+)$/i;
-
-export function stripInternalPromptWrappers(text) {
-  if (typeof text !== "string") return "";
-  let s = text.replace(INTERNAL_XML_BLOCKS_RE, " ");
-  // Handle truncated native preview strings where the opening tag was cut off before closing tag.
-  if (LEADING_UNCLOSED_XML_RE.test(s)) {
-    const afterCloseBracket = s.replace(
-      /^\s*<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|system-reminder|system-update)\b[^>]*>/i,
-      "",
-    );
-    // If nothing looks like an actual user prompt after the truncated tag, drop it cleanly.
-    if (
-      /^(?:\s*$|[\s\S]{0,40}Isolated\s+stream\s+branch|[\s\S]{0,40}The\s+following\s+streams|[\s\S]{0,40}Focus\s+strictly)/i.test(
-        afterCloseBracket,
-      )
-    ) {
-      return "";
-    }
-    s = afterCloseBracket;
-  }
-  while (SPEAKER_PREFIX_RE.test(s)) {
-    s = s.replace(SPEAKER_PREFIX_RE, "");
-  }
-  return s.trim();
-}
 
 export function isSubstantiveTopic(text) {
   const cleaned = stripInternalPromptWrappers(text)
@@ -257,6 +234,7 @@ export class SessionService extends EventEmitter {
       inFlight: null,
       version: 0,
     };
+    this._actorSessionsSnapshotCaches = new Map();
     this._backgroundRefreshCache = {
       expiresAt: 0,
       inFlight: null,
@@ -268,7 +246,8 @@ export class SessionService extends EventEmitter {
     this.titleStorePath = this._resolveTitleStorePath();
     this._loadPersistedTitles();
     this.restorations = new Map();
-    this.branchChains = new Map(); // `${repoId}::${branch}` -> active turn Promise
+    this.branchChains = new Map(); // `${actorPrefix}${repoId}::${branch}` -> active turn Promise
+    this.conversationChains = new Map(); // `${actorId || "local-owner"}::${conversationId}` -> active turn Promise
     this._turnDoneResolvers = new Map(); // turnId -> resolve()
     this.turnAliases = new Map(); // retryNativeTurnId -> canonicalTurnId
     this._busyRetryChain = Promise.resolve();
@@ -339,7 +318,23 @@ export class SessionService extends EventEmitter {
     }
   }
 
-  invalidateSnapshotCache() {
+  invalidateSnapshotCache(actorId = null) {
+    if (actorId) {
+      const bucket = this._actorSessionsSnapshotCaches.get(actorId);
+      if (bucket) {
+        bucket.version += 1;
+        bucket.value = null;
+        bucket.expiresAt = 0;
+        bucket.inFlight = null;
+      }
+    } else {
+      for (const bucket of this._actorSessionsSnapshotCaches.values()) {
+        bucket.version += 1;
+        bucket.value = null;
+        bucket.expiresAt = 0;
+        bucket.inFlight = null;
+      }
+    }
     this._sessionsSnapshotCache.version += 1;
     this._sessionsSnapshotCache.value = null;
     this._sessionsSnapshotCache.expiresAt = 0;
@@ -347,8 +342,28 @@ export class SessionService extends EventEmitter {
     this._backgroundRefreshCache.expiresAt = 0;
   }
 
-  async _getSessionsSnapshot({ fresh = false } = {}) {
-    const cache = this._sessionsSnapshotCache;
+  _getActorSnapshotBucket(actorId) {
+    let bucket = this._actorSessionsSnapshotCaches.get(actorId);
+    if (!bucket) {
+      bucket = { value: null, expiresAt: 0, inFlight: null, version: 0 };
+      this._actorSessionsSnapshotCaches.set(actorId, bucket);
+      if (this._actorSessionsSnapshotCaches.size > 1000) {
+        this._actorSessionsSnapshotCaches.delete(
+          this._actorSessionsSnapshotCaches.keys().next().value,
+        );
+      }
+    }
+    return bucket;
+  }
+
+  async _getSessionsSnapshot({ fresh = false, actorId = null } = {}) {
+    const cleanActorId = normalizeActorId(actorId);
+    const useActorIsolation = Boolean(
+      cleanActorId && this.native?.hasIsolatedActorRuntime?.(cleanActorId),
+    );
+    const cache = useActorIsolation
+      ? this._getActorSnapshotBucket(cleanActorId)
+      : this._sessionsSnapshotCache;
     const ttlMs = this._sessionsSnapshotTtlMs;
     const now = Date.now();
     if (!fresh && ttlMs > 0 && cache.value && now < cache.expiresAt) {
@@ -359,7 +374,11 @@ export class SessionService extends EventEmitter {
     }
     const version = cache.version;
     const promise = this.native
-      .request("snapshot", { action: "sessions" })
+      .request(
+        "snapshot",
+        { action: "sessions" },
+        useActorIsolation ? { actorId: cleanActorId } : {},
+      )
       .then((result) => {
         if (ttlMs > 0 && cache.version === version) {
           cache.value = result;
@@ -830,7 +849,9 @@ export class SessionService extends EventEmitter {
       nextTitle = clean;
     } else {
       // Switching back to automatic latest-topic mode: re-derive from last user turn if available.
-      const hydrated = await this._hydrateLatestTopic(sessionId);
+      const hydrated = await this._hydrateLatestTopic(sessionId, undefined, {
+        actorId,
+      });
       nextTitle =
         hydrated ||
         deriveConversationTopicTitle(String(title || "")) ||
@@ -865,16 +886,29 @@ export class SessionService extends EventEmitter {
     };
   }
 
-  async _hydrateLatestTopic(sessionId, knownHistoryLen = undefined) {
+  async _hydrateLatestTopic(
+    sessionId,
+    knownHistoryLen = undefined,
+    { actorId = null } = {},
+  ) {
     if (this._hydratingSessions.has(sessionId)) {
       return this._hydratingSessions.get(sessionId);
     }
+    const effectiveActorId =
+      normalizeActorId(actorId) ||
+      this.sessionMeta.get(sessionId)?.ownerActorId ||
+      normalizeActorId(this.bySession.get(sessionId)?.actorId) ||
+      null;
     const pending = (async () => {
       try {
-        const snap = await this.native.request("snapshot", {
-          action: "session",
-          id: sessionId,
-        });
+        const snap = await this.native.request(
+          "snapshot",
+          {
+            action: "session",
+            id: sessionId,
+          },
+          effectiveActorId ? { actorId: effectiveActorId } : {},
+        );
         const history = Array.isArray(snap?.history) ? snap.history : [];
         let fallbackClean = "";
         let latestSubstantive = "";
@@ -1463,6 +1497,8 @@ export class SessionService extends EventEmitter {
           id: retryId,
           lane,
           trustTier: turnTier,
+          ...(turn.actorId ? { actorId: turn.actorId } : {}),
+          ...(turn.laneKey ? { laneKey: turn.laneKey } : {}),
           ...(turn.actorBrowserMcpUrl
             ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }
             : {}),
@@ -1496,9 +1532,14 @@ export class SessionService extends EventEmitter {
     return Math.min(Math.round(this.busyRetryDelayMs * mult), 15000);
   }
 
-  async _requestPromptWithBusyRetry(buildParams, { id, lane, trustTier, turn }) {
+  async _requestPromptWithBusyRetry(
+    buildParams,
+    { id, lane, laneKey = null, actorId = null, trustTier, turn },
+  ) {
     const maxAttempts = 6;
     let lastError = null;
+    const effectiveActorId = normalizeActorId(actorId || turn?.actorId);
+    const effectiveLaneKey = laneKey || turn?.laneKey || null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       if (turn?.cancelled) throw lastError || new Error("Cancelled");
       try {
@@ -1506,6 +1547,8 @@ export class SessionService extends EventEmitter {
           id,
           lane,
           trustTier,
+          ...(effectiveActorId ? { actorId: effectiveActorId } : {}),
+          ...(effectiveLaneKey ? { laneKey: effectiveLaneKey } : {}),
           ...(turn?.actorBrowserMcpUrl
             ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }
             : {}),
@@ -1584,6 +1627,8 @@ export class SessionService extends EventEmitter {
             id: retryId,
             lane,
             trustTier: turnTier,
+            ...(turn.actorId ? { actorId: turn.actorId } : {}),
+            ...(turn.laneKey ? { laneKey: turn.laneKey } : {}),
             ...(turn.actorBrowserMcpUrl
               ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }
               : {}),
@@ -1610,11 +1655,20 @@ export class SessionService extends EventEmitter {
       });
   }
 
-  _lookupFossilSessionContractOnDisk(sessionId) {
+  _lookupFossilSessionContractOnDisk(sessionId, actorId = null) {
     if (!sessionId) return null;
     try {
-      const home = this.env?.HOME || null;
-      if (!home) return { hasFossilDir: false, id: null };
+      const baseHome = this.env?.HOME || null;
+      if (!baseHome) return { hasFossilDir: false, id: null };
+      const effectiveActor =
+        normalizeActorId(actorId) ||
+        this.sessionMeta.get(sessionId)?.ownerActorId ||
+        normalizeActorId(this.bySession.get(sessionId)?.actorId) ||
+        null;
+      const home = effectiveActor
+        ? resolveActorHomePaths({ actorId: effectiveActor, baseHomeDir: baseHome })
+            .homeDir
+        : baseHome;
       const fossilRoot = path.join(home, ".fx", "fossil");
       if (!fs.existsSync(fossilRoot)) return { hasFossilDir: false, id: null };
       const digest = createHash("sha256")
@@ -1766,8 +1820,11 @@ export class SessionService extends EventEmitter {
 
   async list({ actorId = null, fresh = false } = {}) {
     const cleanActorId = normalizeActorId(actorId);
+    const useActorIsolation = Boolean(
+      cleanActorId && this.native?.hasIsolatedActorRuntime?.(cleanActorId),
+    );
     const [result] = await Promise.all([
-      this._getSessionsSnapshot({ fresh }),
+      this._getSessionsSnapshot({ fresh, actorId: cleanActorId }),
       this._refreshBackgroundCoalesced({ fresh }),
     ]);
     const rawSessions = (result?.sessions || []).filter((s) => {
@@ -1777,7 +1834,11 @@ export class SessionService extends EventEmitter {
           this.sessionMeta.get(s.id)?.ownerActorId ||
           normalizeActorId(this.bySession.get(s.id)?.actorId) ||
           null;
-        if (ownerActor !== cleanActorId) return false;
+        if (useActorIsolation) {
+          if (ownerActor && ownerActor !== cleanActorId) return false;
+        } else if (ownerActor !== cleanActorId) {
+          return false;
+        }
       }
       return true;
     });
@@ -1798,7 +1859,11 @@ export class SessionService extends EventEmitter {
           meta?.ownerActorId ||
           normalizeActorId(this.bySession.get(s.id)?.actorId) ||
           null;
-        if (ownerActor !== cleanActorId) continue;
+        if (useActorIsolation) {
+          if (ownerActor && ownerActor !== cleanActorId) continue;
+        } else if (ownerActor !== cleanActorId) {
+          continue;
+        }
       }
       if (meta?.titleMode === "manual" && meta.title) continue;
       const hLen = Number.isFinite(s.history_len) ? s.history_len : undefined;
@@ -1812,7 +1877,7 @@ export class SessionService extends EventEmitter {
     if (toHydrate.length > 0) {
       await Promise.all(
         toHydrate.map(({ id, historyLen }) =>
-          this._hydrateLatestTopic(id, historyLen),
+          this._hydrateLatestTopic(id, historyLen, { actorId: cleanActorId }),
         ),
       );
       this._persistTitles();
@@ -1933,23 +1998,26 @@ export class SessionService extends EventEmitter {
 
   async read(id, { actorId = null } = {}) {
     this._assertActorAccess(id, actorId);
-    const result = await this.native.request("snapshot", {
-      action: "session",
-      id,
-    });
+    const effectiveActorId =
+      normalizeActorId(actorId) ||
+      this.sessionMeta.get(id)?.ownerActorId ||
+      normalizeActorId(this.bySession.get(id)?.actorId) ||
+      null;
+    const result = await this.native.request(
+      "snapshot",
+      {
+        action: "session",
+        id,
+      },
+      effectiveActorId ? { actorId: effectiveActorId } : {},
+    );
     const messages = [];
     for (const [index, turn] of (result.history || []).entries()) {
       if (turn.user?.text)
         messages.push({
           id: id + "-u-" + index,
           role: "user",
-          text:
-            turn.user.text
-              .replace(
-                /<(?:personal_uploads|company_promotion_hint)\b[^>]*>[\s\S]*?<\/(?:personal_uploads|company_promotion_hint)>\s*/gi,
-                "",
-              )
-              .trim() || turn.user.text,
+          text: stripInternalPromptWrappers(turn.user.text) || turn.user.text,
           components: [],
           createdAt: new Date(result.created_at_ms).toISOString(),
         });
@@ -2123,7 +2191,10 @@ export class SessionService extends EventEmitter {
     }
 
     // Legacy direct-session dispatch (backward-compatible when caller specifies
-    // an explicit standalone `conversationId` with no repo/branch parameters).
+    // an explicit standalone `conversationId` or new Web chat with no repo/branch).
+    // Supports true concurrent execution across distinct actors and distinct
+    // conversations/channels, while cleanly serializing back-to-back turns on
+    // the exact same `conversationId`.
     if (!useRepoArchitecture) {
       const resolvedChatType = explicitChatType || "private";
       const effectiveTrustTier =
@@ -2132,7 +2203,19 @@ export class SessionService extends EventEmitter {
         effectiveTrustTier === "untrusted"
           ? normalizedUntrustedMode || "chat"
           : null;
-      const lane = effectiveTrustTier === "private" ? "primary" : "branch";
+      const lane =
+        cleanActorId || effectiveTrustTier !== "private"
+          ? "branch"
+          : "primary";
+      const laneKey = conversationId
+        ? `conv:${cleanActorId || "local-owner"}:${conversationId}`
+        : `direct:${cleanActorId || "local-owner"}:${id}`;
+      let markDirectFinished;
+      const directLifecycleDone = new Promise((resolve) => {
+        markDirectFinished = resolve;
+      });
+      this._turnDoneResolvers.set(id, markDirectFinished);
+
       const turn = {
         id,
         session: conversationId || null,
@@ -2146,6 +2229,7 @@ export class SessionService extends EventEmitter {
         untrustedMode: effectiveUntrustedMode,
         activeProposalId: null,
         routeReason: "direct_session",
+        laneKey,
         modelId: cleanModelId,
         events: [],
         lastCursor: null,
@@ -2167,67 +2251,143 @@ export class SessionService extends EventEmitter {
         actorId: cleanActorId,
         actorBrowserMcpUrl: resolvedBrowserMcpUrl,
         tools: [],
+        cancelled: false,
+        queued: false,
       };
       this.turns.set(id, turn);
 
-      const speakerBody = formatPromptWithSpeaker(
-        text,
-        normSender,
-        resolvedChatType,
-      );
-      const vaultHint = buildVaultLoginHint(text, effectiveTrustTier, this.env);
-      const [uploadsHint, promotionHint] = await Promise.all([
-        this._buildPersonalUploadsHint(cleanActorId, effectiveTrustTier),
-        this._buildCompanyPromotionHint(text, cleanActorId, effectiveTrustTier),
-      ]);
-      const directParts = [];
-      if (vaultHint) directParts.push(vaultHint);
-      if (promotionHint) directParts.push(promotionHint);
-      if (uploadsHint) directParts.push(uploadsHint);
-      directParts.push(speakerBody);
-      const promptParams = {
-        text: directParts.join("\n\n"),
-        session: conversationId || null,
-        model: cleanModelId,
-        images: images || [],
-        ...(resolvedBrowserMcpUrl && this.supportsBrowserMcpRouting()
-          ? { browser_mcp_url: resolvedBrowserMcpUrl }
-          : {}),
-      };
-      if (this.supportsTrustTiers()) {
-        promptParams.trust_tier = effectiveTrustTier;
-        if (effectiveTrustTier === "untrusted") {
-          promptParams.untrusted_mode = effectiveUntrustedMode || "chat";
+      const dispatchDirectNow = async () => {
+        if (turn.cancelled) {
+          this._resolveTurnLifecycle(id);
+          return this.turns.get(id) || turn;
         }
-      }
+        const speakerBody = formatPromptWithSpeaker(
+          text,
+          normSender,
+          resolvedChatType,
+        );
+        const vaultHint = buildVaultLoginHint(text, effectiveTrustTier, this.env);
+        const [uploadsHint, promotionHint] = await Promise.all([
+          this._buildPersonalUploadsHint(cleanActorId, effectiveTrustTier),
+          this._buildCompanyPromotionHint(text, cleanActorId, effectiveTrustTier),
+        ]);
+        const directParts = [];
+        if (vaultHint) directParts.push(vaultHint);
+        if (promotionHint) directParts.push(promotionHint);
+        if (uploadsHint) directParts.push(uploadsHint);
+        directParts.push(speakerBody);
+        const promptParams = {
+          text: directParts.join("\n\n"),
+          session: conversationId || null,
+          model: cleanModelId,
+          images: images || [],
+          ...(resolvedBrowserMcpUrl && this.supportsBrowserMcpRouting()
+            ? { browser_mcp_url: resolvedBrowserMcpUrl }
+            : {}),
+        };
+        if (this.supportsTrustTiers()) {
+          promptParams.trust_tier = effectiveTrustTier;
+          if (effectiveTrustTier === "untrusted") {
+            promptParams.untrusted_mode = effectiveUntrustedMode || "chat";
+          }
+        }
 
-      turn._lastDispatchedText = promptParams.text;
-      this.invalidateSnapshotCache();
-      try {
+        turn._lastDispatchedText = promptParams.text;
+        this.invalidateSnapshotCache(cleanActorId);
         const accepted = await this._requestPromptWithBusyRetry(
           () => promptParams,
           {
             id,
             lane,
+            laneKey,
+            actorId: cleanActorId,
             trustTier: effectiveTrustTier,
             turn,
           },
         );
+        turn.queued = false;
         const resolvedTurn = this.turns.get(id) || turn;
         const resolvedSession = resolvedTurn.session || conversationId;
         if (resolvedSession) {
           this.bySession.set(resolvedSession, resolvedTurn);
           this._rememberSessionMeta(resolvedSession, resolvedTurn);
         }
-        this.invalidateSnapshotCache();
+        this.invalidateSnapshotCache(cleanActorId);
         if (accepted.already_accepted) await this.replay("events", { turn: id });
         return resolvedTurn;
-      } catch (e) {
-        this.turns.delete(id);
-        if (conversationId && this.bySession.get(conversationId) === turn)
-          this.bySession.delete(conversationId);
-        throw e;
+      };
+
+      const convChainKey = conversationId
+        ? `${cleanActorId || "local-owner"}::${conversationId}`
+        : null;
+      const priorConvPromise = convChainKey
+        ? this.conversationChains.get(convChainKey) || null
+        : null;
+
+      if (!priorConvPromise) {
+        if (convChainKey) {
+          this.conversationChains.set(convChainKey, directLifecycleDone);
+          directLifecycleDone.finally(() => {
+            if (this.conversationChains.get(convChainKey) === directLifecycleDone) {
+              this.conversationChains.delete(convChainKey);
+            }
+          });
+        }
+        try {
+          return await dispatchDirectNow();
+        } catch (e) {
+          this._resolveTurnLifecycle(id);
+          this.turns.delete(id);
+          if (conversationId && this.bySession.get(conversationId) === turn)
+            this.bySession.delete(conversationId);
+          throw e;
+        }
       }
+
+      // Same-conversation serialization: queue behind the active turn on this
+      // exact conversationId while different conversations/channels run in parallel.
+      turn.queued = true;
+      const queuedNotice = {
+        turn: id,
+        cursor: "queued-0",
+        data: {
+          type: "notice",
+          text: "Queued behind active turn in this conversation...",
+        },
+      };
+      turn.events.push(queuedNotice);
+      this.emit("update", turn, queuedNotice);
+
+      const chainedDone = priorConvPromise
+        .catch(() => {})
+        .then(async () => {
+          if (turn.cancelled) {
+            this._resolveTurnLifecycle(id);
+            return;
+          }
+          try {
+            await dispatchDirectNow();
+            await directLifecycleDone;
+          } catch (err) {
+            turn.queued = false;
+            turn.status = "failed";
+            turn.error = flattenUtf8(err?.message || String(err));
+            this._resolveTurnLifecycle(id);
+            this.emit("update", turn, {
+              turn: id,
+              data: { type: "turn_end", exit_code: 1 },
+            });
+          }
+        });
+
+      this.conversationChains.set(convChainKey, chainedDone);
+      chainedDone.finally(() => {
+        if (this.conversationChains.get(convChainKey) === chainedDone) {
+          this.conversationChains.delete(convChainKey);
+        }
+      });
+
+      return turn;
     }
 
     // Git-Repo Conversation Architecture:
@@ -2278,13 +2438,16 @@ export class SessionService extends EventEmitter {
         ? normalizedUntrustedMode || "chat"
         : null;
     const lane =
-      begun.branch === "main" && effectiveTrustTier === "private"
-        ? "primary"
-        : "branch";
+      cleanActorId ||
+      begun.branch !== "main" ||
+      effectiveTrustTier !== "private"
+        ? "branch"
+        : "primary";
+    const actorPrefix = cleanActorId ? `${cleanActorId}::` : "";
     const branchKey =
       effectiveTrustTier === "private"
-        ? `${begun.repoId}::${begun.branch}`
-        : `${begun.repoId}::${effectiveTrustTier}::${begun.branch}`;
+        ? `${actorPrefix}${begun.repoId}::${begun.branch}`
+        : `${actorPrefix}${begun.repoId}::${effectiveTrustTier}::${begun.branch}`;
 
     let markTurnFinished;
     const lifecycleDone = new Promise((resolve) => {
@@ -2307,6 +2470,7 @@ export class SessionService extends EventEmitter {
       activeProposalId: null,
       topicThreadId: begun.topicThreadId ?? null,
       routeReason: routed.reason,
+      laneKey: branchKey,
       forceStatusPreamble: Boolean(routed.forceStatusPreamble),
       modelId: cleanModelId,
       images: images || [],
@@ -2445,6 +2609,8 @@ export class SessionService extends EventEmitter {
         accepted = await this._requestPromptWithBusyRetry(dispatchWithSave, {
           id,
           lane,
+          laneKey: branchKey,
+          actorId: cleanActorId,
           trustTier: effectiveTrustTier,
           turn,
         });
@@ -2463,6 +2629,8 @@ export class SessionService extends EventEmitter {
             {
               id,
               lane,
+              laneKey: branchKey,
+              ...(cleanActorId ? { actorId: cleanActorId } : {}),
               trustTier: effectiveTrustTier,
               ...(turn.actorBrowserMcpUrl
                 ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }
@@ -2562,11 +2730,15 @@ export class SessionService extends EventEmitter {
     return turn;
   }
 
-  async replay(method, params) {
+  async replay(method, params, options = {}) {
     let offset = 0,
       last = null;
     do {
-      const page = await this.native.request(method, { ...params, offset });
+      const page = await this.native.request(
+        method,
+        { ...params, offset },
+        options,
+      );
       for (const event of page.events) {
         last = event.turn;
         const existing = this.turns.get(event.turn);
@@ -2602,15 +2774,21 @@ export class SessionService extends EventEmitter {
     return last ? this.turns.get(last) : null;
   }
 
-  async restoreTurn(session) {
+  async restoreTurn(session, { actorId = null } = {}) {
     if (this.restorations.has(session)) return this.restorations.get(session);
     if (this.bySession.has(session)) return this.bySession.get(session);
-    const restore = this.replay("session.events", { session }).catch(
-      (error) => {
-        if (error.code === "FileNotFound") return null;
-        throw error;
-      },
-    );
+    const effectiveActorId =
+      normalizeActorId(actorId) ||
+      this.sessionMeta.get(session)?.ownerActorId ||
+      null;
+    const restore = this.replay(
+      "session.events",
+      { session },
+      effectiveActorId ? { actorId: effectiveActorId } : {},
+    ).catch((error) => {
+      if (error.code === "FileNotFound") return null;
+      throw error;
+    });
     this.restorations.set(session, restore);
     try {
       return await restore;

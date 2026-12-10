@@ -7,6 +7,11 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { buildNativeEnv } from "./native-client.mjs";
+import { stripInternalPromptWrappers } from "./strings.mjs";
+import {
+  listProvisionedActorHomes,
+  syncActorCompanyKeyToHome,
+} from "./actor-workspace.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -234,19 +239,24 @@ export class CompanyControlPlane {
     };
   }
 
-  _personalEnv(extra = {}) {
+  _envForHome(targetHomeDir, extra = {}) {
+    const resolvedHome = targetHomeDir || this.homeDir;
     const base = buildNativeEnv({
       ...this.env,
-      HOME: this.homeDir,
+      HOME: resolvedHome,
     });
     return {
       ...base,
-      HOME: this.homeDir,
+      HOME: resolvedHome,
       FX_DISABLE_KEYCHAIN: "1",
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
       ...extra,
     };
+  }
+
+  _personalEnv(extra = {}) {
+    return this._envForHome(this.homeDir, extra);
   }
 
   _syncSettingsToCompanyHome() {
@@ -767,6 +777,26 @@ export class CompanyControlPlane {
       if (!publicKey) {
         throw new Error(`Failed to create company-key for ${keyHandle}`);
       }
+      // If this scoped actor already has an isolated actor home under
+      // `<baseHome>/actors/<safeActorId>/`, mirror their own Ed25519 signing seed
+      // (0600) so `fossil_workspace(action: "promote_capability")` inside their
+      // isolated ui-host process can sign promotions cleanly.
+      try {
+        const actorHomeDir = path.join(
+          this.homeDir,
+          "actors",
+          toSafeActorDirName(cleanActorId),
+        );
+        if (
+          cleanActorId !== "local-owner" &&
+          fs.existsSync(path.join(actorHomeDir, ".fx"))
+        ) {
+          syncActorCompanyKeyToHome({
+            actorId: cleanActorId,
+            baseHomeDir: this.homeDir,
+          });
+        }
+      } catch {}
 
       const status = await this._runCompanyAdmin({
         version: "omos.company-admin/v1",
@@ -1023,7 +1053,7 @@ export class CompanyControlPlane {
     }
 
     const summary =
-      task?.definition?.objective ||
+      stripInternalPromptWrappers(task?.definition?.objective || "") ||
       primaryCapObj?.description ||
       `Promote capability ${capabilityId}`;
     const createdAtMs = Number(view.created_at_ms || task.created_at_ms || 0);
@@ -1279,7 +1309,7 @@ export class CompanyControlPlane {
         ? payload.files.map((f) => f?.path).filter(Boolean)
         : [];
       const summary =
-        task?.definition?.objective ||
+        stripInternalPromptWrappers(task?.definition?.objective || "") ||
         planCaps[0]?.description ||
         `Promote capability ${capabilityId}`;
 
@@ -1317,9 +1347,9 @@ export class CompanyControlPlane {
     });
   }
 
-  async syncApprovedCapabilities() {
+  async _loadApprovedCompanyBundle() {
     if (!this.enabled || !fs.existsSync(this.companyRepoPath)) {
-      return { synced: 0, capabilities: [], filesMaterialized: [] };
+      return null;
     }
     const trunkRev = await this._fossilBranchRevision("trunk");
     const companyDefRaw = await this._fossilCat("omniform/company.json", "trunk");
@@ -1351,24 +1381,23 @@ export class CompanyControlPlane {
     const companySkillResources = Array.isArray(companySpec.resources?.skills)
       ? companySpec.resources.skills
       : [];
+    const companyHierarchy = Array.isArray(
+      companySpec.semantic?.capabilityHierarchy,
+    )
+      ? companySpec.semantic.capabilityHierarchy
+      : [];
 
-    // Materialize portable skill files from company.fossil trunk into ~/.fx/skills/
-    // so every employee session immediately discovers them (never touching memory/).
-    const filesMaterialized = [];
     const skillFilesOnTrunk = trunkFiles.filter(
       (f) => f.startsWith("skills/") && isAllowedSyncPath(f),
     );
+    const skillPayloads = [];
     for (const relPath of skillFilesOnTrunk) {
       try {
         const content = await this._fossilCatBuffer(relPath, "trunk");
-        const dest = path.join(this.fxDir, relPath);
-        await fsp.mkdir(path.dirname(dest), { recursive: true });
-        await fsp.writeFile(dest, content);
-        filesMaterialized.push(relPath);
+        skillPayloads.push({ relPath, content });
       } catch {}
     }
 
-    // Write canonical company capability catalog snapshot for quick discovery.
     const catalogEntries = [];
     for (const cap of companyCaps) {
       if (!cap?.id) continue;
@@ -1385,16 +1414,219 @@ export class CompanyControlPlane {
         })),
       });
     }
+
+    return {
+      trunkRev,
+      promotedCapIds,
+      companyCaps,
+      companyReals,
+      companySkillResources,
+      companyHierarchy,
+      skillPayloads,
+      catalogEntries,
+    };
+  }
+
+  async _syncBundleToTargetHome(targetHomeDir, bundle) {
+    const targetFxDir = path.join(targetHomeDir, ".fx");
+    const filesMaterialized = [];
+    for (const { relPath, content } of bundle.skillPayloads) {
+      if (!isAllowedSyncPath(relPath)) continue;
+      try {
+        const dest = path.join(targetFxDir, relPath);
+        await fsp.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+        await fsp.writeFile(dest, content, { mode: 0o600 });
+        filesMaterialized.push(relPath);
+      } catch {}
+    }
+
+    let proposedDef = false;
+    let personalRepo = null;
+    const bindingPath = path.join(targetFxDir, "omos-workspace.json");
+    if (fs.existsSync(bindingPath)) {
+      try {
+        const binding = JSON.parse(fs.readFileSync(bindingPath, "utf8"));
+        if (typeof binding?.repository === "string" && binding.repository.trim()) {
+          personalRepo = binding.repository.trim();
+        }
+      } catch {}
+    }
+    if (!personalRepo) {
+      const candidate = path.join(targetFxDir, "instances", "personal.fossil");
+      if (fs.existsSync(candidate)) personalRepo = candidate;
+    }
+
+    if (
+      personalRepo &&
+      personalRepo !== this.companyRepoPath &&
+      fs.existsSync(personalRepo)
+    ) {
+      try {
+        const personalDefRaw = await this._fossilCat(
+          "omniform/company.json",
+          "trunk",
+          personalRepo,
+        );
+        const personalDef = JSON.parse(personalDefRaw);
+        const pSpec = (personalDef.spec = personalDef.spec || {});
+        pSpec.capabilities = Array.isArray(pSpec.capabilities)
+          ? pSpec.capabilities
+          : [];
+        pSpec.realisations = Array.isArray(pSpec.realisations)
+          ? pSpec.realisations
+          : [];
+        pSpec.resources =
+          pSpec.resources && typeof pSpec.resources === "object"
+            ? pSpec.resources
+            : {};
+        pSpec.resources.skills = Array.isArray(pSpec.resources.skills)
+          ? pSpec.resources.skills
+          : [];
+
+        const existingCapIds = new Set(pSpec.capabilities.map((c) => c?.id));
+        const existingRealIds = new Set(pSpec.realisations.map((r) => r?.id));
+        const existingSkillResIds = new Set(
+          pSpec.resources.skills.map((r) => r?.id),
+        );
+
+        let changed = false;
+        const addedCapIds = new Set();
+        for (const cap of bundle.companyCaps) {
+          if (!cap?.id || existingCapIds.has(cap.id)) continue;
+          if (bundle.promotedCapIds.size > 0 && !bundle.promotedCapIds.has(cap.id))
+            continue;
+          pSpec.capabilities.push(cap);
+          existingCapIds.add(cap.id);
+          addedCapIds.add(cap.id);
+          changed = true;
+        }
+
+        if (addedCapIds.size > 0) {
+          const neededResourceIds = new Set();
+          for (const real of bundle.companyReals) {
+            if (!real?.id || !addedCapIds.has(real.capability)) continue;
+            if (!existingRealIds.has(real.id)) {
+              pSpec.realisations.push(real);
+              existingRealIds.add(real.id);
+              changed = true;
+            }
+            for (const part of real.participants || []) {
+              if (part?.resource) neededResourceIds.add(part.resource);
+            }
+          }
+          for (const res of bundle.companySkillResources) {
+            if (!res?.id || !neededResourceIds.has(res.id)) continue;
+            if (!existingSkillResIds.has(res.id)) {
+              pSpec.resources.skills.push(res);
+              existingSkillResIds.add(res.id);
+              changed = true;
+            }
+          }
+          if (bundle.companyHierarchy.length > 0) {
+            pSpec.semantic =
+              pSpec.semantic && typeof pSpec.semantic === "object"
+                ? pSpec.semantic
+                : {};
+            pSpec.semantic.capabilityHierarchy = Array.isArray(
+              pSpec.semantic.capabilityHierarchy,
+            )
+              ? pSpec.semantic.capabilityHierarchy
+              : [];
+            const existingHier = new Set(
+              pSpec.semantic.capabilityHierarchy.map((h) => h?.capability),
+            );
+            for (const entry of bundle.companyHierarchy) {
+              if (
+                entry?.capability &&
+                addedCapIds.has(entry.capability) &&
+                !existingHier.has(entry.capability)
+              ) {
+                pSpec.semantic.capabilityHierarchy.push(entry);
+                existingHier.add(entry.capability);
+              }
+            }
+          }
+        }
+
+        if (changed) {
+          const defPath = path.join(
+            this.companyFxDir,
+            `sync-personal-def-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.json`,
+          );
+          writeFileAtomicSync(defPath, JSON.stringify(personalDef), 0o600);
+          try {
+            await this._runOmosJson(
+              ["fossil", "definition", "propose", defPath, "--json"],
+              { env: this._envForHome(targetHomeDir) },
+            );
+            proposedDef = true;
+          } finally {
+            try {
+              fs.unlinkSync(defPath);
+            } catch {}
+          }
+        }
+      } catch (err) {
+        this.logger?.warn?.(
+          `[company-control-plane] personal workspace sync warning (${targetHomeDir}): ${err?.message || err}`,
+        );
+      }
+    }
+
+    return {
+      homeDir: targetHomeDir,
+      filesMaterialized,
+      proposedDef,
+    };
+  }
+
+  async syncApprovedCapabilitiesToActorHome(actorHomeDir) {
+    if (!actorHomeDir || !this.enabled || !fs.existsSync(this.companyRepoPath)) {
+      return {
+        homeDir: actorHomeDir || null,
+        filesMaterialized: [],
+        proposedDef: false,
+      };
+    }
+    const bundle = await this._loadApprovedCompanyBundle();
+    if (!bundle) {
+      return {
+        homeDir: actorHomeDir,
+        filesMaterialized: [],
+        proposedDef: false,
+      };
+    }
+    return this._syncBundleToTargetHome(actorHomeDir, bundle);
+  }
+
+  async syncApprovedCapabilities() {
+    const bundle = await this._loadApprovedCompanyBundle();
+    if (!bundle) {
+      return {
+        synced: 0,
+        capabilities: [],
+        filesMaterialized: [],
+        syncedActorHomes: [],
+      };
+    }
+
+    // 1. Sync into the default host personal home (~/.fx/skills/ + default personal.fossil).
+    const defaultResult = await this._syncBundleToTargetHome(
+      this.homeDir,
+      bundle,
+    );
+
+    // 2. Write canonical company capability catalog snapshot for quick discovery.
     writeFileAtomicSync(
       this.catalogPath,
       JSON.stringify(
         {
           version: "omos.company-capabilities-sync/v1",
           workspace: this.workspaceId,
-          trunkRevision: trunkRev,
+          trunkRevision: bundle.trunkRev,
           syncedAt: new Date().toISOString(),
-          capabilities: catalogEntries,
-          files: filesMaterialized,
+          capabilities: bundle.catalogEntries,
+          files: defaultResult.filesMaterialized,
         },
         null,
         2,
@@ -1402,142 +1634,23 @@ export class CompanyControlPlane {
       0o600,
     );
 
-    // Sync any missing additive capability declarations into the bound personal
-    // workspace's omniform/company.json via `omos fossil definition propose` so
-    // realisation_selection discovers promoted company capabilities immediately.
-    let proposedPersonalDef = false;
-    const personalBindingPath = path.join(this.fxDir, "omos-workspace.json");
-    if (fs.existsSync(personalBindingPath)) {
-      try {
-        const binding = JSON.parse(fs.readFileSync(personalBindingPath, "utf8"));
-        const personalRepo = binding?.repository;
-        if (
-          personalRepo &&
-          personalRepo !== this.companyRepoPath &&
-          fs.existsSync(personalRepo)
-        ) {
-          const personalDefRaw = await this._fossilCat(
-            "omniform/company.json",
-            "trunk",
-            personalRepo,
-          );
-          const personalDef = JSON.parse(personalDefRaw);
-          const pSpec = (personalDef.spec = personalDef.spec || {});
-          pSpec.capabilities = Array.isArray(pSpec.capabilities)
-            ? pSpec.capabilities
-            : [];
-          pSpec.realisations = Array.isArray(pSpec.realisations)
-            ? pSpec.realisations
-            : [];
-          pSpec.resources =
-            pSpec.resources && typeof pSpec.resources === "object"
-              ? pSpec.resources
-              : {};
-          pSpec.resources.skills = Array.isArray(pSpec.resources.skills)
-            ? pSpec.resources.skills
-            : [];
-
-          const existingCapIds = new Set(pSpec.capabilities.map((c) => c?.id));
-          const existingRealIds = new Set(pSpec.realisations.map((r) => r?.id));
-          const existingSkillResIds = new Set(
-            pSpec.resources.skills.map((r) => r?.id),
-          );
-
-          let changed = false;
-          const addedCapIds = new Set();
-          for (const cap of companyCaps) {
-            if (!cap?.id || existingCapIds.has(cap.id)) continue;
-            if (promotedCapIds.size > 0 && !promotedCapIds.has(cap.id)) continue;
-            pSpec.capabilities.push(cap);
-            existingCapIds.add(cap.id);
-            addedCapIds.add(cap.id);
-            changed = true;
-          }
-
-          if (addedCapIds.size > 0) {
-            const neededResourceIds = new Set();
-            for (const real of companyReals) {
-              if (!real?.id || !addedCapIds.has(real.capability)) continue;
-              if (!existingRealIds.has(real.id)) {
-                pSpec.realisations.push(real);
-                existingRealIds.add(real.id);
-                changed = true;
-              }
-              for (const part of real.participants || []) {
-                if (part?.resource) neededResourceIds.add(part.resource);
-              }
-            }
-            for (const res of companySkillResources) {
-              if (!res?.id || !neededResourceIds.has(res.id)) continue;
-              if (!existingSkillResIds.has(res.id)) {
-                pSpec.resources.skills.push(res);
-                existingSkillResIds.add(res.id);
-                changed = true;
-              }
-            }
-            const companyHierarchy = Array.isArray(
-              companySpec.semantic?.capabilityHierarchy,
-            )
-              ? companySpec.semantic.capabilityHierarchy
-              : [];
-            if (companyHierarchy.length > 0) {
-              pSpec.semantic =
-                pSpec.semantic && typeof pSpec.semantic === "object"
-                  ? pSpec.semantic
-                  : {};
-              pSpec.semantic.capabilityHierarchy = Array.isArray(
-                pSpec.semantic.capabilityHierarchy,
-              )
-                ? pSpec.semantic.capabilityHierarchy
-                : [];
-              const existingHier = new Set(
-                pSpec.semantic.capabilityHierarchy.map((h) => h?.capability),
-              );
-              for (const entry of companyHierarchy) {
-                if (
-                  entry?.capability &&
-                  addedCapIds.has(entry.capability) &&
-                  !existingHier.has(entry.capability)
-                ) {
-                  pSpec.semantic.capabilityHierarchy.push(entry);
-                  existingHier.add(entry.capability);
-                }
-              }
-            }
-          }
-
-          if (changed) {
-            const defPath = path.join(
-              this.companyFxDir,
-              `sync-personal-def-${process.pid}-${Date.now()}.json`,
-            );
-            writeFileAtomicSync(defPath, JSON.stringify(personalDef), 0o600);
-            try {
-              await this._runOmosJson(
-                ["fossil", "definition", "propose", defPath, "--json"],
-                { env: this._personalEnv() },
-              );
-              proposedPersonalDef = true;
-            } finally {
-              try {
-                fs.unlinkSync(defPath);
-              } catch {}
-            }
-          }
-        }
-      } catch (err) {
-        this.logger?.warn?.(
-          `[company-control-plane] personal workspace sync warning: ${err?.message || err}`,
-        );
-      }
+    // 3. Sync approved capabilities (skills/ + omniform/company.json) into EVERY
+    // provisioned per-actor isolated home under `<homeDir>/actors/*` so every
+    // employee immediately discovers and recycles newly approved Company Contracts.
+    const actorHomes = listProvisionedActorHomes(this.homeDir);
+    const syncedActorHomes = [];
+    for (const actorHome of actorHomes) {
+      const res = await this._syncBundleToTargetHome(actorHome, bundle);
+      syncedActorHomes.push(res);
     }
 
     return {
-      synced: catalogEntries.length,
-      trunkRevision: trunkRev,
-      capabilities: catalogEntries.map((c) => c.id),
-      filesMaterialized,
-      proposedPersonalDef,
+      synced: bundle.catalogEntries.length,
+      trunkRevision: bundle.trunkRev,
+      capabilities: bundle.catalogEntries.map((c) => c.id),
+      filesMaterialized: defaultResult.filesMaterialized,
+      proposedPersonalDef: defaultResult.proposedDef,
+      syncedActorHomes,
     };
   }
 }
