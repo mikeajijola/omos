@@ -289,6 +289,5 @@ export interface SessionIdentity {
   role: "owner" | "org_admin" | "user_admin" | "auditor" | "admin" | "member";
   demo: boolean;
   avatarUrl?: string | null;
-  adminHost?: string;
 }
 export const DEMO_ORG = "acme-demo";

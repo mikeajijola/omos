@@ -1,5 +1,4 @@
 import { useState, useEffect } from "react";
-import { ExternalLink, ShieldCheck } from "lucide-react";
 import {
   Link,
   bootstrap,
@@ -13,7 +12,6 @@ import { ProfileSettings } from "./profile-settings";
 import { ChannelsSettings } from "./channels-settings";
 import { providerCatalog } from "../../lib/models/catalog";
 import { useBranding } from "../../lib/ui/branding";
-import { useSessionIdentity } from "../layout/app-shell";
 const tabs = [
   "profile",
   "channels",
@@ -25,57 +23,9 @@ const tabs = [
   "interface",
   "advanced",
 ];
-function resolveFleetAdminUrl(sessionAdminHost?: string): string | null {
-  const surfaceMode = String((bootstrap as any)?.surfaceMode || "").trim().toLowerCase();
-  if (surfaceMode === "admin") return null;
-
-  let currentHostname = "";
-  if (typeof window !== "undefined") {
-    currentHostname = String(window.location?.hostname || "").trim().toLowerCase();
-    if (!currentHostname && typeof document !== "undefined" && document.referrer) {
-      try {
-        currentHostname = new URL(document.referrer).hostname.trim().toLowerCase();
-      } catch {
-        currentHostname = "";
-      }
-    }
-  }
-  if (currentHostname.startsWith("admin.")) return null;
-
-  const explicitHost = String(
-    sessionAdminHost || (bootstrap as any)?.adminHost || "",
-  )
-    .trim()
-    .replace(/^https?:\/\//i, "")
-    .replace(/\/+$/, "");
-  if (explicitHost) {
-    return `https://${explicitHost}/fleet`;
-  }
-  if (
-    currentHostname &&
-    currentHostname !== "localhost" &&
-    !/^\d+\.\d+\.\d+\.\d+$/.test(currentHostname)
-  ) {
-    return `https://admin.${currentHostname}/fleet`;
-  }
-  return null;
-}
 
 export function Settings({ section = "workspace" }: { section?: string }) {
   const brandSnapshot = useBranding();
-  const session = useSessionIdentity();
-  const effectiveRole = String(
-    session?.role || (bootstrap as any)?.session?.role || "",
-  )
-    .trim()
-    .toLowerCase();
-  const isOwnerOrAdmin =
-    effectiveRole === "owner" ||
-    effectiveRole === "admin" ||
-    effectiveRole === "org_admin";
-  const fleetAdminUrl = isOwnerOrAdmin
-    ? resolveFleetAdminUrl(session?.adminHost)
-    : null;
   const [data, setData] = useState<any>(null),
     [error, setError] = useState("");
   useEffect(() => {
@@ -113,27 +63,6 @@ export function Settings({ section = "workspace" }: { section?: string }) {
           <h1>Settings</h1>
           <p>Your agent, connected tools and interface preferences.</p>
         </div>
-        {fleetAdminUrl && (
-          <a
-            href={fleetAdminUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="workspace-button"
-            data-testid="fleet-admin-shortcut"
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "8px",
-              textDecoration: "none",
-              whiteSpace: "nowrap",
-              alignSelf: "center",
-            }}
-          >
-            <ShieldCheck size={15} />
-            <span>Fleet Admin Console</span>
-            <ExternalLink size={13} />
-          </a>
-        )}
       </header>
       <nav className="admin-tabs">
         {tabs.map((tab) => (

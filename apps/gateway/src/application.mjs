@@ -1308,7 +1308,6 @@ export async function createApplication({
             context,
             requestActor,
             isAdminOrigin: adminRequest,
-            adminHost,
             env,
             normalizedPublicOrigin,
             assistantName: getAssistantName(),
@@ -1449,7 +1448,6 @@ async function routeBridge({
   context,
   requestActor = extractRequestActor(req),
   isAdminOrigin = false,
-  adminHost = null,
   env = process.env,
   normalizedPublicOrigin = null,
   assistantName = "OmniSeed",
@@ -1693,12 +1691,6 @@ async function routeBridge({
     );
   if (method === "GET" && pathname === "/api/session") {
     const liveBranding = brandingStore ? brandingStore.getBranding() : null;
-    const normalizedRole = String(requestActor.role || "").trim().toLowerCase();
-    const isOwnerOrAdmin =
-      !requestActor.isScopedEmployee ||
-      normalizedRole === "owner" ||
-      normalizedRole === "admin" ||
-      normalizedRole === "org_admin";
     return send(res, 200, {
       userId: requestActor.actorId || "local-owner",
       actorId: requestActor.actorId || "local-owner",
@@ -1706,7 +1698,6 @@ async function routeBridge({
       name: requestActor.name,
       role: requestActor.role,
       isScopedEmployee: requestActor.isScopedEmployee,
-      ...(isOwnerOrAdmin && adminHost ? { adminHost } : {}),
       assistantName: liveBranding?.assistantName || assistantName,
       companyName: liveBranding?.companyName || "OmniSeed",
       ...(liveBranding ? { branding: liveBranding } : {}),
