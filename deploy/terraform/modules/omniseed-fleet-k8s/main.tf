@@ -1382,7 +1382,8 @@ resource "kubernetes_pod_disruption_budget_v1" "caddy" {
 }
 
 resource "kubernetes_persistent_volume_claim_v1" "telegram_state" {
-  count = local.telegram_enabled ? 1 : 0
+  count            = local.telegram_enabled ? 1 : 0
+  wait_until_bound = false
 
   metadata {
     name      = "telegram-bot-state"

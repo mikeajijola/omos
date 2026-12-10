@@ -36,7 +36,7 @@ jobs:
 
       - name: Build fx binary
         run: |
-          zig build -Doptimize=ReleaseSafe
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline
           chmod 0755 zig-out/bin/fx
           ./zig-out/bin/fx --version
 
