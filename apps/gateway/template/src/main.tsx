@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { AppShell } from "./components/layout/app-shell";
 import { WorkExperience } from "./components/admin/work-experience";
 import { UIActivity } from "./components/native/ui-activity";
-import { Context } from "./components/native/context";
+import { ContractsPage } from "./components/native/contracts-page";
 import { Settings } from "./components/native/settings";
 import { Browser } from "./components/native/browser";
 import { Calendar } from "./components/native/calendar";
@@ -33,7 +33,8 @@ function App() {
         bindings={(work as any)[workSection]}
       />
     );
-  } else if (kind === "context") page = <Context />;
+  } else if (kind === "contracts" || kind === "context")
+    page = <ContractsPage />;
   else if (kind === "browser") page = <Browser />;
   else if (kind === "calendar") page = <Calendar />;
   else if (kind === "admin") {

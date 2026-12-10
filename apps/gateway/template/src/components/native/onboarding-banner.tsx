@@ -547,7 +547,7 @@ export function OnboardingBanner() {
   const displayName = session?.name?.trim() || "there";
 
   // Default expanded ONLY on fresh /chat home with no active conversation and steps remaining.
-  // Always auto-collapsed on /browser, /documents, /calendar, /settings/*, /work, /context, or active chat.
+  // Always auto-collapsed on /browser, /documents, /calendar, /settings/*, /work, /contracts, /context, or active chat.
   const defaultExpanded = isChatHome && !hasActiveChat && !allDone;
   const isExpanded = userExpanded !== null ? userExpanded : defaultExpanded;
 

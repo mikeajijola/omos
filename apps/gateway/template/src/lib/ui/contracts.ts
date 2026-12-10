@@ -4,6 +4,7 @@ export type UIIcon =
   | "work"
   | "calendar"
   | "artifacts"
+  | "contracts"
   | "context"
   | "admin"
   | "settings";
@@ -21,6 +22,7 @@ export type UIRecord =
       type: "navigation";
       itemId: UIIcon;
       icon: UIIcon;
+      label?: string;
       href: string;
       order: number;
       group: "primary" | "utility";

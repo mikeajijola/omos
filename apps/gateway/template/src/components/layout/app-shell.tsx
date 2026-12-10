@@ -36,6 +36,7 @@ import { createContext, useContext, useEffect, useState, useRef } from "react";
 import {
   Box,
   CalendarDays,
+  FileCheck2,
   Globe,
   Layers3,
   MessageSquare,
@@ -45,7 +46,6 @@ import {
   Moon,
   Menu,
   Leaf,
-  Wallet,
   X,
   Maximize2,
 } from "lucide-react";
@@ -194,9 +194,22 @@ function WorkspaceShell({ children }: { children: React.ReactNode }) {
     function openChat() {
       setChatOpen(true);
     }
+    function prefillChat(event: Event) {
+      const detail = (event as CustomEvent<{ newConversation?: boolean }>)
+        .detail;
+      if (detail?.newConversation !== false) {
+        knownConversation.current = undefined;
+        setSelectedConversation(undefined);
+      }
+      setChatOpen(false);
+      navigate("/chat");
+    }
     window.addEventListener("omniseed:open-global-chat", openChat);
-    return () =>
+    window.addEventListener("omniseed:prefill-chat", prefillChat);
+    return () => {
       window.removeEventListener("omniseed:open-global-chat", openChat);
+      window.removeEventListener("omniseed:prefill-chat", prefillChat);
+    };
   }, []);
   useEffect(() => {
     if (chatOpen && !fullChat)
@@ -266,7 +279,8 @@ function WorkspaceShell({ children }: { children: React.ReactNode }) {
     work: Layers3,
     calendar: CalendarDays,
     artifacts: Box,
-    context: Wallet,
+    contracts: FileCheck2,
+    context: FileCheck2,
     admin: ShieldCheck,
     settings: ShieldCheck,
   };
@@ -280,8 +294,8 @@ function WorkspaceShell({ children }: { children: React.ReactNode }) {
       id: record.itemId,
       recordId: record.id,
       href: record.href,
-      label: labels[record.itemId],
-      icon: icons[record.icon],
+      label: record.label || labels[record.itemId],
+      icon: icons[record.icon] || FileCheck2,
     }));
   if (!shell || projectionError)
     return (
@@ -430,6 +444,11 @@ function WorkspaceShell({ children }: { children: React.ReactNode }) {
                                                           path.startsWith(
                                                             href,
                                                           ) ||
+                                                          (href ===
+                                                            "/contracts" &&
+                                                            path.startsWith(
+                                                              "/context",
+                                                            )) ||
                                                           (href === "/chat" &&
                                                             path === "/")
                                                             ? "active"

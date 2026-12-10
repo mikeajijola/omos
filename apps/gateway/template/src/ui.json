@@ -63,11 +63,12 @@
     },
     {
       "value": {
-        "id": "nav.context",
+        "id": "nav.contracts",
         "type": "navigation",
-        "itemId": "context",
-        "href": "/context",
-        "icon": "context",
+        "itemId": "contracts",
+        "label": "Contracts",
+        "href": "/contracts",
+        "icon": "contracts",
         "order": 3,
         "group": "primary"
       }
@@ -177,11 +178,20 @@
     },
     {
       "value": {
+        "id": "page.contracts",
+        "type": "page",
+        "path": "/contracts",
+        "root": "component.contracts",
+        "title": "Contracts"
+      }
+    },
+    {
+      "value": {
         "id": "page.7",
         "type": "page",
         "path": "/context",
-        "root": "component.context",
-        "title": "context"
+        "root": "component.contracts",
+        "title": "Contracts"
       }
     },
     {
@@ -246,9 +256,17 @@
     },
     {
       "value": {
+        "id": "component.contracts",
+        "type": "component",
+        "renderer": "contracts",
+        "props": {}
+      }
+    },
+    {
+      "value": {
         "id": "component.context",
         "type": "component",
-        "renderer": "context",
+        "renderer": "contracts",
         "props": {}
       }
     },
@@ -1180,7 +1198,7 @@
           "n92": {
             "props": {
               "className": "composer-context",
-              "href": "/context"
+              "href": "/contracts"
             },
             "children": [
               {
@@ -2799,8 +2817,8 @@
           {
             "icon": "FileText",
             "label": "Explore the workspace",
-            "description": "Find files, skills and memory",
-            "text": "Show me the files, skills and memory available in my workspace."
+            "description": "Find files and company contracts",
+            "text": "Show me the files and company contracts available in my workspace."
           }
         ]
       }

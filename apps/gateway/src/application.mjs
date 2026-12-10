@@ -26,6 +26,7 @@ import {
 } from "./gateway/work-status.mjs";
 import { handlePersonalDocumentsRequest } from "./gateway/personal-documents.mjs";
 import { handleWorkspaceExportRequest } from "./gateway/workspace-export.mjs";
+import { buildActorContractsPayload } from "./gateway/contracts-catalog.mjs";
 const root = path.resolve(import.meta.dirname, "..");
 const TRUSTED_ACTOR_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 export function extractRequestActor(req) {
@@ -1028,6 +1029,18 @@ export async function createApplication({
           companyName: brandingStore?.getBranding?.()?.companyName || null,
         });
         return;
+      }
+      if (req.method === "GET" && url.pathname === "/api/contracts") {
+        return await handleContractsRequest({
+          res,
+          requestActor,
+          isAdminOrigin: adminRequest,
+          project,
+          gateway,
+          native,
+          nativeSnapshotCache,
+          env,
+        });
       }
       if (
         url.pathname === "/api/host/branding" ||
@@ -2271,6 +2284,18 @@ async function routeBridge({
     );
     return send(res, 200, { revision, ...reply.data });
   }
+  if (method === "GET" && pathname === "/api/contracts") {
+    return await handleContractsRequest({
+      res,
+      requestActor,
+      isAdminOrigin,
+      project,
+      gateway,
+      native,
+      nativeSnapshotCache,
+      env,
+    });
+  }
   if (method === "GET" && pathname === "/api/native/context") {
     const scopedActorId =
       requestActor.isScopedEmployee && requestActor.actorId
@@ -2368,6 +2393,44 @@ async function routeBridge({
   return send(res, 404, {
     error: "This capability is not provided by the native workspace host.",
   });
+}
+
+async function handleContractsRequest({
+  res,
+  requestActor,
+  isAdminOrigin = false,
+  project,
+  gateway,
+  native,
+  nativeSnapshotCache = null,
+  env = process.env,
+}) {
+  if (isAdminOrigin) {
+    return send(res, 404, {
+      error: "Personal workspace routes are disabled on the Admin origin",
+    });
+  }
+  let nativeFiles = [];
+  if (!requestActor?.isScopedEmployee && native) {
+    try {
+      const state = nativeSnapshotCache
+        ? await nativeSnapshotCache.get("fossil.status", { actorId: null })
+        : await native.request("snapshot", { action: "fossil.status" });
+      if (Array.isArray(state?.files)) nativeFiles = state.files;
+    } catch {}
+  }
+  const payload = await buildActorContractsPayload({
+    requestActor,
+    projectDir: project,
+    homeDir: env?.HOME || os.homedir(),
+    companyControlPlane: gateway?.companyControlPlane || null,
+    actorMint: gateway?.actors || null,
+    listPersonalMemoryFiles,
+    readPersonalMemoryFile,
+    nativeFiles,
+    env,
+  });
+  return send(res, 200, payload);
 }
 
 function formatArtifactTitle(file) {

@@ -194,11 +194,36 @@ export function ChatExperience({
     icon: icons[prompt.icon],
   }));
   const [newConversationVersion, setNewConversationVersion] = useState(0);
+  const pendingPrefill = useRef<string | null>(null);
   useEffect(() => {
     const reset = () => setNewConversationVersion((version) => version + 1);
+    const prefill = (event: Event) => {
+      const detail = (
+        event as CustomEvent<{ text?: string; newConversation?: boolean }>
+      ).detail;
+      const text = typeof detail?.text === "string" ? detail.text : "";
+      if (!text.trim()) return;
+      try {
+        window.sessionStorage?.removeItem("omniseed:pending-chat-prefill");
+      } catch {}
+      if (detail?.newConversation !== false) {
+        pendingPrefill.current = text;
+        setNewConversationVersion((version) => version + 1);
+      } else {
+        setInput(text);
+      }
+      requestAnimationFrame(() => {
+        document
+          .querySelector<HTMLTextAreaElement>("#global-chat textarea")
+          ?.focus();
+      });
+    };
     window.addEventListener("omniseed:new-global-conversation", reset);
-    return () =>
+    window.addEventListener("omniseed:prefill-chat", prefill);
+    return () => {
       window.removeEventListener("omniseed:new-global-conversation", reset);
+      window.removeEventListener("omniseed:prefill-chat", prefill);
+    };
   }, []);
   const [classifiedConversation, setClassifiedConversation] =
     useState(conversationId);
@@ -519,7 +544,22 @@ export function ChatExperience({
     const epoch = ++routeEpoch.current;
     updateAttachments(() => []);
     inputHistory.current = null;
-    if (routeEpoch.current > 1) setInput("");
+    if (pendingPrefill.current !== null) {
+      setInput(pendingPrefill.current);
+      pendingPrefill.current = null;
+    } else if (routeEpoch.current === 1) {
+      try {
+        const stored = window.sessionStorage?.getItem(
+          "omniseed:pending-chat-prefill",
+        );
+        if (stored) {
+          window.sessionStorage.removeItem("omniseed:pending-chat-prefill");
+          setInput(stored);
+        }
+      } catch {}
+    } else if (routeEpoch.current > 1) {
+      setInput("");
+    }
     setError("");
     setBusy(false);
     following.current = true;

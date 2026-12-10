@@ -325,8 +325,9 @@ function PortableWorkspaceBackupCard() {
       <h2 id="portable-workspace-backup-heading">Portable Workspace Backup</h2>
       <p>
         Download your own portable workspace archive, including your standalone{" "}
-        <code>.fossil</code> repository, My Uploads, personal Context memory,
-        check-ins, and conversations. Strictly private to your account.
+        <code>.fossil</code> repository, My Uploads, personal remembered
+        preferences, check-ins, and conversations. Strictly private to your
+        account.
       </p>
       <div className="admin-health-row">
         <div>
