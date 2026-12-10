@@ -45,6 +45,8 @@ COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 
 RUN chmod 0755 /opt/fx /usr/local/bin/fossil /usr/local/bin/entrypoint.sh \
   && ln -sf /opt/fx /usr/local/bin/omos \
+  && /opt/fx --version \
+  && /usr/local/bin/fossil version \
   && mkdir -p /data/tool-output /data/downloads \
   && chown -R 1000:1000 /data/tool-output /data/downloads
 

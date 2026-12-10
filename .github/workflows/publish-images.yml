@@ -19,10 +19,15 @@ concurrency:
 jobs:
   build-fx:
     name: Build fx (linux-x86_64)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libsqlite3-dev pkg-config
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -31,7 +36,7 @@ jobs:
 
       - name: Build fx binary
         run: |
-          zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux
+          zig build -Doptimize=ReleaseSafe
           chmod 0755 zig-out/bin/fx
           ./zig-out/bin/fx --version
 

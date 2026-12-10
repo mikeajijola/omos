@@ -70,7 +70,9 @@ COPY scripts/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh
 RUN chmod 0755 /opt/fx /usr/local/bin/fossil /usr/local/bin/worker-entrypoint.sh \
   && chmod -R a+rX /opt/skills \
   && chmod 0644 /opt/omos-workspace.json \
-  && ln -sf /opt/fx /usr/local/bin/omos
+  && ln -sf /opt/fx /usr/local/bin/omos \
+  && /opt/fx --version \
+  && /usr/local/bin/fossil version
 
 # Unbounded internal actor/agent steps: contracts govern progress and stalls,
 # while token/spend budgets are enforced externally at the gateway/provider layer.
