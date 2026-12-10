@@ -4889,6 +4889,8 @@ test {
     _ = @import("core/workspace/request_routing.zig");
     _ = @import("core/workspace/request_plan.zig");
     _ = @import("core/workspace/realisation_selection.zig");
+    _ = @import("core/workspace/ollaya_contract_select.zig");
+    _ = @import("core/workspace/tool_select.zig");
     _ = @import("core/tooling/canonical_tool_output.zig");
     _ = @import("core/mcp/result_projection.zig");
     _ = @import("core/workspace/canonical_tool_outputs.zig");

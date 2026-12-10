@@ -122,8 +122,11 @@ export interface BrandingConfig {
 
 export type ResolvedBrandingConfig = Required<BrandingConfig>;
 
+export type ClassifierApi = "" | "systemone" | "openai";
+
 export interface ClassifierConfig {
   url?: string;
+  api?: ClassifierApi;
   model?: string;
   contractSelect?: string;
   toolSelect?: boolean;
@@ -379,6 +382,13 @@ function validateClassifierUrl(raw: string): string {
 function resolveClassifierConfig(args: OmniSeedFleetArgs): ResolvedClassifierConfig {
   const c = args.classifier ?? {};
   const url = validateClassifierUrl(c.url ?? "");
+  const apiRaw = String(c.api ?? "").trim();
+  if (apiRaw !== "" && apiRaw !== "systemone" && apiRaw !== "openai") {
+    throw new Error(
+      `Invalid classifier.api "${apiRaw}": expected "", "systemone", or "openai".`,
+    );
+  }
+  const api = apiRaw as ClassifierApi;
   const model = String(c.model ?? "").trim();
   const contractSelect = String(c.contractSelect ?? "").trim();
   if (contractSelect !== "" && !["ollaya", "heuristic"].includes(contractSelect)) {
@@ -387,7 +397,7 @@ function resolveClassifierConfig(args: OmniSeedFleetArgs): ResolvedClassifierCon
     );
   }
   const toolSelect = Boolean(c.toolSelect);
-  return { url, model, contractSelect, toolSelect };
+  return { url, api, model, contractSelect, toolSelect };
 }
 
 export const DEFAULT_IMAGES: Required<ImageConfig> = Object.freeze({
@@ -1137,6 +1147,9 @@ export function buildK8sFleetResources(
   const classifierEnv: Array<{ name: string; value: string }> = [];
   if (cfg.classifier.url) {
     classifierEnv.push({ name: "OMOS_CLASSIFIER_URL", value: cfg.classifier.url });
+  }
+  if (cfg.classifier.api) {
+    classifierEnv.push({ name: "OMOS_CLASSIFIER_API", value: cfg.classifier.api });
   }
   if (cfg.classifier.model) {
     classifierEnv.push({ name: "OMOS_CLASSIFIER_MODEL", value: cfg.classifier.model });

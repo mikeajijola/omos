@@ -21,6 +21,7 @@ export {
   type AutoscalingConfig,
   type BrandingConfig,
   type ChannelsConfig,
+  type ClassifierApi,
   type ClassifierConfig,
   type CloudProvider,
   type ImageConfig,

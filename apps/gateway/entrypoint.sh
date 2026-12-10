@@ -31,6 +31,7 @@ lock_private_state_perms() {
     "$FX_DIR/sessions" \
     "$FX_DIR/backups" \
     "$FX_DIR/fossil" \
+    "$FX_DIR/instances" \
     "$FX_DIR/company-keys" \
     "$FX_DIR/company-promote" \
     "$FX_DIR/company-control-plane-home" \
@@ -41,12 +42,15 @@ lock_private_state_perms() {
     fi
   done
   for tree in \
-    "$FX_DIR/sessions" \
-    "$FX_DIR/backups" \
-    "$FX_DIR/company-keys" \
-    "$FX_DIR/company-promote" \
-    "$FX_DIR/company-control-plane-home/.fx"; do
+    "$FX_DIR" \
+    "$HOME_DIR"/actors/*/.fx; do
     if [[ -d "$tree" ]]; then
+      parent_dir="$(dirname "$tree")"
+      if [[ "$parent_dir" != "$HOME_DIR" ]] && [[ -d "$parent_dir" ]]; then
+        chmod g-s "$parent_dir" 2>/dev/null || true
+        chmod 0700 "$parent_dir" 2>/dev/null || true
+      fi
+      find "$tree" -type d -exec chmod g-s {} + 2>/dev/null || true
       find "$tree" -type d -exec chmod 0700 {} + 2>/dev/null || true
       find "$tree" -type f -exec chmod 0600 {} + 2>/dev/null || true
     fi

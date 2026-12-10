@@ -229,6 +229,7 @@ test("Fix 2: buildNativeEnv strips ALL privileged control-plane secrets and forw
     OMOS_REVIEW_MODEL: "gemini-2.5-flash",
     OMOS_CONTRACT_REVIEW_MODEL: "gemini-2.5-flash",
     OMOS_CLASSIFIER_URL: "http://ollaya.internal:11435",
+    OMOS_CLASSIFIER_API: "  openai  ",
     OMOS_CLASSIFIER_MODEL: "winnow:e4b",
     OMOS_CONTRACT_SELECT: "ollaya",
     OMOS_TOOL_SELECT: "1",
@@ -271,6 +272,7 @@ test("Fix 2: buildNativeEnv strips ALL privileged control-plane secrets and forw
   assert.equal(clean.OMOS_REVIEW_MODEL, "gemini-2.5-flash");
   assert.equal(clean.OMOS_CONTRACT_REVIEW_MODEL, "gemini-2.5-flash");
   assert.equal(clean.OMOS_CLASSIFIER_URL, "http://ollaya.internal:11435");
+  assert.equal(clean.OMOS_CLASSIFIER_API, "openai");
   assert.equal(clean.OMOS_CLASSIFIER_MODEL, "winnow:e4b");
   assert.equal(clean.OMOS_CONTRACT_SELECT, "ollaya");
   assert.equal(clean.OMOS_TOOL_SELECT, "1");
@@ -280,15 +282,20 @@ test("Fix 2: buildNativeEnv strips ALL privileged control-plane secrets and forw
     "/data/omos-home/.fx/company-promote/alice/CONFIG.json",
   );
 
-  // Empty K8s classifier URL default must NOT leak as empty string; explicit heuristic/0 overrides are preserved
+  // Empty K8s classifier URL & API defaults must NOT leak as empty strings; explicit heuristic/0 overrides are preserved
   const emptyUrlEnv = buildNativeEnv({
     HOME: "/data/omos-home",
     OMOS_CLASSIFIER_URL: "   ",
+    OMOS_CLASSIFIER_API: "   ",
     OMOS_CONTRACT_SELECT: "heuristic",
     OMOS_TOOL_SELECT: "0",
   });
   assert.equal(
     Object.prototype.hasOwnProperty.call(emptyUrlEnv, "OMOS_CLASSIFIER_URL"),
+    false,
+  );
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(emptyUrlEnv, "OMOS_CLASSIFIER_API"),
     false,
   );
   assert.equal(emptyUrlEnv.OMOS_CONTRACT_SELECT, "heuristic");
@@ -307,6 +314,11 @@ test("Wave 1 Polish Fix A: PROMOTION_PROMPT_RE ignores plain fossil_workspace au
     "Help me promote our summer campaign on LinkedIn",
     "Read the policy document and summarize key risks",
     "Sort the table in descending order",
+    "Sort the table in ascending order",
+    "Review approved company capabilities",
+    "How many company capabilities are available?",
+    "List our company contracts",
+    "Inspect company truth",
   ];
   for (const prompt of nonPromotionPrompts) {
     assert.equal(
@@ -318,12 +330,14 @@ test("Wave 1 Polish Fix A: PROMOTION_PROMPT_RE ignores plain fossil_workspace au
 
   const promotionPrompts = [
     "Please distill and promote this task to Company Capabilities",
+    "Distill and promote this capability to company truth",
     "Call fossil_workspace action distill_capability on my accepted task",
     "Run promote_capability to submit this for Fleet Admin approval",
+    "promote_capability",
     "Promote this accepted workflow into a reusable capability",
     "Distill this task into a capability for the team",
     "Publish this checklist as a company contract",
-    "Add this verified workflow to company truth",
+    "Submit this verified workflow to company truth",
     "Ascend this capability to the organization",
   ];
   for (const prompt of promotionPrompts) {

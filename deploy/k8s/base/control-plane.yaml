@@ -126,12 +126,25 @@ spec:
           args:
             - |
               mkdir -p /data/workspace/omos /data/omos-home/thread-repos /data/omos-home/.fx
-              # Clear Kubernetes fsGroup setgid bit and lock private state permissions
+              # Clear Kubernetes fsGroup setgid bit and recursively lock private state
+              # permissions across both /data/omos-home/.fx and /data/omos-home/actors/*/.fx
               # so omos never logs private_state_permissions_unsupported after restarts.
               chmod g-s /data/omos-home/.fx 2>/dev/null || true
               chmod 0700 /data/omos-home/.fx 2>/dev/null || true
               [ -f /data/omos-home/.fx/settings.json ] && chmod 0600 /data/omos-home/.fx/settings.json 2>/dev/null || true
               [ -f /data/omos-home/.fx/settings.lock ] && chmod 0600 /data/omos-home/.fx/settings.lock 2>/dev/null || true
+              for fx_root in /data/omos-home/.fx /data/omos-home/actors/*/.fx; do
+                if [ -d "$fx_root" ]; then
+                  parent_dir="$(dirname "$fx_root")"
+                  if [ "$parent_dir" != "/data/omos-home" ] && [ -d "$parent_dir" ]; then
+                    chmod g-s "$parent_dir" 2>/dev/null || true
+                    chmod 0700 "$parent_dir" 2>/dev/null || true
+                  fi
+                  find "$fx_root" -type d -exec chmod g-s {} + 2>/dev/null || true
+                  find "$fx_root" -type d -exec chmod 0700 {} + 2>/dev/null || true
+                  find "$fx_root" -type f -exec chmod 0600 {} + 2>/dev/null || true
+                fi
+              done
               if [ -n "${LITESTREAM_S3_BUCKET:-}" ]; then
                 litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/workspace/omos/omos.fossil
                 litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/omos-home/thread-repos/threads.sqlite
@@ -207,6 +220,8 @@ spec:
             # contract selection, and tool selection (e.g. ollaya / winnow:e4b or any
             # OpenAI/Ollama-compatible endpoint). Override via Kustomize patch when used.
             - name: OMOS_CLASSIFIER_URL
+              value: ""
+            - name: OMOS_CLASSIFIER_API
               value: ""
             - name: OMOS_CLASSIFIER_MODEL
               value: ""
@@ -369,7 +384,7 @@ spec:
             name: litestream-config
         - name: tmp
           emptyDir:
-            sizeLimit: 512Mi
+            sizeLimit: 2Gi
   volumeClaimTemplates:
     - metadata:
         name: omos-workspace

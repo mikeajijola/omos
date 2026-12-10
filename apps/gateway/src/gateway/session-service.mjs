@@ -148,11 +148,33 @@ function inferProviderFromModel(model, fallback = "native") {
   return fallback || "native";
 }
 
+function coerceEventText(value) {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => {
+        if (typeof item === "string") return item;
+        if (item && typeof item === "object") {
+          if (typeof item.text === "string") return item.text;
+          if (typeof item.message === "string") return item.message;
+        }
+        return "";
+      })
+      .filter(Boolean)
+      .join(" ");
+  }
+  if (value && typeof value === "object") {
+    if (typeof value.text === "string") return value.text;
+    if (typeof value.message === "string") return value.message;
+  }
+  return "";
+}
+
 const LOGIN_PROMPT_RE =
   /\b(?:log\s*in|login|sign\s*in|signin|password|2fa|two-factor|otp|authenticate)\b/i;
 
 export const PROMOTION_PROMPT_RE =
-  /\b(?:distill_capability|promote_capability|promot(?:e|ing|ion).*capabilit(?:y|ies)|distill(?:ed|ing|ation)?.*capabilit(?:y|ies)|company\s+capabilit(?:y|ies)|company\s+contracts?|company\s+truth|ascend(?:ed|ing)?)\b/i;
+  /\b(?:distill_capability|promote_capability|distill(?:ed|ing|ation)?\b.*\bcapabilit(?:y|ies)|promot(?:e|ed|ing|ion)\b.*\b(?:capabilit(?:y|ies)|contracts?|truth|company)|ascend(?:ed|ing)?\b.*\b(?:capabilit(?:y|ies)|contracts?|truth|company)|(?:publish(?:ed|ing)?|submit(?:ted|ting)?)\b.*\b(?:company\s+capabilit(?:y|ies)|company\s+contracts?|company\s+truth))\b/i;
 
 function buildVaultLoginHint(rawUserText, trustTier, env) {
   if (normalizeTrustTier(trustTier, "private") !== "private") return "";
@@ -1052,7 +1074,8 @@ export class SessionService extends EventEmitter {
       turn._textDeltas = 0;
     }
     if (data.type === "text_delta") {
-      turn.text += data.text || "";
+      const deltaText = coerceEventText(data.text);
+      turn.text += deltaText;
       turn._textDeltas = (turn._textDeltas || 0) + 1;
       const shouldPersistDelta = turn._textDeltas === 1 || turn._textDeltas >= 32;
       if (turn._textDeltas >= 32) {
@@ -1064,6 +1087,7 @@ export class SessionService extends EventEmitter {
         this.repos &&
         turn.branch &&
         turn.branch !== "main" &&
+        typeof turn.text === "string" &&
         turn.text.trim()
       ) {
         this.repos.recordBranchAssistantMessage({
@@ -1254,8 +1278,11 @@ export class SessionService extends EventEmitter {
         });
       }
     }
-    if (data.type === "notice" && isContextOverflowError(data.text)) {
-      turn._overflowSignal = flattenUtf8(data.text);
+    if (data.type === "notice") {
+      const noticeText = coerceEventText(data.text);
+      if (isContextOverflowError(noticeText)) {
+        turn._overflowSignal = flattenUtf8(noticeText);
+      }
     }
     if (data.type === "error") {
       turn.error = flattenUtf8(data.code || data.message || "Turn error");
@@ -2820,7 +2847,8 @@ export class SessionService extends EventEmitter {
   }
 
   envelope(turn, event) {
-    const d = event.data;
+    const d = event?.data;
+    if (!d || typeof d !== "object") return null;
     const meta = this.turnEnvelopeMeta(turn);
     switch (d.type) {
       case "session":
@@ -2828,8 +2856,13 @@ export class SessionService extends EventEmitter {
           type: "session",
           data: { conversationId: d.session_id, ...meta },
         };
-      case "text_delta":
-        return { type: "text", data: { text: d.text } };
+      case "text_delta": {
+        if (typeof d.text === "string") {
+          return { type: "text", data: { text: d.text } };
+        }
+        const coerced = coerceEventText(d.text);
+        return coerced ? { type: "text", data: { text: coerced } } : null;
+      }
       case "assistant_started":
       case "assistant_restarted":
         return { type: "message.replace", data: { text: "" } };
@@ -2866,10 +2899,10 @@ export class SessionService extends EventEmitter {
           },
         };
       }
-      case "notice":
-        return d.text.trim()
-          ? { type: "status", data: { label: d.text.trim() } }
-          : null;
+      case "notice": {
+        const label = coerceEventText(d.text).trim();
+        return label ? { type: "status", data: { label } } : null;
+      }
       case "turn_end":
         return turn.error
           ? { type: "error", data: { message: turn.error, ...meta } }

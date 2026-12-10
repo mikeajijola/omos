@@ -160,12 +160,48 @@ pub fn classifyDeliverable(prompt: []const u8) ?request_plan.Capability {
     return null;
 }
 
+pub const ResolvedCapability = struct {
+    capability_id: []const u8,
+    builtin: ?request_plan.Capability = null,
+};
+
+/// Resolve the affected capability ID against the live workspace declaration
+/// when `OMOS_CONTRACT_SELECT=ollaya` is enabled (supporting promoted company
+/// capabilities in addition to starter capabilities), falling back to classifier
+/// output and deterministic deliverable analysis. Caller owns `capability_id`
+/// in `alloc` when dynamically allocated.
+pub fn resolveCapabilityId(
+    alloc: Allocator,
+    declaration: ?model.Declaration,
+    result: ?classification.Result,
+    prompt: []const u8,
+) ?ResolvedCapability {
+    const contract_select = @import("ollaya_contract_select.zig");
+    if (contract_select.enabled()) {
+        if (contract_select.selectDynamic(alloc, declaration, prompt, null, null) catch null) |selected| {
+            return .{
+                .capability_id = alloc.dupe(u8, selected.capability_id) catch selected.capability_id,
+                .builtin = selected.builtin,
+            };
+        }
+    }
+    if (result) |classified| {
+        if (request_plan.select(classified)) |selected| {
+            return .{ .capability_id = @tagName(selected), .builtin = selected };
+        }
+    }
+    if (classifyDeliverable(prompt)) |selected| {
+        return .{ .capability_id = @tagName(selected), .builtin = selected };
+    }
+    return null;
+}
+
 /// Resolve capability using classifier output first, falling back to
 /// deterministic deliverable analysis when the route is `work` but the
 /// secondary capability probability distribution is flat.
 pub fn resolveCapability(result: ?classification.Result, prompt: []const u8) ?request_plan.Capability {
     // Config-gated selection: when OMOS_CONTRACT_SELECT=ollaya (legacy
-    // OMOS_OLLAYA_CONTRACT_SELECT=1), ask the winnow decision model to pick a
+    // OMOS_OLLAYA_CONTRACT_SELECT=1), ask the decision model to pick a
     // capability/realisation instead of the deterministic keyword rules. Any
     // miss falls back to the existing path.
     const experiment = @import("ollaya_contract_select.zig");

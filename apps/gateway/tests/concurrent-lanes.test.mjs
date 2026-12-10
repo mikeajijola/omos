@@ -504,6 +504,7 @@ test("1. Simultaneous Cross-Employee Execution: alice, bob, carol execute in tru
     idleTimeoutMs: 120,
     env: {
       OMOS_CLASSIFIER_URL: "http://ollaya.internal:11435",
+      OMOS_CLASSIFIER_API: "systemone",
       OMOS_CLASSIFIER_MODEL: "winnow:e4b",
       OMOS_CONTRACT_SELECT: "ollaya",
       OMOS_TOOL_SELECT: "1",
@@ -546,6 +547,7 @@ test("1. Simultaneous Cross-Employee Execution: alice, bob, carol execute in tru
       spawned[0].meta.env.OMOS_CLASSIFIER_URL,
       "http://ollaya.internal:11435",
     );
+    assert.equal(spawned[0].meta.env.OMOS_CLASSIFIER_API, "systemone");
     assert.equal(spawned[0].meta.env.OMOS_CLASSIFIER_MODEL, "winnow:e4b");
     assert.equal(spawned[0].meta.env.OMOS_CONTRACT_SELECT, "ollaya");
     assert.equal(spawned[0].meta.env.OMOS_TOOL_SELECT, "1");
@@ -577,6 +579,7 @@ test("1. Simultaneous Cross-Employee Execution: alice, bob, carol execute in tru
         runner.meta.env.OMOS_CLASSIFIER_URL,
         "http://ollaya.internal:11435",
       );
+      assert.equal(runner.meta.env.OMOS_CLASSIFIER_API, "systemone");
       assert.equal(runner.meta.env.OMOS_CLASSIFIER_MODEL, "winnow:e4b");
       assert.equal(runner.meta.env.OMOS_CONTRACT_SELECT, "ollaya");
       assert.equal(runner.meta.env.OMOS_TOOL_SELECT, "1");
@@ -1335,3 +1338,134 @@ test(
     }
   },
 );
+
+test("6. Non-string d.text payloads in notice/text_delta events never throw TypeError during SSE handling", async () => {
+  const tmpRoot = makeTempDir("omos-nonstring-text-");
+  const homeDir = path.join(tmpRoot, "omos-home");
+  const projectDir = path.join(tmpRoot, "project");
+  const repoDir = path.join(tmpRoot, "repos");
+  fs.mkdirSync(path.join(homeDir, ".fx"), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(projectDir, { recursive: true });
+
+  const spawned = [];
+  const { app, srv, bridgeRequest } = await openAppWithBridge({
+    homeDir,
+    projectDir,
+    repoDir,
+    createClient: (meta) => {
+      const client = new IsolatedActorMockNative(meta);
+      spawned.push(client);
+      return client;
+    },
+  });
+
+  try {
+    // Direct unit checks on SessionService.envelope with malformed/non-string d.text
+    const dummyTurn = {
+      id: "turn-malformed",
+      branch: "main",
+      branchTitle: "Main",
+      trustTier: "private",
+      tools: [],
+      pending: [],
+    };
+    const nonStringPayloads = [
+      null,
+      undefined,
+      [],
+      {},
+      12345,
+      { text: "  Recovered notice  " },
+      ["Step A", { text: "Step B" }],
+    ];
+    for (const payload of nonStringPayloads) {
+      assert.doesNotThrow(() => {
+        app.gateway.sessions.envelope(dummyTurn, {
+          data: { type: "notice", text: payload },
+        });
+        app.gateway.sessions.envelope(dummyTurn, {
+          data: { type: "text_delta", text: payload },
+        });
+      });
+    }
+    assert.deepEqual(
+      app.gateway.sessions.envelope(dummyTurn, {
+        data: { type: "notice", text: { text: "  Recovered notice  " } },
+      }),
+      { type: "status", data: { label: "Recovered notice" } },
+    );
+    assert.deepEqual(
+      app.gateway.sessions.envelope(dummyTurn, {
+        data: { type: "notice", text: ["Step A", { text: "Step B" }] },
+      }),
+      { type: "status", data: { label: "Step A Step B" } },
+    );
+    assert.equal(
+      app.gateway.sessions.envelope(dummyTurn, {
+        data: { type: "notice", text: null },
+      }),
+      null,
+    );
+    assert.equal(
+      app.gateway.sessions.envelope(dummyTurn, {
+        data: { type: "notice", text: {} },
+      }),
+      null,
+    );
+
+    // End-to-end live SSE chat stream receiving non-string notice & text_delta events
+    const chatPromise = bridgeRequest({
+      method: "POST",
+      url: "/api/chat",
+      body: { text: "Check SSE resilience against non-string notice payloads" },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    const runner = spawned.find((r) => r.activeJob !== null);
+    assert.ok(runner, "Expected active runner for SSE resilience test");
+    const turnId = runner.activeJob;
+
+    let cursor = 1;
+    runner.emit("event", {
+      turn: turnId,
+      cursor: cursor++,
+      data: { type: "session", session_id: "sess-nonstring-1" },
+    });
+    runner.emit("event", {
+      turn: turnId,
+      cursor: cursor++,
+      data: { type: "assistant_started" },
+    });
+    for (const weirdText of [null, undefined, [], {}, 42, ["Checking", "status"]]) {
+      runner.emit("event", {
+        turn: turnId,
+        cursor: cursor++,
+        data: { type: "notice", text: weirdText },
+      });
+    }
+    runner.emit("event", {
+      turn: turnId,
+      cursor: cursor++,
+      data: { type: "text_delta", text: null },
+    });
+    runner.emit("event", {
+      turn: turnId,
+      cursor: cursor++,
+      data: { type: "text_delta", text: "SSE survived cleanly." },
+    });
+    runner.emit("event", {
+      turn: turnId,
+      cursor: cursor++,
+      data: { type: "turn_end", exit_code: 0 },
+    });
+
+    const res = await chatPromise;
+    assert.equal(res.status, 200);
+    assert.match(res.text, /Checking status/);
+    assert.match(res.text, /SSE survived cleanly\./);
+    assert.match(res.text, /"type":"complete"/);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

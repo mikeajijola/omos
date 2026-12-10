@@ -618,6 +618,20 @@ describe("Control Plane & Litestream configuration", () => {
       initArgs.includes("chmod 0600 /data/omos-home/.fx/settings.json"),
       "initContainer must lock settings.json to 0600"
     );
+    assert.ok(
+      initArgs.includes("/data/omos-home/actors/*/.fx"),
+      "initContainer must recursively lock /data/omos-home/actors/*/.fx"
+    );
+    assert.ok(
+      initArgs.includes('find "$fx_root" -type d -exec chmod g-s {} +') &&
+        initArgs.includes('find "$fx_root" -type d -exec chmod 0700 {} +') &&
+        initArgs.includes('find "$fx_root" -type f -exec chmod 0600 {} +'),
+      "initContainer must recursively apply g-s, 0700, and 0600 across .fx trees"
+    );
+
+    const tmpVol = gw.spec.template.spec.volumes.find((v) => v.name === "tmp");
+    assert.ok(tmpVol, "gateway must declare tmp emptyDir volume");
+    assert.equal(tmpVol.emptyDir.sizeLimit, "2Gi", "gateway tmp emptyDir sizeLimit must be 2Gi");
 
     const sidecar = gw.spec.template.spec.containers.find((c) => c.name === "litestream");
     assert.ok(sidecar, "Missing litestream sidecar container");
@@ -649,12 +663,13 @@ describe("Control Plane & Litestream configuration", () => {
     assert.equal(env.get("OMOS_MAX_CLIENT_VIEWS"), "10000");
     assert.equal(env.get("OMOS_EAGER_SANDBOX_MINT"), "0");
     assert.equal(env.get("OMOS_DISABLE_OWNER_WORKSPACE_ACCESS"), "1");
+    assert.equal(env.get("OMOS_CLASSIFIER_API"), "");
     assert.equal(
       env.get("NODE_EXTRA_CA_CERTS"),
       "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
     );
 
-    // Gateway entrypoint.sh enforces chmod g-s & 0700/0600 on ~/.fx
+    // Gateway entrypoint.sh enforces chmod g-s & 0700/0600 on ~/.fx and actors/*/.fx
     const gwEntrypointPath = path.join(REPO_ROOT, "apps", "gateway", "entrypoint.sh");
     assert.ok(fs.existsSync(gwEntrypointPath), "apps/gateway/entrypoint.sh must exist");
     execFileSync("bash", ["-n", gwEntrypointPath], { stdio: "pipe" });
@@ -673,6 +688,13 @@ describe("Control Plane & Litestream configuration", () => {
       gwEntrypoint.includes('chmod 0600 "$FX_DIR/settings.json"') ||
         (gwEntrypoint.includes('"$FX_DIR/settings.json"') && gwEntrypoint.includes('chmod 0600 "$f"')),
       "gateway/entrypoint.sh must lock settings.json to 0600"
+    );
+    assert.ok(
+      gwEntrypoint.includes('"$HOME_DIR"/actors/*/.fx') &&
+        gwEntrypoint.includes('find "$tree" -type d -exec chmod g-s {} +') &&
+        gwEntrypoint.includes('find "$tree" -type d -exec chmod 0700 {} +') &&
+        gwEntrypoint.includes('find "$tree" -type f -exec chmod 0600 {} +'),
+      "gateway/entrypoint.sh must recursively lock actors/*/.fx with g-s, 0700, and 0600"
     );
 
     // Litestream config

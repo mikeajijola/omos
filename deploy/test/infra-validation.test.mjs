@@ -448,17 +448,35 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
 
     // Optional classifier/decision model config variable, validation, gateway env wiring, and output
     assert.ok(varsTf.includes('variable "classifier"'), "omniseed-fleet-k8s missing classifier variable");
+    assert.ok(varsTf.includes('contains(["", "systemone", "openai"], trimspace(var.classifier.api))'), "omniseed-fleet-k8s missing classifier.api validation");
     assert.ok(varsTf.includes('contains(["", "ollaya", "heuristic"], trimspace(var.classifier.contract_select))'), "omniseed-fleet-k8s missing classifier.contract_select validation");
     assert.ok(mainTf.includes("classifier_env = concat("), "omniseed-fleet-k8s missing local.classifier_env");
     assert.ok(mainTf.includes('for_each = local.classifier_env'), "omniseed-fleet-k8s gateway missing dynamic env for classifier");
     for (const envKey of [
       "OMOS_CLASSIFIER_URL",
+      "OMOS_CLASSIFIER_API",
       "OMOS_CLASSIFIER_MODEL",
       "OMOS_CONTRACT_SELECT",
       "OMOS_TOOL_SELECT",
     ]) {
       assert.ok(mainTf.includes(envKey), `omniseed-fleet-k8s missing classifier env ${envKey}`);
     }
+
+    // Gateway /tmp EmptyDir >= 2Gi and recursive actors/*/.fx initContainer perms
+    assert.ok(
+      /name\s*=\s*"tmp"[\s\S]{0,120}size_limit\s*=\s*"2Gi"/.test(mainTf),
+      "omniseed-fleet-k8s gateway /tmp EmptyDir must use size_limit = 2Gi",
+    );
+    assert.ok(
+      mainTf.includes("/data/omos-home/actors/*/.fx"),
+      "omniseed-fleet-k8s gateway initContainer must lock /data/omos-home/actors/*/.fx",
+    );
+    assert.ok(
+      mainTf.includes('find "$fx_root" -type d -exec chmod g-s {} +') &&
+        mainTf.includes('find "$fx_root" -type d -exec chmod 0700 {} +') &&
+        mainTf.includes('find "$fx_root" -type f -exec chmod 0600 {} +'),
+      "omniseed-fleet-k8s gateway initContainer must recursively apply g-s, 0700, and 0600",
+    );
 
     // 11-field branding variable, ConfigMap, and env_from mounts on gateway, telegram-bot, whatsapp-bot
     assert.ok(varsTf.includes('variable "branding"'), "omniseed-fleet-k8s missing branding variable");
@@ -690,6 +708,7 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
     const gwEnv = new Map((gwContainer.env || []).map((e) => [e.name, e.value]));
     for (const key of [
       "OMOS_CLASSIFIER_URL",
+      "OMOS_CLASSIFIER_API",
       "OMOS_CLASSIFIER_MODEL",
       "OMOS_CONTRACT_SELECT",
       "OMOS_TOOL_SELECT",
@@ -697,6 +716,15 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
       assert.equal(gwEnv.has(key), true, `control-plane.yaml gateway missing optional classifier env ${key}`);
       assert.equal(gwEnv.get(key), "", `control-plane.yaml gateway ${key} should default to empty string`);
     }
+    const gwTmpVol = (gwWorkload.spec.template.spec.volumes || []).find((v) => v.name === "tmp");
+    assert.equal(gwTmpVol?.emptyDir?.sizeLimit, "2Gi", "control-plane.yaml gateway /tmp emptyDir sizeLimit must be 2Gi");
+    const gwInitArgs = gwWorkload.spec.template.spec.initContainers
+      .find((c) => c.name === "litestream-restore")
+      .args.join("\n");
+    assert.ok(
+      gwInitArgs.includes("/data/omos-home/actors/*/.fx"),
+      "control-plane.yaml gateway initContainer must lock /data/omos-home/actors/*/.fx",
+    );
   });
 
   it("passes `terraform fmt -check -recursive` when terraform CLI is installed", () => {

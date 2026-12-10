@@ -673,7 +673,7 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
     }
   });
 
-  it("supports optional platform-agnostic classifier config across all 3 clouds and validates URL and contractSelect", () => {
+  it("supports optional platform-agnostic classifier config across all 3 clouds and validates URL, api, and contractSelect", () => {
     // 1. Default (unconfigured) emits no classifier env vars and exposes safe empty defaults
     const defaultFleet = new OmniSeedFleet("cls-default", {
       cloud: "kubernetes",
@@ -681,6 +681,7 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
     });
     assert.deepEqual(defaultFleet.classifier, {
       url: "",
+      api: "",
       model: "",
       contractSelect: "",
       toolSelect: false,
@@ -689,13 +690,15 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
     const defaultGw = findK8s(defaultFleet.resources, "StatefulSet", "gateway");
     const defaultEnv = envMap(defaultGw.properties.spec.template.spec.containers[0]);
     assert.equal(defaultEnv.has("OMOS_CLASSIFIER_URL"), false);
+    assert.equal(defaultEnv.has("OMOS_CLASSIFIER_API"), false);
     assert.equal(defaultEnv.has("OMOS_CLASSIFIER_MODEL"), false);
     assert.equal(defaultEnv.has("OMOS_CONTRACT_SELECT"), false);
     assert.equal(defaultEnv.has("OMOS_TOOL_SELECT"), false);
 
-    // 2. Configured classifier emits all 4 env vars on gateway across gcp, hetzner, and kubernetes
+    // 2. Configured classifier emits all 5 env vars on gateway across gcp, hetzner, and kubernetes
     const classifierCfg = {
       url: "http://ollaya.omos-system.svc.cluster.local:11435",
+      api: "openai",
       model: "winnow:e4b",
       contractSelect: "ollaya",
       toolSelect: true,
@@ -713,12 +716,26 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
       assert.ok(gw, `Missing gateway StatefulSet for ${cloud}`);
       const gwEnv = envMap(gw.properties.spec.template.spec.containers[0]);
       assert.equal(gwEnv.get("OMOS_CLASSIFIER_URL"), classifierCfg.url);
+      assert.equal(gwEnv.get("OMOS_CLASSIFIER_API"), "openai");
       assert.equal(gwEnv.get("OMOS_CLASSIFIER_MODEL"), "winnow:e4b");
       assert.equal(gwEnv.get("OMOS_CONTRACT_SELECT"), "ollaya");
       assert.equal(gwEnv.get("OMOS_TOOL_SELECT"), "1");
     }
 
-    // 3. Rejects unsafe / non-http(s) classifier URLs and invalid contractSelect
+    // Also accepts "systemone" as a valid classifier.api value
+    const sysOneFleet = new OmniSeedFleet("cls-sysone", {
+      cloud: "kubernetes",
+      publicHost: "app.example.com",
+      classifier: { api: "systemone" },
+    });
+    assert.equal(sysOneFleet.classifier.api, "systemone");
+    const sysOneGw = findK8s(sysOneFleet.resources, "StatefulSet", "gateway");
+    assert.equal(
+      envMap(sysOneGw.properties.spec.template.spec.containers[0]).get("OMOS_CLASSIFIER_API"),
+      "systemone",
+    );
+
+    // 3. Rejects unsafe / non-http(s) classifier URLs, invalid api, and invalid contractSelect
     for (const badUrl of [
       "javascript:alert(1)",
       "ftp://classifier.example.com",
@@ -736,6 +753,16 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
         /classifier\.url/,
       );
     }
+
+    assert.throws(
+      () =>
+        buildK8sFleetResources("bad-cls-api", {
+          cloud: "kubernetes",
+          publicHost: "app.example.com",
+          classifier: { api: "anthropic" },
+        }),
+      /classifier\.api/,
+    );
 
     assert.throws(
       () =>

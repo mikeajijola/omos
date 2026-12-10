@@ -7430,8 +7430,11 @@ fn processQueuedPromptLoop(
         }
     }
     var retrieval_turn = false;
+    var conversation_tool_pruned = false;
+    var resolved_route: @import("../../workspace/request_routing.zig").Route = .work;
     var classified_work = false;
     var request_capability: ?@import("../../workspace/request_plan.zig").Capability = null;
+    var request_capability_id: ?[]const u8 = null;
     var lookup_state: lookup_checkpoint.State = .{};
     const lookup_checkpoints_enabled = if (comptime builtin.target.cpu.arch.isWasm()) false else @import("../../workspace/classification.zig").lookupConfigured();
     defer if (comptime !builtin.target.cpu.arch.isWasm()) {
@@ -7525,8 +7528,25 @@ fn processQueuedPromptLoop(
                 }
             }
             retrieval_turn = routing.finalizeDecision(&decision, job.prompt);
+            resolved_route = decision.route;
             classified_work = decision.route == .work and (decision.classification != null or decision.resolution != null or decision.capability != null);
-            if (classified_work) request_capability = decision.capability orelse @import("../../workspace/realisation_selection.zig").resolveCapability(decision.classification, job.prompt);
+            if (classified_work) {
+                const selection = @import("../../workspace/realisation_selection.zig");
+                const contract_select = @import("../../workspace/ollaya_contract_select.zig");
+                if (contract_select.enabled()) {
+                    const live_declaration = manager.loadDeclaration("trunk") catch null;
+                    if (selection.resolveCapabilityId(arena, live_declaration, decision.classification, job.prompt)) |resolved| {
+                        request_capability = resolved.builtin;
+                        request_capability_id = resolved.capability_id;
+                    } else if (decision.capability) |cap| {
+                        request_capability = cap;
+                        request_capability_id = @tagName(cap);
+                    }
+                } else {
+                    request_capability = decision.capability orelse selection.resolveCapability(decision.classification, job.prompt);
+                    request_capability_id = if (request_capability) |cap| @tagName(cap) else null;
+                }
+            }
             if (retrieval_turn) {
                 if (contract_selection.lookup_task) |id| {
                     const looked_up = manager.loadTask(id) catch null;
@@ -7536,18 +7556,34 @@ fn processQueuedPromptLoop(
                     } else "";
                     try stable_prefix.append(arena, .{ .role = .system, .content = try arena.print("This read-only request concerns retained contract {s}. Use this exact task ID for workspace_content contracts/background reads; do not inspect unrelated contracts. Start with its current status and inspect receipts or ledgers if the question asks for completed outcomes. A missing publication or null count means unknown, not zero.{s}{s}", .{ id, if (status_summary.len > 0) "\n\nVerified contract status and reviewed outcome:\n" else "", status_summary }) });
                 }
+                const tool_select = @import("../../workspace/tool_select.zig");
                 config.contract_review_enabled = false;
                 config.coordinator_mode = true;
                 config.initial_dynamic_tools = &.{};
                 config.provider_capabilities.fx_search = false;
                 config.agent_step_limit = if (config.agent_step_limit == 0) 6 else @min(config.agent_step_limit, 6);
                 config.step_limit_notice = "This lookup reached its inspection limit. The retained sources may be incomplete; narrow the question or request a deeper investigation.";
-                var names: std.ArrayList([]const u8) = .empty;
-                var functions: std.ArrayList(@import("../../tooling/model_tool_schema.zig").FunctionSchema) = .empty;
-                for (config.advertised_tool_names) |name| if (routing.readTool(name)) try names.append(arena, name);
-                for (config.advertised_functions) |function| if (routing.readTool(function.name)) try functions.append(arena, function);
-                config.advertised_tool_names = names.items;
-                config.advertised_functions = functions.items;
+                if (tool_select.enabled() and decision.route == .conversation) {
+                    conversation_tool_pruned = true;
+                    config.advertised_tool_names = &.{};
+                    config.advertised_functions = &.{};
+                    debug_trace.eventf("tooling", "tool_select_pruned", .{ .turn_id = turn_id }, "route=conversation tools=0", .{});
+                } else {
+                    const pruned = try tool_select.pruneForRoute(
+                        arena,
+                        .retrieval,
+                        null,
+                        job.prompt,
+                        &.{},
+                        config.advertised_tool_names,
+                        config.advertised_functions,
+                    );
+                    config.advertised_tool_names = pruned.advertised_names;
+                    config.advertised_functions = pruned.advertised_functions;
+                    if (tool_select.enabled() and pruned.pruned) {
+                        debug_trace.eventf("tooling", "tool_select_pruned", .{ .turn_id = turn_id }, "route=retrieval tools={d}", .{config.advertised_tool_names.len});
+                    }
+                }
                 try stable_prefix.append(arena, .{ .role = .system, .content = "This is a bounded read-only conversation turn. Choose the evidence needed to answer the user's question. Cite source paths and distinguish confirmed actions from drafts or claims. Do not create or change tasks. For questions about background work, use workspace_content background list/show/events. Inspect show.activity before paging historical logs; events.next_offset is a byte offset, not an event cursor. A running record means the worker is registered as running; it does not prove current liveness or outcome progress. Use recent event timestamps and recorded interruption or recovery state to describe the last observed activity. Null outcome counts mean unknown, not zero. Checkpoints and tool counts alone never establish progress or completed external actions. workspace_governance_pending means a review did not finish; it does not mean execution completed or that approval is all that remains. In-flight events are visible before publication. Report confirmed outcomes, current activity, and blockers separately. If evidence is absent or coverage incomplete, say so." });
             }
             try manager.retainRoutingDecision(config.fossil_session_id.?, job.prompt, decision);
@@ -7560,13 +7596,14 @@ fn processQueuedPromptLoop(
             const manager = try @import("../../workspace/fossil_workspace.zig").Manager.ensureBound(arena);
             if (!config.fossil_execution_lease_held) execution_lease = (try manager.trySessionExecutionLease(config.fossil_session_id.?)) orelse return error.WorkspaceExecutionBusy;
             if (contract_selection.task) |id| _ = try manager.resumeTask(config.fossil_session_id.?, id, config.workspace_root);
+            const effective_capability_override = request_capability_id orelse if (request_capability) |cap| @tagName(cap) else null;
             if (contract_selection.new_goal) |goal| {
                 const selection = @import("../../workspace/realisation_selection.zig");
                 const assignment = selection.assignGoalForManager(
                     arena,
                     manager,
                     goal,
-                    if (request_capability) |cap| @tagName(cap) else null,
+                    effective_capability_override,
                     null,
                     config.workspace_root,
                     config.skill_catalog.skills,
@@ -7581,7 +7618,7 @@ fn processQueuedPromptLoop(
                     config.workspace_root,
                     job.prompt,
                     null,
-                    if (request_capability) |cap| @tagName(cap) else null,
+                    effective_capability_override,
                     config.skill_catalog.skills,
                     previous_active,
                 );
@@ -7589,6 +7626,7 @@ fn processQueuedPromptLoop(
             }
         }
     }
+    const managed_capability_override = request_capability_id orelse if (request_capability) |cap| @tagName(cap) else null;
     var managed: ?managed_task.Turn = if (comptime builtin.target.cpu.arch.isWasm()) null else if (!retrieval_turn and config.fossil_session_id != null and !config.fossil_ephemeral)
         try managed_task.Turn.beginResolvedWithContext(
             arena,
@@ -7597,7 +7635,7 @@ fn processQueuedPromptLoop(
             config.workspace_root,
             job.prompt,
             contract_selection.continuing or contract_selection.new_goal != null,
-            if (request_capability) |cap| @tagName(cap) else null,
+            managed_capability_override,
             config.skill_catalog.skills,
         )
     else
@@ -7731,6 +7769,47 @@ fn processQueuedPromptLoop(
             config.advertised_tool_names,
             effective_required_tools,
         );
+    }
+    if (!retrieval_turn and !config.coordinator_mode and resolved_route == .work) {
+        const tool_select = @import("../../workspace/tool_select.zig");
+        if (tool_select.enabled()) {
+            const matched_capability_id: ?[]const u8 = request_capability_id orelse blk: {
+                if (managed) |*turn| {
+                    if (turn.execution_guidance.capability.len > 0) break :blk turn.execution_guidance.capability;
+                    if (turn.task.model_basis) |basis| if (basis.capability) |cap| if (cap.len > 0) break :blk cap;
+                }
+                break :blk null;
+            };
+            const pruned = try tool_select.pruneForRoute(
+                arena,
+                .work,
+                matched_capability_id,
+                job.prompt,
+                effective_required_tools,
+                config.advertised_tool_names,
+                config.advertised_functions,
+            );
+            if (pruned.pruned) {
+                config.advertised_tool_names = pruned.advertised_names;
+                config.advertised_functions = pruned.advertised_functions;
+                if (config.initial_dynamic_tools.len > 0) {
+                    var kept_dynamic: std.ArrayList(agent_stream_provider.DynamicFunctionTool) = .empty;
+                    for (config.initial_dynamic_tools) |tool| {
+                        if (tool_select.shouldKeepDynamicTool(.work, matched_capability_id, job.prompt, effective_required_tools, tool.name)) {
+                            try kept_dynamic.append(arena, tool);
+                        }
+                    }
+                    config.initial_dynamic_tools = kept_dynamic.items;
+                }
+                debug_trace.eventf(
+                    "tooling",
+                    "tool_select_pruned",
+                    .{ .turn_id = turn_id },
+                    "route=work capability={s} tools={d}",
+                    .{ matched_capability_id orelse "", config.advertised_tool_names.len },
+                );
+            }
+        }
     }
 
     var specialist_skill_names: std.ArrayList([]const u8) = .empty;
@@ -7916,7 +7995,7 @@ fn processQueuedPromptLoop(
     var step: usize = 0;
     agent_steps_loop: while (agent_steps.allowsStep(config.agent_step_limit, step)) : (step += 1) {
         const retrieval_final = retrieval_turn and !agent_steps.allowsStep(config.agent_step_limit, step + 1);
-        const checkpoint_step = retrieval_turn and lookup_checkpoints_enabled and !retrieval_final;
+        const checkpoint_step = retrieval_turn and !conversation_tool_pruned and lookup_checkpoints_enabled and !retrieval_final;
         const lookup_observations = if (checkpoint_step) try lookup_checkpoint.evidence(arena, within_turn_suffix.items) else &.{};
         if (retrieval_final) try stable_prefix.append(arena, .{ .role = .system, .content = "The bounded lookup has reached its final response. Answer now from the source evidence already gathered. Cite the relevant paths and distinguish verified facts from inference. If evidence is insufficient, state precisely what remains unknown; do not claim that missing search results prove absence." });
         current_step_index = step + 1;
@@ -8439,7 +8518,7 @@ fn processQueuedPromptLoop(
                 try deps.push_text(deps.ctx, .{ .operational = "Fast mode is unavailable for this model right now; continuing at standard speed." });
                 try deps.push_text(deps.ctx, .{ .operational = "\n" });
             }
-            const tool_choice: types.ToolChoice = if (governance.finalizing or retrieval_final)
+            const tool_choice: types.ToolChoice = if (governance.finalizing or retrieval_final or conversation_tool_pruned)
                 .none
             else if (recovery_strategy == .reconcile_tool)
                 .none
@@ -8463,7 +8542,7 @@ fn processQueuedPromptLoop(
                 .max_output_tokens = model_capabilities.requestOutputTokens(request_capabilities),
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
-            if (governance.finalizing or retrieval_final) request_data.tools = .{};
+            if (governance.finalizing or retrieval_final or conversation_tool_pruned) request_data.tools = .{};
             if (checkpoint_step) {
                 const checkpoint_functions = try overlay_arena.alloc(@import("../../tooling/model_tool_schema.zig").FunctionSchema, 1);
                 checkpoint_functions[0] = try lookup_checkpoint.functionSchema(overlay_arena, lookup_observations);
@@ -10239,6 +10318,7 @@ fn processQueuedPromptLoop(
             completion.tool_calls,
         ) else .{ .calls = completion.tool_calls, .removed = 0 };
         completion.tool_calls = filtered_provider_calls.calls;
+        if (conversation_tool_pruned and completion.tool_calls.len > 0) return error.ReadOnlyRoutingViolation;
         if (retrieval_turn) for (completion.tool_calls) |call| {
             if (!@import("../../workspace/request_routing.zig").readTool(call.name)) return error.ReadOnlyRoutingViolation;
         };

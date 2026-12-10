@@ -17,6 +17,7 @@ locals {
 
   classifier = {
     url             = trimspace(var.classifier.url)
+    api             = trimspace(var.classifier.api)
     model           = trimspace(var.classifier.model)
     contract_select = trimspace(var.classifier.contract_select)
     tool_select     = var.classifier.tool_select
@@ -24,6 +25,7 @@ locals {
 
   classifier_env = concat(
     local.classifier.url != "" ? [{ name = "OMOS_CLASSIFIER_URL", value = local.classifier.url }] : [],
+    local.classifier.api != "" ? [{ name = "OMOS_CLASSIFIER_API", value = local.classifier.api }] : [],
     local.classifier.model != "" ? [{ name = "OMOS_CLASSIFIER_MODEL", value = local.classifier.model }] : [],
     local.classifier.contract_select != "" ? [{ name = "OMOS_CONTRACT_SELECT", value = local.classifier.contract_select }] : [],
     local.classifier.tool_select ? [{ name = "OMOS_TOOL_SELECT", value = "1" }] : [],
@@ -831,6 +833,18 @@ resource "kubernetes_stateful_set_v1" "gateway" {
             chmod 0700 /data/omos-home/.fx 2>/dev/null || true
             [ -f /data/omos-home/.fx/settings.json ] && chmod 0600 /data/omos-home/.fx/settings.json 2>/dev/null || true
             [ -f /data/omos-home/.fx/settings.lock ] && chmod 0600 /data/omos-home/.fx/settings.lock 2>/dev/null || true
+            for fx_root in /data/omos-home/.fx /data/omos-home/actors/*/.fx; do
+              if [ -d "$fx_root" ]; then
+                parent_dir="$(dirname "$fx_root")"
+                if [ "$parent_dir" != "/data/omos-home" ] && [ -d "$parent_dir" ]; then
+                  chmod g-s "$parent_dir" 2>/dev/null || true
+                  chmod 0700 "$parent_dir" 2>/dev/null || true
+                fi
+                find "$fx_root" -type d -exec chmod g-s {} + 2>/dev/null || true
+                find "$fx_root" -type d -exec chmod 0700 {} + 2>/dev/null || true
+                find "$fx_root" -type f -exec chmod 0600 {} + 2>/dev/null || true
+              fi
+            done
             if [ -n "$${LITESTREAM_S3_BUCKET:-}" ]; then
               litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/workspace/omos/omos.fossil
               litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/omos-home/thread-repos/threads.sqlite
@@ -1184,7 +1198,7 @@ resource "kubernetes_stateful_set_v1" "gateway" {
         volume {
           name = "tmp"
           empty_dir {
-            size_limit = "512Mi"
+            size_limit = "2Gi"
           }
         }
       }

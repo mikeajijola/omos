@@ -484,6 +484,7 @@ variable "classifier" {
   description = "Optional self-hosted decision/classifier model for capability-map routing, contract selection, and tool selection (e.g. ollaya / winnow:e4b or any OpenAI/Ollama-compatible endpoint)."
   type = object({
     url             = optional(string, "")
+    api             = optional(string, "") # "" | "systemone" | "openai"
     model           = optional(string, "")
     contract_select = optional(string, "") # e.g. "ollaya" | "heuristic" | ""
     tool_select     = optional(bool, false)
@@ -496,6 +497,11 @@ variable "classifier" {
       can(regex("^https?://[^\\s/$.?#][^\\s]*$", trimspace(var.classifier.url)))
     )
     error_message = "classifier.url must be empty or a valid http:// or https:// URL without whitespace."
+  }
+
+  validation {
+    condition     = contains(["", "systemone", "openai"], trimspace(var.classifier.api))
+    error_message = "classifier.api must be empty, 'systemone', or 'openai'."
   }
 
   validation {

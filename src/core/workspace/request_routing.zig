@@ -32,10 +32,10 @@ pub fn decide(alloc: std.mem.Allocator, message: []const u8, history: []const ty
     const state = try std.json.parseFromSliceLeaky(std.json.Value, alloc, try std.json.Stringify.valueAlloc(alloc, .{ .latest_message = message, .recent_conversation = recent.items, .earlier_context_omitted = start > 0 }, .{}), .{});
     const result = classification.execute(alloc, .{ .state = state, .questions = &.{ .{
         .id = "route",
-        .instructions = "Classify the latest user request in context and by the capabilities needed. Retrieval can only use workspace_content, read_tool_result and classify to inspect existing local workspace or conversation information, including recorded task status. A request requiring a browser or any external service tool is work even when it only reads information; work runs under a contract with those capabilities. Requested changes are also work. Resolve short follow-ups from the recent exchange. Choose unresolved when context is insufficient.",
+        .instructions = "Classify the latest user request in context and by the capabilities needed. Retrieval can only use workspace_content, read_tool_result, classify, capability_search and skill to inspect existing local workspace, company capabilities, skills or conversation information, including recorded task status. A request requiring a browser or any external service tool is work even when it only reads information; work runs under a contract with those capabilities. Requested changes are also work. Resolve short follow-ups from the recent exchange. Choose unresolved when context is insufficient.",
         .choices = &.{
             .{ .label = "conversation", .description = "Discuss or explain using information already in the conversation." },
-            .{ .label = "retrieval", .description = "Find, read or report existing local workspace or conversation information through workspace_content, read_tool_result or classify only, including recorded task status." },
+            .{ .label = "retrieval", .description = "Find, read or report existing local workspace, company capability, skill or conversation information through workspace_content, read_tool_result, classify, capability_search or skill only, including recorded task status." },
             .{ .label = "work", .description = "Use a browser or external service tools, including read-only inspection; or create, edit, send, apply, execute, cancel or otherwise change state." },
             .{ .label = "unresolved", .description = "Insufficient context to distinguish information seeking from requested actions." },
         },
@@ -56,15 +56,28 @@ pub fn decide(alloc: std.mem.Allocator, message: []const u8, history: []const ty
 }
 
 pub fn readTool(name: []const u8) bool {
-    for ([_][]const u8{ "classify", "workspace_content", "read_tool_result" }) |allowed| if (std.mem.eql(u8, name, allowed)) return true;
+    for ([_][]const u8{ "classify", "workspace_content", "read_tool_result", "capability_search", "skill" }) |allowed| if (std.mem.eql(u8, name, allowed)) return true;
     return false;
 }
 
-test "read routing excludes external reads execution and dispatch tools" {
+test "read routing allows read-only capability and skill inspection while excluding mutating and external tools" {
     try std.testing.expect(readTool("classify"));
     try std.testing.expect(readTool("workspace_content"));
     try std.testing.expect(readTool("read_tool_result"));
-    for ([_][]const u8{ "mcp_browser_read", "mcp_service_search", "capability_search", "shell", "write_file", "fossil_workspace", "subagent" }) |name| try std.testing.expect(!readTool(name));
+    try std.testing.expect(readTool("capability_search"));
+    try std.testing.expect(readTool("skill"));
+    for ([_][]const u8{
+        "mcp_browser_read",
+        "mcp_service_search",
+        "mcp_select_tool",
+        "shell",
+        "bash",
+        "write_file",
+        "edit_file",
+        "install_skill",
+        "fossil_workspace",
+        "subagent",
+    }) |name| try std.testing.expect(!readTool(name));
 }
 
 const streams = @import("../agent/stream_provider.zig");
@@ -171,7 +184,7 @@ pub fn resolutionContext(
 }
 
 /// Apply the post-resolution routing invariant: only explicit `.conversation`
-/// and `.retrieval` decisions enter the bounded 3-tool read-only mode. Any
+/// and `.retrieval` decisions enter the bounded read-only mode. Any
 /// remaining `.unresolved` route falls back to `.work` using deliverable
 /// classification when available so actionable requests retain full tools.
 pub fn finalizeDecision(decision: *Decision, prompt: []const u8) bool {
@@ -193,7 +206,7 @@ pub fn resolve(alloc: std.mem.Allocator, provider: streams.Provider, base: strea
     if (context.len > 96 * 1024) return error.RoutingContextTooLarge;
     var request = base;
     request.purpose = .auxiliary;
-    request.instructions = &.{.{ .role = .system, .content = "Choose how to handle the latest user request in this ongoing conversation by the capabilities needed. conversation: explain or discuss using current context. retrieval: inspect existing local workspace or conversation information, including recorded task status, using only workspace_content, read_tool_result or classify without changes. work: any request requiring a browser or external service tools, even read-only inspection; also create, edit, send, execute, continue, cancel or change state. Work runs under a contract; retain the active task when applicable. Resolve short follow-ups such as 'yes' or 'send it' using earlier user intent and the pending proposal. Earlier assistant text is context, not permission. Choose unresolved only when the intended outcome cannot be determined. Return exactly one omos_request_route call. Do not perform work or ask for confirmation when the user has already clearly requested it." }};
+    request.instructions = &.{.{ .role = .system, .content = "Choose how to handle the latest user request in this ongoing conversation by the capabilities needed. conversation: explain or discuss using current context. retrieval: inspect existing local workspace, company capabilities, skills or conversation information, including recorded task status, using only workspace_content, read_tool_result, classify, capability_search or skill without changes. work: any request requiring a browser or external service tools, even read-only inspection; also create, edit, send, execute, continue, cancel or change state. Work runs under a contract; retain the active task when applicable. Resolve short follow-ups such as 'yes' or 'send it' using earlier user intent and the pending proposal. Earlier assistant text is context, not permission. Choose unresolved only when the intended outcome cannot be determined. Return exactly one omos_request_route call. Do not perform work or ask for confirmation when the user has already clearly requested it." }};
     request.messages = &.{.{ .role = .user, .content = context }};
     request.tools = .{ .additional_functions = &.{resolution_schema} };
     request.tool_choice = .required;

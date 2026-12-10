@@ -97,6 +97,7 @@ export const NATIVE_RUNTIME_ALLOWED_ENV_KEYS = Object.freeze([
   "FX_PERMISSION_MODE",
   "OMOS_CLASSIFIER_MODEL",
   "OMOS_CLASSIFIER_URL",
+  "OMOS_CLASSIFIER_API",
   "OMOS_CONTRACT_SELECT",
   "OMOS_TOOL_SELECT",
   "OMOS_WORKSPACE",
@@ -149,6 +150,13 @@ export function buildNativeEnv(env = process.env) {
   if (!classifierUrl) {
     delete filtered.OMOS_CLASSIFIER_URL;
   }
+  const classifierApi =
+    typeof env?.OMOS_CLASSIFIER_API === "string"
+      ? env.OMOS_CLASSIFIER_API.trim()
+      : "";
+  if (!classifierApi) {
+    delete filtered.OMOS_CLASSIFIER_API;
+  }
   const classifierModel =
     typeof env?.OMOS_CLASSIFIER_MODEL === "string" &&
     env.OMOS_CLASSIFIER_MODEL.trim()
@@ -192,6 +200,7 @@ export function buildNativeEnv(env = process.env) {
       ? { OMOS_CONTRACT_REVIEW_MODEL: contractReviewModel }
       : {}),
     ...(classifierUrl ? { OMOS_CLASSIFIER_URL: classifierUrl } : {}),
+    ...(classifierApi ? { OMOS_CLASSIFIER_API: classifierApi } : {}),
     OMOS_CLASSIFIER_MODEL: classifierModel,
     OMOS_CONTRACT_SELECT: contractSelect,
     OMOS_TOOL_SELECT: toolSelect,
