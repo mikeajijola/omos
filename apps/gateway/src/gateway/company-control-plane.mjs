@@ -1039,6 +1039,10 @@ export class CompanyControlPlane {
         decidedAt = decisionMeta.decidedAt;
       }
       if (!decidedBy) decidedBy = approvalDecision.operator || "owner";
+    } else if (decisionMeta?.decision === "rejected") {
+      status = "rejected";
+      decidedAt = decisionMeta.decidedAt || null;
+      if (!decidedBy) decidedBy = "owner";
     } else {
       status = "pending";
       try {
@@ -1089,6 +1093,8 @@ export class CompanyControlPlane {
       decidedAt,
       decidedBy,
       trunkRevision,
+      ...(decisionMeta?.reason ? { reason: decisionMeta.reason } : {}),
+      ...(decisionMeta?.superseded ? { superseded: true } : {}),
     };
   }
 
@@ -1194,7 +1200,10 @@ export class CompanyControlPlane {
       normDecision === "rejected" ||
       normDecision === "reject" ||
       normDecision === "denied" ||
-      normDecision === "deny";
+      normDecision === "deny" ||
+      normDecision === "cancelled" ||
+      normDecision === "canceled" ||
+      normDecision === "cancel";
     if (!isApprove && !isDeny) {
       throw Object.assign(
         new Error('decision must be "approved" or "rejected"'),
@@ -1234,44 +1243,80 @@ export class CompanyControlPlane {
         ? statusRes.authority.grants
         : [];
       const matchingGrant = grants.find((g) => g.id === matchedView.grant);
-      const inspected = await this._runCompanyAdmin({
-        version: "omos.company-admin/v1",
-        action: "inspect_proposal",
-        revision: currentRev,
-        view: matchedView.id,
-      });
-      const candidateHash = inspected?.candidate_hash;
-      if (!candidateHash) {
-        throw new Error(
-          `Unable to inspect candidate_hash for proposal ${matchedView.task}`,
+      const isReconciliationRequired = (err) =>
+        /CompanyReconciliationRequired/i.test(
+          `${err?.message || ""} ${err?.stderr || ""}`,
         );
+
+      let candidateHash = "";
+      let staleDismissed = false;
+      try {
+        const inspected = await this._runCompanyAdmin({
+          version: "omos.company-admin/v1",
+          action: "inspect_proposal",
+          revision: currentRev,
+          view: matchedView.id,
+        });
+        candidateHash = inspected?.candidate_hash || "";
+        if (!candidateHash && !isDeny) {
+          throw new Error(
+            `Unable to inspect candidate_hash for proposal ${matchedView.task}`,
+          );
+        }
+      } catch (err) {
+        if (isDeny && isReconciliationRequired(err)) {
+          staleDismissed = true;
+        } else {
+          throw err;
+        }
       }
 
-      const nowMs = Date.now();
-      const maxExpiry = matchingGrant?.expires_ms
-        ? Math.min(nowMs + APPROVAL_TTL_MS, Number(matchingGrant.expires_ms))
-        : nowMs + APPROVAL_TTL_MS;
-      const expiresMs = Math.max(nowMs + 60_000, maxExpiry);
+      if (!staleDismissed) {
+        if (!candidateHash) {
+          throw new Error(
+            `Unable to inspect candidate_hash for proposal ${matchedView.task}`,
+          );
+        }
+        const nowMs = Date.now();
+        const maxExpiry = matchingGrant?.expires_ms
+          ? Math.min(nowMs + APPROVAL_TTL_MS, Number(matchingGrant.expires_ms))
+          : nowMs + APPROVAL_TTL_MS;
+        const expiresMs = Math.max(nowMs + 60_000, maxExpiry);
 
-      this._syncSettingsToCompanyHome();
-      await this._startServeLoop();
+        this._syncSettingsToCompanyHome();
+        await this._startServeLoop();
 
-      await this._runCompanyAdmin({
-        version: "omos.company-admin/v1",
-        action: isApprove ? "approve" : "deny",
-        revision: currentRev,
-        view: matchedView.id,
-        candidate_hash: candidateHash,
-        expires_ms: expiresMs,
-      });
+        try {
+          await this._runCompanyAdmin({
+            version: "omos.company-admin/v1",
+            action: isApprove ? "approve" : "deny",
+            revision: currentRev,
+            view: matchedView.id,
+            candidate_hash: candidateHash,
+            expires_ms: expiresMs,
+          });
+        } catch (err) {
+          if (isDeny && isReconciliationRequired(err)) {
+            staleDismissed = true;
+          } else {
+            throw err;
+          }
+        }
+      }
 
       const decidedAt = new Date().toISOString();
       const normalizedStatus = isApprove ? "approved" : "rejected";
+      const effectiveReason =
+        (typeof reason === "string" && reason.trim()) ||
+        (staleDismissed
+          ? "Superseded by newer company trunk revision"
+          : null);
       this._saveDecisionMeta(matchedView.task, {
         decision: normalizedStatus,
         decidedBy: decidedBy || "owner",
-        reason: reason || null,
+        reason: effectiveReason,
         decidedAt,
+        ...(staleDismissed ? { superseded: true } : {}),
       });
 
       let trunkRevision = null;
@@ -1340,6 +1385,8 @@ export class CompanyControlPlane {
         trunkRevision,
         decidedAt,
         decidedBy: decidedBy || "owner",
+        ...(effectiveReason ? { reason: effectiveReason } : {}),
+        ...(staleDismissed ? { superseded: true } : {}),
         createdAt: matchedView.created_at_ms
           ? new Date(matchedView.created_at_ms).toISOString()
           : decidedAt,

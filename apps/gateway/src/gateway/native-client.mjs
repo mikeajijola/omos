@@ -142,6 +142,38 @@ export function buildNativeEnv(env = process.env) {
   }
   const contractReview =
     env?.OMOS_TRUNK_CONTRACT_REVIEW === "0" ? "0" : "1";
+  const classifierUrl =
+    typeof env?.OMOS_CLASSIFIER_URL === "string"
+      ? env.OMOS_CLASSIFIER_URL.trim()
+      : "";
+  if (!classifierUrl) {
+    delete filtered.OMOS_CLASSIFIER_URL;
+  }
+  const classifierModel =
+    typeof env?.OMOS_CLASSIFIER_MODEL === "string" &&
+    env.OMOS_CLASSIFIER_MODEL.trim()
+      ? env.OMOS_CLASSIFIER_MODEL.trim()
+      : "winnow:e4b";
+  const contractSelect =
+    typeof env?.OMOS_CONTRACT_SELECT === "string" &&
+    env.OMOS_CONTRACT_SELECT.trim()
+      ? env.OMOS_CONTRACT_SELECT.trim()
+      : "ollaya";
+  const toolSelect =
+    typeof env?.OMOS_TOOL_SELECT === "string" && env.OMOS_TOOL_SELECT.trim()
+      ? env.OMOS_TOOL_SELECT.trim()
+      : "1";
+  const reviewModel =
+    typeof env?.OMOS_REVIEW_MODEL === "string" && env.OMOS_REVIEW_MODEL.trim()
+      ? env.OMOS_REVIEW_MODEL.trim()
+      : "";
+  const contractReviewModel =
+    typeof env?.OMOS_CONTRACT_REVIEW_MODEL === "string" &&
+    env.OMOS_CONTRACT_REVIEW_MODEL.trim()
+      ? env.OMOS_CONTRACT_REVIEW_MODEL.trim()
+      : "";
+  if (!reviewModel) delete filtered.OMOS_REVIEW_MODEL;
+  if (!contractReviewModel) delete filtered.OMOS_CONTRACT_REVIEW_MODEL;
   return {
     ...filtered,
     // Plain chat stays conversational in direct foreground mode
@@ -155,9 +187,14 @@ export function buildNativeEnv(env = process.env) {
       env?.FX_PERMISSION_MODE || env?.OMOS_PERMISSION_MODE || "auto",
     FX_CONTRACT_REVIEW: contractReview,
     OMOS_CONTRACT_REVIEW: contractReview,
-    OMOS_CLASSIFIER_MODEL: env?.OMOS_CLASSIFIER_MODEL || "winnow:e4b",
-    OMOS_CONTRACT_SELECT: env?.OMOS_CONTRACT_SELECT || "ollaya",
-    OMOS_TOOL_SELECT: env?.OMOS_TOOL_SELECT ?? "1",
+    ...(reviewModel ? { OMOS_REVIEW_MODEL: reviewModel } : {}),
+    ...(contractReviewModel
+      ? { OMOS_CONTRACT_REVIEW_MODEL: contractReviewModel }
+      : {}),
+    ...(classifierUrl ? { OMOS_CLASSIFIER_URL: classifierUrl } : {}),
+    OMOS_CLASSIFIER_MODEL: classifierModel,
+    OMOS_CONTRACT_SELECT: contractSelect,
+    OMOS_TOOL_SELECT: toolSelect,
     FX_AUTO_UPGRADE: "0",
     FX_SOUND: "0",
   };

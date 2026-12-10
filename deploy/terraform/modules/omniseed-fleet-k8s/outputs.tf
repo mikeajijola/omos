@@ -42,3 +42,8 @@ output "channels" {
   description = "Resolved non-secret Telegram and WhatsApp channel integration metadata seeded into omos-channels-config (zero credentials exposed)."
   value       = local.channels_output
 }
+
+output "classifier" {
+  description = "Resolved optional decision/classifier model configuration for capability-map routing, contract selection, and tool selection."
+  value       = local.classifier
+}

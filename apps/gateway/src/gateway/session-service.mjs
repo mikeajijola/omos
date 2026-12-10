@@ -151,8 +151,8 @@ function inferProviderFromModel(model, fallback = "native") {
 const LOGIN_PROMPT_RE =
   /\b(?:log\s*in|login|sign\s*in|signin|password|2fa|two-factor|otp|authenticate)\b/i;
 
-const PROMOTION_PROMPT_RE =
-  /\b(?:distill|promot(?:e|ing|ion)|company\s+capabilit|company\s+contract|shared\s+capabilit|publish\s+to\s+company|fossil_workspace|capability_id|reusable\s+capabilit|reusable\s+contract|company\s+skill)\b/i;
+export const PROMOTION_PROMPT_RE =
+  /\b(?:distill_capability|promote_capability|promot(?:e|ing|ion).*capabilit(?:y|ies)|distill(?:ed|ing|ation)?.*capabilit(?:y|ies)|company\s+capabilit(?:y|ies)|company\s+contracts?|company\s+truth|ascend(?:ed|ing)?)\b/i;
 
 function buildVaultLoginHint(rawUserText, trustTier, env) {
   if (normalizeTrustTier(trustTier, "private") !== "private") return "";

@@ -479,3 +479,27 @@ variable "hetzner_autoscaler_cloud_init_b64" {
   default     = ""
   sensitive   = true
 }
+
+variable "classifier" {
+  description = "Optional self-hosted decision/classifier model for capability-map routing, contract selection, and tool selection (e.g. ollaya / winnow:e4b or any OpenAI/Ollama-compatible endpoint)."
+  type = object({
+    url             = optional(string, "")
+    model           = optional(string, "")
+    contract_select = optional(string, "") # e.g. "ollaya" | "heuristic" | ""
+    tool_select     = optional(bool, false)
+  })
+  default = {}
+
+  validation {
+    condition = (
+      trimspace(var.classifier.url) == "" ||
+      can(regex("^https?://[^\\s/$.?#][^\\s]*$", trimspace(var.classifier.url)))
+    )
+    error_message = "classifier.url must be empty or a valid http:// or https:// URL without whitespace."
+  }
+
+  validation {
+    condition     = contains(["", "ollaya", "heuristic"], trimspace(var.classifier.contract_select))
+    error_message = "classifier.contract_select must be empty, 'ollaya', or 'heuristic'."
+  }
+}

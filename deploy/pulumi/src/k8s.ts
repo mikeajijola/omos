@@ -122,6 +122,15 @@ export interface BrandingConfig {
 
 export type ResolvedBrandingConfig = Required<BrandingConfig>;
 
+export interface ClassifierConfig {
+  url?: string;
+  model?: string;
+  contractSelect?: string;
+  toolSelect?: boolean;
+}
+
+export type ResolvedClassifierConfig = Required<ClassifierConfig>;
+
 export interface ImageConfig {
   gateway?: string;
   telegramBot?: string;
@@ -157,6 +166,7 @@ export interface OmniSeedFleetArgs {
   storage?: StorageConfig;
   warmPools?: WarmPoolConfig;
   litestream?: LitestreamConfig;
+  classifier?: ClassifierConfig;
   images?: ImageConfig;
   k3sVersion?: string;
   gvisorRelease?: string;
@@ -238,6 +248,7 @@ export interface ResolvedFleetConfig {
     region: string;
     retentionDays: number;
   };
+  classifier: ResolvedClassifierConfig;
   images: Required<ImageConfig>;
   k3sVersion: string;
   gvisorRelease: string;
@@ -341,6 +352,42 @@ function resolveBrandingConfig(args: OmniSeedFleetArgs): ResolvedBrandingConfig 
     channelGreeting: String(b.channelGreeting ?? "").trim(),
     supportEmail: String(b.supportEmail ?? "").trim(),
   };
+}
+
+function validateClassifierUrl(raw: string): string {
+  const value = String(raw ?? "").trim();
+  if (value === "") return "";
+  if (/\s/.test(value)) {
+    throw new Error(`Invalid classifier.url "${raw}": URL must not contain whitespace.`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new Error(
+      `Invalid classifier.url "${raw}": must be empty or a valid http:// or https:// URL.`,
+    );
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
+    throw new Error(
+      `Invalid classifier.url "${raw}": must use http:// or https:// (got "${parsed.protocol}").`,
+    );
+  }
+  return value;
+}
+
+function resolveClassifierConfig(args: OmniSeedFleetArgs): ResolvedClassifierConfig {
+  const c = args.classifier ?? {};
+  const url = validateClassifierUrl(c.url ?? "");
+  const model = String(c.model ?? "").trim();
+  const contractSelect = String(c.contractSelect ?? "").trim();
+  if (contractSelect !== "" && !["ollaya", "heuristic"].includes(contractSelect)) {
+    throw new Error(
+      `Invalid classifier.contractSelect "${contractSelect}": expected "", "ollaya", or "heuristic".`,
+    );
+  }
+  const toolSelect = Boolean(c.toolSelect);
+  return { url, model, contractSelect, toolSelect };
 }
 
 export const DEFAULT_IMAGES: Required<ImageConfig> = Object.freeze({
@@ -467,6 +514,7 @@ export function resolveFleetConfig(name: string, args: OmniSeedFleetArgs): Resol
   const location = args.location || "fsn1";
   const projectId = args.projectId || `${fleetName}-project`;
   const branding = resolveBrandingConfig(args);
+  const classifier = resolveClassifierConfig(args);
 
   return {
     name: fleetName,
@@ -533,6 +581,7 @@ export function resolveFleetConfig(name: string, args: OmniSeedFleetArgs): Resol
       region: args.litestream?.region || region,
       retentionDays: args.litestream?.retentionDays ?? 30,
     },
+    classifier,
     images: {
       ...DEFAULT_IMAGES,
       ...(args.images || {}),
@@ -1085,6 +1134,20 @@ export function buildK8sFleetResources(
   );
 
   // 7. Control Plane workloads
+  const classifierEnv: Array<{ name: string; value: string }> = [];
+  if (cfg.classifier.url) {
+    classifierEnv.push({ name: "OMOS_CLASSIFIER_URL", value: cfg.classifier.url });
+  }
+  if (cfg.classifier.model) {
+    classifierEnv.push({ name: "OMOS_CLASSIFIER_MODEL", value: cfg.classifier.model });
+  }
+  if (cfg.classifier.contractSelect) {
+    classifierEnv.push({ name: "OMOS_CONTRACT_SELECT", value: cfg.classifier.contractSelect });
+  }
+  if (cfg.classifier.toolSelect) {
+    classifierEnv.push({ name: "OMOS_TOOL_SELECT", value: "1" });
+  }
+
   pushK8s(
     "kubernetes:apps/v1:StatefulSet",
     "sts-gateway",
@@ -1117,6 +1180,7 @@ export function buildK8sFleetResources(
                   { name: "OMOS_DISABLE_OWNER_WORKSPACE_ACCESS", value: "1" },
                   { name: "OMOS_MAX_ACTOR_STEPS", value: "0" },
                   { name: "OMOS_MAX_AGENT_STEPS", value: "0" },
+                  ...classifierEnv,
                   { name: "OMOS_ADMIN_HOST", value: cfg.adminHost },
                   { name: "OMOS_GATEWAY_PUBLIC_ORIGIN", value: `https://${cfg.publicHost}` },
                   { name: "OMOS_UI_PUBLIC_ORIGIN", value: `https://${cfg.publicHost}` },

@@ -220,12 +220,18 @@ function rawHttpRequest(port, { method = "GET", path: reqPath, headers = {}, bod
   });
 }
 
-test("Fix 2: buildNativeEnv strips ALL privileged control-plane secrets and keeps only native runtime env", () => {
+test("Fix 2: buildNativeEnv strips ALL privileged control-plane secrets and forwards classifier & review env cleanly", () => {
   const dirtyEnv = {
     HOME: "/data/omos-home",
     PATH: "/usr/local/bin:/usr/bin:/bin",
     GEMINI_API_KEY: "gem-test-key",
     OMOS_MODEL: "gemini-2.5-flash",
+    OMOS_REVIEW_MODEL: "gemini-2.5-flash",
+    OMOS_CONTRACT_REVIEW_MODEL: "gemini-2.5-flash",
+    OMOS_CLASSIFIER_URL: "http://ollaya.internal:11435",
+    OMOS_CLASSIFIER_MODEL: "winnow:e4b",
+    OMOS_CONTRACT_SELECT: "ollaya",
+    OMOS_TOOL_SELECT: "1",
     OMOS_WORKSPACE_DIR: "/data/workspace",
     OMOS_COMPANY_PROMOTE_CONFIG: "/data/omos-home/.fx/company-promote/alice/CONFIG.json",
     OMOS_GATEWAY_TOKEN: "secret-gw-token",
@@ -262,11 +268,202 @@ test("Fix 2: buildNativeEnv strips ALL privileged control-plane secrets and keep
   assert.equal(clean.PATH, "/usr/local/bin:/usr/bin:/bin");
   assert.equal(clean.GEMINI_API_KEY, "gem-test-key");
   assert.equal(clean.OMOS_MODEL, "gemini-2.5-flash");
+  assert.equal(clean.OMOS_REVIEW_MODEL, "gemini-2.5-flash");
+  assert.equal(clean.OMOS_CONTRACT_REVIEW_MODEL, "gemini-2.5-flash");
+  assert.equal(clean.OMOS_CLASSIFIER_URL, "http://ollaya.internal:11435");
+  assert.equal(clean.OMOS_CLASSIFIER_MODEL, "winnow:e4b");
+  assert.equal(clean.OMOS_CONTRACT_SELECT, "ollaya");
+  assert.equal(clean.OMOS_TOOL_SELECT, "1");
   assert.equal(clean.OMOS_WORKSPACE_DIR, "/data/workspace");
   assert.equal(
     clean.OMOS_COMPANY_PROMOTE_CONFIG,
     "/data/omos-home/.fx/company-promote/alice/CONFIG.json",
   );
+
+  // Empty K8s classifier URL default must NOT leak as empty string; explicit heuristic/0 overrides are preserved
+  const emptyUrlEnv = buildNativeEnv({
+    HOME: "/data/omos-home",
+    OMOS_CLASSIFIER_URL: "   ",
+    OMOS_CONTRACT_SELECT: "heuristic",
+    OMOS_TOOL_SELECT: "0",
+  });
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(emptyUrlEnv, "OMOS_CLASSIFIER_URL"),
+    false,
+  );
+  assert.equal(emptyUrlEnv.OMOS_CONTRACT_SELECT, "heuristic");
+  assert.equal(emptyUrlEnv.OMOS_TOOL_SELECT, "0");
+});
+
+test("Wave 1 Polish Fix A: PROMOTION_PROMPT_RE ignores plain fossil_workspace authoring prompts and matches explicit distill/promote intent", async () => {
+  const { PROMOTION_PROMPT_RE } = await import(
+    "../src/gateway/session-service.mjs"
+  );
+
+  const nonPromotionPrompts = [
+    "Use fossil_workspace to write a draft report to documents/q4.md",
+    "Check fossil_workspace status and inspect my workspace files",
+    "Save the onboarding notes via fossil_workspace with capability_id metadata",
+    "Help me promote our summer campaign on LinkedIn",
+    "Read the policy document and summarize key risks",
+    "Sort the table in descending order",
+  ];
+  for (const prompt of nonPromotionPrompts) {
+    assert.equal(
+      PROMOTION_PROMPT_RE.test(prompt),
+      false,
+      `PROMOTION_PROMPT_RE must NOT trigger on: ${prompt}`,
+    );
+  }
+
+  const promotionPrompts = [
+    "Please distill and promote this task to Company Capabilities",
+    "Call fossil_workspace action distill_capability on my accepted task",
+    "Run promote_capability to submit this for Fleet Admin approval",
+    "Promote this accepted workflow into a reusable capability",
+    "Distill this task into a capability for the team",
+    "Publish this checklist as a company contract",
+    "Add this verified workflow to company truth",
+    "Ascend this capability to the organization",
+  ];
+  for (const prompt of promotionPrompts) {
+    assert.equal(
+      PROMOTION_PROMPT_RE.test(prompt),
+      true,
+      `PROMOTION_PROMPT_RE MUST trigger on: ${prompt}`,
+    );
+  }
+});
+
+test("Wave 1 Polish Fix B (unit): stale-trunk CompanyReconciliationRequired rejection dismisses cleanly in local overlay while approve still fails", async () => {
+  const tmpRoot = await fsp.mkdtemp(
+    path.join("/tmp/opencode", "omos-stale-reject-unit-"),
+  );
+  const homeDir = path.join(tmpRoot, "home");
+  fs.mkdirSync(path.join(homeDir, ".fx", "instances"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  const fakeCompanyRepo = path.join(homeDir, ".fx", "instances", "company.fossil");
+  fs.writeFileSync(fakeCompanyRepo, "placeholder");
+
+  const cp = new CompanyControlPlane({
+    binary: "/bin/sh",
+    env: { HOME: homeDir, PATH: process.env.PATH || "/usr/bin:/bin" },
+    homeDir,
+    companyRepoPath: fakeCompanyRepo,
+  });
+  cp.enabled = true;
+  cp.started = true;
+
+  const staleTaskId = "task-stale-001";
+  const viewObj = {
+    id: "view-stale-001",
+    task: staleTaskId,
+    actor: "alice-demo",
+    grant: "grant-alice-v1",
+    created_at_ms: Date.now() - 60_000,
+  };
+  const taskObj = {
+    id: staleTaskId,
+    state: "open",
+    created_at_ms: Date.now() - 60_000,
+    definition: { objective: "Promote stale compliance capability" },
+    capability_promotion: {
+      plan: "proposals/plan.json",
+      capabilities: ["stale_compliance_check"],
+      graph_hash: "a".repeat(64),
+    },
+  };
+  const planObj = {
+    plan: {
+      capabilities: [
+        { id: "stale_compliance_check", description: "Stale compliance check" },
+      ],
+      realisations: [
+        {
+          id: "stale_compliance_check_skill",
+          capability: "stale_compliance_check",
+        },
+      ],
+    },
+    files: [{ path: "skills/stale-compliance-check/SKILL.md" }],
+  };
+
+  cp._fossilLs = async () => ["company/views/view-stale-001.json"];
+  cp._fossilCat = async (filePath) => {
+    if (filePath === "company/views/view-stale-001.json") {
+      return JSON.stringify(viewObj);
+    }
+    if (filePath === "proposals/plan.json") {
+      return JSON.stringify(planObj);
+    }
+    throw new Error(`unexpected cat: ${filePath}`);
+  };
+  cp._readTaskRecord = async () => taskObj;
+  cp._syncSettingsToCompanyHome = () => {};
+  cp._startServeLoop = async () => {};
+  cp._runCompanyAdmin = async (payload) => {
+    if (payload.action === "status") {
+      return {
+        revision: "b".repeat(40),
+        authority: {
+          grants: [{ id: "grant-alice-v1", expires_ms: Date.now() + 86_400_000 }],
+        },
+      };
+    }
+    if (payload.action === "inspect_proposal") {
+      return { candidate_hash: "c".repeat(64) };
+    }
+    if (payload.action === "deny" || payload.action === "approve") {
+      const err = new Error("omos fossil company failed");
+      err.stderr = "error: CompanyReconciliationRequired";
+      throw err;
+    }
+    return {};
+  };
+
+  try {
+    // 1. Before rejection, proposal is pending
+    const pendingBefore = await cp.listPendingProposals();
+    assert.equal(pendingBefore.length, 1);
+    assert.equal(pendingBefore[0].id, `company:${staleTaskId}`);
+
+    // 2. Approving a stale proposal MUST still reject with CompanyReconciliationRequired
+    await assert.rejects(
+      () => cp.decideProposal(`company:${staleTaskId}`, "approved", { decidedBy: "owner" }),
+      (err) => /CompanyReconciliationRequired/.test(`${err?.message || ""} ${err?.stderr || ""}`),
+    );
+
+    // 3. Rejecting a stale proposal clears cleanly with superseded reason instead of throwing
+    const dismissed = await cp.decideProposal(
+      `company:${staleTaskId}`,
+      "rejected",
+      { decidedBy: "owner-admin" },
+    );
+    assert.equal(dismissed.ok, true);
+    assert.equal(dismissed.status, "rejected");
+    assert.equal(dismissed.superseded, true);
+    assert.equal(
+      dismissed.reason,
+      "Superseded by newer company trunk revision",
+    );
+
+    // 4. Proposal disappears from pending list and shows rejected with reason in all proposals
+    const pendingAfter = await cp.listPendingProposals();
+    assert.equal(pendingAfter.length, 0);
+    const allAfter = await cp.listAllProposals();
+    assert.equal(allAfter.length, 1);
+    assert.equal(allAfter[0].status, "rejected");
+    assert.equal(allAfter[0].superseded, true);
+    assert.equal(
+      allAfter[0].reason,
+      "Superseded by newer company trunk revision",
+    );
+    assert.equal(allAfter[0].decidedBy, "owner-admin");
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 test("Fix 3: OMOS_CONTRACT_REVIEW & FX_CONTRACT_REVIEW default to 1 on browser chat and respect OMOS_TRUNK_CONTRACT_REVIEW=0", () => {
@@ -697,10 +894,90 @@ test(
       const rejectedRec = allAfterReject.find((p) => p.id === rejectTarget.id);
       assert.equal(rejectedRec.status, "rejected");
 
-      // 13. Verify SessionService injects <company_promotion_hint> with exact CONFIG.json path and strips it cleanly!
+      // 13. Verify real stale-trunk proposal rejection clears cleanly instead of throwing CompanyReconciliationRequired!
+      // Promote TWO capabilities against the same company trunk, approve the first (advancing trunk), then reject the stale second.
+      for (const capId of ["gdpr_stale_winner", "gdpr_stale_superseded"]) {
+        await execFileAsync(
+          OMOS_BINARY,
+          [
+            "fossil",
+            "package",
+            "distill",
+            acceptedTask.id,
+            capId,
+            "--apply",
+            "--summary",
+            `Distill ${capId}`,
+            "--json",
+          ],
+          { env: testEnv, cwd: projectDir },
+        );
+        await execFileAsync(
+          OMOS_BINARY,
+          [
+            "fossil",
+            "package",
+            "promote",
+            actorCfg.configPath,
+            capId,
+            "--summary",
+            `Promote ${capId}`,
+            "--json",
+          ],
+          { env: testEnv, cwd: projectDir },
+        );
+      }
+      const twoPending = await controlPlane.listPendingProposals();
+      assert.equal(twoPending.length, 2);
+      const winnerProp = twoPending.find(
+        (p) => p.capabilityId === "gdpr_stale_winner",
+      );
+      const staleProp = twoPending.find(
+        (p) => p.capabilityId === "gdpr_stale_superseded",
+      );
+      assert.ok(winnerProp && staleProp);
+
+      // Approve winner -> advances company.fossil trunk revision
+      const winnerApproved = await controlPlane.decideProposal(
+        winnerProp.id,
+        "approved",
+        { decidedBy: "owner-admin" },
+      );
+      assert.equal(winnerApproved.status, "approved");
+
+      // Now staleProp's base_revision is behind trunk (CompanyReconciliationRequired) -> reject clears cleanly!
+      const staleRejected = await controlPlane.decideProposal(
+        staleProp.id,
+        "rejected",
+        { decidedBy: "owner-admin" },
+      );
+      assert.equal(staleRejected.ok, true);
+      assert.equal(staleRejected.status, "rejected");
+      assert.equal(staleRejected.superseded, true);
+      assert.equal(
+        staleRejected.reason,
+        "Superseded by newer company trunk revision",
+      );
+      const pendingAfterStaleReject = await controlPlane.listPendingProposals();
+      assert.equal(pendingAfterStaleReject.length, 0);
+      const allAfterStale = await controlPlane.listAllProposals();
+      const staleRec = allAfterStale.find((p) => p.id === staleProp.id);
+      assert.equal(staleRec.status, "rejected");
+      assert.equal(
+        staleRec.reason,
+        "Superseded by newer company trunk revision",
+      );
+
+      // 14. Verify SessionService injects <company_promotion_hint> ONLY on promotion intent (not plain fossil_workspace) and strips it cleanly!
       const { stripInternalPromptWrappers } = await import(
         "../src/gateway/session-service.mjs"
       );
+      const noHint = await gateway.sessions._buildCompanyPromotionHint(
+        "Use fossil_workspace to draft a checklist in documents/checklist.md",
+        "alice-demo",
+        "private",
+      );
+      assert.equal(noHint, "");
       const hint = await gateway.sessions._buildCompanyPromotionHint(
         "Please distill and promote this task to Company Capabilities",
         "alice-demo",

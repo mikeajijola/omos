@@ -203,6 +203,17 @@ spec:
               value: "1"
             - name: OMOS_MAX_BRANCH_RUNNERS
               value: "12"
+            # Optional self-hosted decision/classifier model for capability-map routing,
+            # contract selection, and tool selection (e.g. ollaya / winnow:e4b or any
+            # OpenAI/Ollama-compatible endpoint). Override via Kustomize patch when used.
+            - name: OMOS_CLASSIFIER_URL
+              value: ""
+            - name: OMOS_CLASSIFIER_MODEL
+              value: ""
+            - name: OMOS_CONTRACT_SELECT
+              value: ""
+            - name: OMOS_TOOL_SELECT
+              value: ""
             - name: OMOS_PERMISSION_MODE
               value: "auto"
             - name: FX_PERMISSION_MODE

@@ -659,10 +659,19 @@ describe("Control Plane & Litestream configuration", () => {
     assert.ok(fs.existsSync(gwEntrypointPath), "apps/gateway/entrypoint.sh must exist");
     execFileSync("bash", ["-n", gwEntrypointPath], { stdio: "pipe" });
     const gwEntrypoint = fs.readFileSync(gwEntrypointPath, "utf8");
-    assert.ok(gwEntrypoint.includes('chmod g-s "$FX_DIR"'), "gateway/entrypoint.sh must run chmod g-s on $FX_DIR");
-    assert.ok(gwEntrypoint.includes('chmod 0700 "$FX_DIR"'), "gateway/entrypoint.sh must lock $FX_DIR to 0700");
     assert.ok(
-      gwEntrypoint.includes('chmod 0600 "$FX_DIR/settings.json"'),
+      gwEntrypoint.includes('chmod g-s "$FX_DIR"') ||
+        (gwEntrypoint.includes('"$FX_DIR"') && gwEntrypoint.includes('chmod g-s "$d"')),
+      "gateway/entrypoint.sh must run chmod g-s on $FX_DIR"
+    );
+    assert.ok(
+      gwEntrypoint.includes('chmod 0700 "$FX_DIR"') ||
+        (gwEntrypoint.includes('"$FX_DIR"') && gwEntrypoint.includes('chmod 0700 "$d"')),
+      "gateway/entrypoint.sh must lock $FX_DIR to 0700"
+    );
+    assert.ok(
+      gwEntrypoint.includes('chmod 0600 "$FX_DIR/settings.json"') ||
+        (gwEntrypoint.includes('"$FX_DIR/settings.json"') && gwEntrypoint.includes('chmod 0600 "$f"')),
       "gateway/entrypoint.sh must lock settings.json to 0600"
     );
 

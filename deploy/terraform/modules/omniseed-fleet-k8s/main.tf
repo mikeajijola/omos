@@ -15,6 +15,20 @@ locals {
     support_email    = trimspace(var.branding.support_email)
   }
 
+  classifier = {
+    url             = trimspace(var.classifier.url)
+    model           = trimspace(var.classifier.model)
+    contract_select = trimspace(var.classifier.contract_select)
+    tool_select     = var.classifier.tool_select
+  }
+
+  classifier_env = concat(
+    local.classifier.url != "" ? [{ name = "OMOS_CLASSIFIER_URL", value = local.classifier.url }] : [],
+    local.classifier.model != "" ? [{ name = "OMOS_CLASSIFIER_MODEL", value = local.classifier.model }] : [],
+    local.classifier.contract_select != "" ? [{ name = "OMOS_CONTRACT_SELECT", value = local.classifier.contract_select }] : [],
+    local.classifier.tool_select ? [{ name = "OMOS_TOOL_SELECT", value = "1" }] : [],
+  )
+
   # Non-secret channel metadata (extracted cleanly via nonsensitive(); ZERO credentials included).
   telegram_enabled            = nonsensitive(var.channels.telegram.enabled != null ? var.channels.telegram.enabled : var.enable_telegram)
   telegram_bot_username       = nonsensitive(replace(trimspace(var.channels.telegram.bot_username), "/^@+/", ""))
@@ -944,6 +958,13 @@ resource "kubernetes_stateful_set_v1" "gateway" {
           env {
             name  = "OMOS_MAX_BRANCH_RUNNERS"
             value = "12"
+          }
+          dynamic "env" {
+            for_each = local.classifier_env
+            content {
+              name  = env.value.name
+              value = env.value.value
+            }
           }
           env {
             name  = "OMOS_BROWSER_ALLOW_LOCAL_FALLBACK"

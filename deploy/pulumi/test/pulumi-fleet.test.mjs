@@ -672,4 +672,79 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
       assert.equal(secretPattern.test(dump), false, `Found hardcoded secret matching ${secretPattern}`);
     }
   });
+
+  it("supports optional platform-agnostic classifier config across all 3 clouds and validates URL and contractSelect", () => {
+    // 1. Default (unconfigured) emits no classifier env vars and exposes safe empty defaults
+    const defaultFleet = new OmniSeedFleet("cls-default", {
+      cloud: "kubernetes",
+      publicHost: "app.example.com",
+    });
+    assert.deepEqual(defaultFleet.classifier, {
+      url: "",
+      model: "",
+      contractSelect: "",
+      toolSelect: false,
+    });
+    assert.deepEqual(defaultFleet.toPlan().outputs.classifier, defaultFleet.classifier);
+    const defaultGw = findK8s(defaultFleet.resources, "StatefulSet", "gateway");
+    const defaultEnv = envMap(defaultGw.properties.spec.template.spec.containers[0]);
+    assert.equal(defaultEnv.has("OMOS_CLASSIFIER_URL"), false);
+    assert.equal(defaultEnv.has("OMOS_CLASSIFIER_MODEL"), false);
+    assert.equal(defaultEnv.has("OMOS_CONTRACT_SELECT"), false);
+    assert.equal(defaultEnv.has("OMOS_TOOL_SELECT"), false);
+
+    // 2. Configured classifier emits all 4 env vars on gateway across gcp, hetzner, and kubernetes
+    const classifierCfg = {
+      url: "http://ollaya.omos-system.svc.cluster.local:11435",
+      model: "winnow:e4b",
+      contractSelect: "ollaya",
+      toolSelect: true,
+    };
+    for (const cloud of ["gcp", "hetzner", "kubernetes"]) {
+      const fleet = new OmniSeedFleet(`cls-${cloud}`, {
+        cloud,
+        publicHost: "app.acme.example.com",
+        classifier: classifierCfg,
+      });
+      assert.deepEqual(fleet.classifier, classifierCfg);
+      assert.deepEqual(fleet.toPlan().outputs.classifier, classifierCfg);
+
+      const gw = findK8s(fleet.resources, "StatefulSet", "gateway");
+      assert.ok(gw, `Missing gateway StatefulSet for ${cloud}`);
+      const gwEnv = envMap(gw.properties.spec.template.spec.containers[0]);
+      assert.equal(gwEnv.get("OMOS_CLASSIFIER_URL"), classifierCfg.url);
+      assert.equal(gwEnv.get("OMOS_CLASSIFIER_MODEL"), "winnow:e4b");
+      assert.equal(gwEnv.get("OMOS_CONTRACT_SELECT"), "ollaya");
+      assert.equal(gwEnv.get("OMOS_TOOL_SELECT"), "1");
+    }
+
+    // 3. Rejects unsafe / non-http(s) classifier URLs and invalid contractSelect
+    for (const badUrl of [
+      "javascript:alert(1)",
+      "ftp://classifier.example.com",
+      "file:///etc/passwd",
+      "not-a-valid-url",
+      "http://ollaya:11435/bad space",
+    ]) {
+      assert.throws(
+        () =>
+          buildK8sFleetResources("bad-cls-url", {
+            cloud: "kubernetes",
+            publicHost: "app.example.com",
+            classifier: { url: badUrl },
+          }),
+        /classifier\.url/,
+      );
+    }
+
+    assert.throws(
+      () =>
+        buildK8sFleetResources("bad-cls-select", {
+          cloud: "kubernetes",
+          publicHost: "app.example.com",
+          classifier: { contractSelect: "unknown-mode" },
+        }),
+      /classifier\.contractSelect/,
+    );
+  });
 });

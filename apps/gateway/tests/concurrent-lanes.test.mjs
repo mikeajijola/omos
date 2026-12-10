@@ -502,6 +502,14 @@ test("1. Simultaneous Cross-Employee Execution: alice, bob, carol execute in tru
     projectDir,
     repoDir,
     idleTimeoutMs: 120,
+    env: {
+      OMOS_CLASSIFIER_URL: "http://ollaya.internal:11435",
+      OMOS_CLASSIFIER_MODEL: "winnow:e4b",
+      OMOS_CONTRACT_SELECT: "ollaya",
+      OMOS_TOOL_SELECT: "1",
+      OMOS_REVIEW_MODEL: "gemini-2.5-flash",
+      OMOS_CONTRACT_REVIEW_MODEL: "gemini-2.5-flash",
+    },
     createClient: (meta) => {
       const client = new IsolatedActorMockNative(meta);
       spawned.push(client);
@@ -531,9 +539,21 @@ test("1. Simultaneous Cross-Employee Execution: alice, bob, carol execute in tru
     // Wait briefly for all 3 turns to be dispatched onto their 3 concurrent runners
     await new Promise((resolve) => setTimeout(resolve, 60));
 
-    // Primary runner (spawned[0]) stays completely idle!
+    // Primary runner (spawned[0]) stays completely idle and receives classifier env cleanly!
     assert.equal(spawned[0].meta.lane, "primary");
     assert.equal(spawned[0].activeJob, null);
+    assert.equal(
+      spawned[0].meta.env.OMOS_CLASSIFIER_URL,
+      "http://ollaya.internal:11435",
+    );
+    assert.equal(spawned[0].meta.env.OMOS_CLASSIFIER_MODEL, "winnow:e4b");
+    assert.equal(spawned[0].meta.env.OMOS_CONTRACT_SELECT, "ollaya");
+    assert.equal(spawned[0].meta.env.OMOS_TOOL_SELECT, "1");
+    assert.equal(spawned[0].meta.env.OMOS_REVIEW_MODEL, "gemini-2.5-flash");
+    assert.equal(
+      spawned[0].meta.env.OMOS_CONTRACT_REVIEW_MODEL,
+      "gemini-2.5-flash",
+    );
 
     // Exactly 3 separate actor runners spawned and ALL 3 are actively running simultaneously!
     const actorRunners = spawned.slice(1);
@@ -553,6 +573,18 @@ test("1. Simultaneous Cross-Employee Execution: alice, bob, carol execute in tru
       assert.equal(runner.meta.env.HOME, expectedHome);
       assert.equal(runner.meta.env.OMOS_CONTRACT_REVIEW, "1");
       assert.equal(runner.meta.env.FX_CONTRACT_REVIEW, "1");
+      assert.equal(
+        runner.meta.env.OMOS_CLASSIFIER_URL,
+        "http://ollaya.internal:11435",
+      );
+      assert.equal(runner.meta.env.OMOS_CLASSIFIER_MODEL, "winnow:e4b");
+      assert.equal(runner.meta.env.OMOS_CONTRACT_SELECT, "ollaya");
+      assert.equal(runner.meta.env.OMOS_TOOL_SELECT, "1");
+      assert.equal(runner.meta.env.OMOS_REVIEW_MODEL, "gemini-2.5-flash");
+      assert.equal(
+        runner.meta.env.OMOS_CONTRACT_REVIEW_MODEL,
+        "gemini-2.5-flash",
+      );
       seenHomes.add(runner.meta.actorHome);
 
       // Verify control-plane secret stripping on EVERY spawned per-actor runner!
