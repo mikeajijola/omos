@@ -1,0 +1,302 @@
+/* Explicit styles survive the workspace compiler without dependency scanning. */
+.markdown-response {
+  min-width: 0;
+  max-width: 100%;
+  font-size: 14px;
+  line-height: 1.72;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.markdown-response p {
+  margin: 0.7em 0;
+}
+.markdown-response :is(h1, h2, h3, h4, h5, h6) {
+  margin: 1.3em 0 0.5em;
+  color: var(--foreground);
+  font-weight: 700;
+  line-height: 1.32;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+.markdown-response h1 {
+  font-size: 1.55em;
+}
+.markdown-response h2 {
+  font-size: 1.35em;
+}
+.markdown-response h3 {
+  font-size: 1.15em;
+  font-weight: 600;
+}
+.markdown-response :is(h4, h5, h6) {
+  font-size: 1em;
+  font-weight: 600;
+}
+.markdown-response strong,
+.markdown-response b,
+.markdown-response [data-streamdown="strong"] {
+  font-weight: 700;
+  color: var(--foreground);
+}
+.markdown-response em,
+.markdown-response i {
+  font-style: italic;
+}
+.markdown-response del {
+  text-decoration: line-through;
+}
+.markdown-response :is(a, [data-streamdown="link"]) {
+  color: var(--primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+.markdown-response
+  :is(
+    ul,
+    ol,
+    [data-streamdown="unordered-list"],
+    [data-streamdown="ordered-list"]
+  ) {
+  display: block;
+  margin: 0.75em 0;
+  padding-left: 1.65em;
+  list-style-position: outside;
+}
+.markdown-response ul,
+.markdown-response [data-streamdown="unordered-list"] {
+  list-style-type: disc;
+}
+.markdown-response ol,
+.markdown-response [data-streamdown="ordered-list"] {
+  list-style-type: decimal;
+}
+.markdown-response ul ul,
+.markdown-response
+  [data-streamdown="unordered-list"]
+  [data-streamdown="unordered-list"] {
+  list-style-type: circle;
+}
+.markdown-response ul ul ul {
+  list-style-type: square;
+}
+.markdown-response ol ol {
+  list-style-type: lower-alpha;
+}
+.markdown-response li,
+.markdown-response [data-streamdown="list-item"] {
+  display: list-item;
+  padding: 0.16em 0;
+  margin: 0.15em 0;
+}
+.markdown-response li::marker {
+  color: var(--muted-foreground);
+}
+.markdown-response li > p {
+  margin: 0.3em 0;
+}
+.markdown-response li > p:first-child {
+  margin-top: 0;
+}
+.markdown-response li > p:last-child {
+  margin-bottom: 0;
+}
+.markdown-response li :is(ul, ol) {
+  margin: 0.3em 0 0.15em;
+}
+.markdown-response .contains-task-list {
+  list-style: none;
+  padding-left: 0.2em;
+}
+.markdown-response input[type="checkbox"] {
+  margin-right: 0.5em;
+  accent-color: var(--primary);
+  vertical-align: middle;
+}
+.markdown-response blockquote {
+  margin: 0.9em 0;
+  padding: 0.15em 0 0.15em 1em;
+  border-left: 3px solid var(--border);
+  color: var(--secondary-foreground);
+}
+.markdown-response hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 1.4em 0;
+}
+.markdown-response :not(pre) > code,
+.markdown-response [data-streamdown="inline-code"] {
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 0.88em;
+  background: var(--muted);
+  border: 1px solid var(--border);
+  padding: 0.1em 0.38em;
+  border-radius: 5px;
+  white-space: break-spaces;
+}
+.markdown-response [data-streamdown="code-block"] {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin: 1em 0;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--soft);
+}
+.markdown-response [data-streamdown="code-block-header"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.markdown-response [data-streamdown="code-block-actions"] {
+  display: flex;
+  gap: 8px;
+}
+.markdown-response [data-streamdown="code-block-body"] {
+  display: block;
+  min-width: 0;
+  width: 100%;
+  overflow: auto;
+}
+.markdown-response pre {
+  margin: 0;
+  padding: 14px;
+  max-width: 100%;
+  overflow: auto;
+  font-family: var(--font-geist-mono), monospace;
+  font-size: 12px;
+  line-height: 1.65;
+  white-space: pre;
+  overflow-wrap: normal;
+  tab-size: 4;
+}
+.markdown-response pre code {
+  display: block;
+  min-width: max-content;
+  font: inherit;
+  white-space: inherit;
+}
+.markdown-response [style*="--shiki-light"] {
+  color: var(--shiki-light);
+  background-color: var(--shiki-light-bg);
+}
+.dark .markdown-response [style*="--shiki-dark"] {
+  color: var(--shiki-dark);
+  background-color: var(--shiki-dark-bg);
+}
+.markdown-response [data-streamdown="table-wrapper"] {
+  display: block;
+  max-width: 100%;
+  overflow: auto;
+  margin: 1em 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+}
+.markdown-response [data-streamdown="table-wrapper"] > div {
+  max-width: 100%;
+  overflow: auto;
+}
+.markdown-response table {
+  width: 100%;
+  font: inherit;
+  line-height: 1.5;
+  border-collapse: collapse;
+}
+.markdown-response :is(th, td) {
+  padding: 9px 12px;
+  font-size: 0.9em;
+  min-width: 5em;
+  border-bottom: 1px solid var(--border);
+}
+.markdown-response th {
+  background: var(--muted);
+  color: var(--foreground);
+  font-weight: 600;
+}
+.markdown-response dl {
+  margin: 0.8em 0;
+}
+.markdown-response dt {
+  font-weight: 650;
+}
+.markdown-response dd {
+  margin: 0.2em 0 0.55em 1.5em;
+}
+.markdown-response sup {
+  font-size: 0.75em;
+  vertical-align: super;
+}
+.markdown-response [data-footnotes] {
+  margin-top: 1.5em;
+  padding-top: 0.75em;
+  border-top: 1px solid var(--border);
+  font-size: 0.85em;
+  color: var(--muted-foreground);
+}
+.markdown-response [data-footnotes] h2 {
+  font-size: 1em;
+}
+.markdown-response img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 8px;
+}
+.message-user .message-body {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.is-popup .markdown-response {
+  font-size: 13px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .markdown-response *,
+  .conversation-scroll {
+    scroll-behavior: auto !important;
+    animation: none !important;
+    transition: none !important;
+  }
+}
+
+.markdown-response > :first-child,
+.markdown-response > [dir]:first-child > :first-child {
+  margin-top: 0;
+}
+.markdown-response > :last-child,
+.markdown-response > [dir]:last-child > :last-child {
+  margin-bottom: 0;
+}
+.markdown-response [data-streamdown="code-block"] {
+  position: relative;
+}
+.markdown-response [data-streamdown="code-block-header"] {
+  padding-right: 60px;
+}
+.markdown-response [data-streamdown="code-block-actions"] {
+  position: absolute;
+  right: 10px;
+  top: 8px;
+}
+.markdown-response [data-streamdown="code-block-copy-button"] {
+  padding: 3px;
+  cursor: pointer;
+}
+.markdown-response pre code > span {
+  display: block;
+}
+.markdown-response [style*="--sdm-c"] {
+  color: var(--sdm-c, inherit);
+  background-color: var(--sdm-tbg, transparent);
+}
+.dark .markdown-response [style*="--sdm-c"] {
+  color: var(--shiki-dark, var(--sdm-c, inherit));
+  background-color: var(--shiki-dark-bg, var(--sdm-tbg, transparent));
+}

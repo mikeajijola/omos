@@ -1,0 +1,83 @@
+# Prefer dedicated sandbox worker nodes (label: omos.io/node-pool=sandboxes)
+# and spread sandbox pods across distinct Kubernetes nodes for fault isolation.
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-worker-private
+  namespace: omos-sandboxes
+spec:
+  podTemplate:
+    spec:
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 80
+              preference:
+                matchExpressions:
+                  - key: omos.io/node-pool
+                    operator: In
+                    values:
+                      - sandboxes
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    omos.io/trust-tier: private
+                topologyKey: kubernetes.io/hostname
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-worker-shared
+  namespace: omos-sandboxes
+spec:
+  podTemplate:
+    spec:
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 80
+              preference:
+                matchExpressions:
+                  - key: omos.io/node-pool
+                    operator: In
+                    values:
+                      - sandboxes
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    omos.io/trust-tier: shared
+                topologyKey: kubernetes.io/hostname
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-reader-untrusted
+  namespace: omos-sandboxes
+spec:
+  podTemplate:
+    spec:
+      affinity:
+        nodeAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              preference:
+                matchExpressions:
+                  - key: omos.io/node-pool
+                    operator: In
+                    values:
+                      - sandboxes
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    omos.io/trust-tier: untrusted
+                topologyKey: kubernetes.io/hostname

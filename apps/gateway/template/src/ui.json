@@ -1,0 +1,2826 @@
+{
+  "rendererVersion": "omniseed.ui/v1",
+  "records": [
+    {
+      "value": {
+        "id": "shell",
+        "type": "shell",
+        "brand": "omniseedos",
+        "subtitle": "Your workspace",
+        "chatEnabled": true,
+        "recentConversations": true
+      }
+    },
+    {
+      "value": {
+        "id": "nav.work",
+        "type": "navigation",
+        "itemId": "work",
+        "href": "/work",
+        "icon": "work",
+        "order": 1,
+        "group": "primary"
+      }
+    },
+    {
+      "value": {
+        "id": "nav.calendar",
+        "type": "navigation",
+        "itemId": "calendar",
+        "href": "/calendar",
+        "icon": "calendar",
+        "order": 1.5,
+        "group": "primary"
+      }
+    },
+    {
+      "value": {
+        "id": "page.calendar",
+        "type": "page",
+        "path": "/calendar",
+        "root": "component.calendar",
+        "title": "Calendar"
+      }
+    },
+    {
+      "value": {
+        "id": "component.calendar",
+        "type": "component",
+        "renderer": "calendar",
+        "props": {}
+      }
+    },
+    {
+      "value": {
+        "id": "nav.artifacts",
+        "type": "navigation",
+        "itemId": "artifacts",
+        "href": "/artifacts",
+        "icon": "artifacts",
+        "order": 2,
+        "group": "primary"
+      }
+    },
+    {
+      "value": {
+        "id": "nav.context",
+        "type": "navigation",
+        "itemId": "context",
+        "href": "/context",
+        "icon": "context",
+        "order": 3,
+        "group": "primary"
+      }
+    },
+    {
+      "value": {
+        "id": "nav.browser",
+        "type": "navigation",
+        "itemId": "browser",
+        "href": "/browser",
+        "icon": "browser",
+        "order": 4,
+        "group": "primary"
+      }
+    },
+    {
+      "value": {
+        "id": "nav.settings",
+        "type": "navigation",
+        "itemId": "settings",
+        "href": "/settings",
+        "icon": "settings",
+        "order": 4,
+        "group": "utility"
+      }
+    },
+    {
+      "value": {
+        "id": "page.0",
+        "type": "page",
+        "path": "/",
+        "root": "component.chat",
+        "title": "chat"
+      }
+    },
+    {
+      "value": {
+        "id": "page.1",
+        "type": "page",
+        "path": "/chat",
+        "root": "component.chat",
+        "title": "chat"
+      }
+    },
+    {
+      "value": {
+        "id": "page.2",
+        "type": "page",
+        "path": "/chat/:id",
+        "root": "component.chat",
+        "title": "chat"
+      }
+    },
+    {
+      "value": {
+        "id": "page.3",
+        "type": "page",
+        "path": "/work",
+        "root": "component.work",
+        "title": "work"
+      }
+    },
+    {
+      "value": {
+        "id": "page.4",
+        "type": "page",
+        "path": "/work/:id",
+        "root": "component.work",
+        "title": "work"
+      }
+    },
+    {
+      "value": {
+        "id": "page.5",
+        "type": "page",
+        "path": "/artifacts",
+        "root": "component.artifacts",
+        "title": "Documents"
+      }
+    },
+    {
+      "value": {
+        "id": "page.6",
+        "type": "page",
+        "path": "/artifacts/:id",
+        "root": "component.artifacts",
+        "title": "Documents"
+      }
+    },
+    {
+      "value": {
+        "id": "page.documents",
+        "type": "page",
+        "path": "/documents",
+        "root": "component.artifacts",
+        "title": "Documents"
+      }
+    },
+    {
+      "value": {
+        "id": "page.documents.detail",
+        "type": "page",
+        "path": "/documents/:id",
+        "root": "component.artifacts",
+        "title": "Documents"
+      }
+    },
+    {
+      "value": {
+        "id": "page.7",
+        "type": "page",
+        "path": "/context",
+        "root": "component.context",
+        "title": "context"
+      }
+    },
+    {
+      "value": {
+        "id": "page.8",
+        "type": "page",
+        "path": "/settings",
+        "root": "component.settings",
+        "title": "settings"
+      }
+    },
+    {
+      "value": {
+        "id": "page.9",
+        "type": "page",
+        "path": "/settings/:id",
+        "root": "component.settings",
+        "title": "settings"
+      }
+    },
+    {
+      "value": {
+        "id": "page.admin",
+        "type": "page",
+        "path": "/admin",
+        "root": "component.admin",
+        "title": "Admin"
+      }
+    },
+    {
+      "value": {
+        "id": "page.admin.tab",
+        "type": "page",
+        "path": "/admin/:id",
+        "root": "component.admin",
+        "title": "Admin"
+      }
+    },
+    {
+      "value": {
+        "id": "component.chat",
+        "type": "component",
+        "renderer": "chat",
+        "props": {}
+      }
+    },
+    {
+      "value": {
+        "id": "component.work",
+        "type": "component",
+        "renderer": "work",
+        "props": {}
+      }
+    },
+    {
+      "value": {
+        "id": "component.artifacts",
+        "type": "component",
+        "renderer": "artifacts",
+        "props": {}
+      }
+    },
+    {
+      "value": {
+        "id": "component.context",
+        "type": "component",
+        "renderer": "context",
+        "props": {}
+      }
+    },
+    {
+      "value": {
+        "id": "component.settings",
+        "type": "component",
+        "renderer": "settings",
+        "props": {}
+      }
+    },
+    {
+      "value": {
+        "id": "component.admin",
+        "type": "component",
+        "renderer": "admin",
+        "props": {}
+      }
+    },
+    {
+      "value": {
+        "id": "template.chat.chat-experience",
+        "type": "template",
+        "contract": "abdd04fb9ff064f5fc4eddc923f073f11f93280ab68007096aca550147cebb50",
+        "nodes": {
+          "n0": {
+            "props": {
+              "className": "chat-layout rail-hidden"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n1": {
+            "props": {
+              "className": "conversation-pane"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n2": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n3": {
+            "props": {
+              "className": "conversation-loading"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n4": {
+            "props": {},
+            "children": []
+          },
+          "n5": {
+            "props": {},
+            "children": [
+              {
+                "text": "Restoring your conversation\u2026"
+              }
+            ]
+          },
+          "n6": {
+            "props": {
+              "className": "welcome-content"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              },
+              {
+                "slot": 4
+              },
+              {
+                "slot": 5
+              }
+            ]
+          },
+          "n7": {
+            "props": {
+              "className": "welcome-eyebrow"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "text": " A LITTLE CLARITY. A LOT OF POSSIBILITY."
+              }
+            ]
+          },
+          "n8": {
+            "props": {
+              "className": "live-dot"
+            },
+            "children": []
+          },
+          "n9": {
+            "props": {
+              "className": "welcome-orb"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n10": {
+            "props": {},
+            "children": []
+          },
+          "n11": {
+            "props": {},
+            "children": [
+              {
+                "text": "Good to see you"
+              },
+              {
+                "slot": 1
+              },
+              {
+                "text": "."
+              },
+              {
+                "slot": 3
+              },
+              {
+                "slot": 4
+              }
+            ]
+          },
+          "n12": {
+            "props": {},
+            "children": []
+          },
+          "n13": {
+            "props": {},
+            "children": [
+              {
+                "text": "What should we achieve?"
+              }
+            ]
+          },
+          "n14": {
+            "props": {
+              "className": "welcome-description"
+            },
+            "children": [
+              {
+                "text": "One conversation. Your whole company."
+              },
+              {
+                "slot": 1
+              },
+              {
+                "text": " I\u2019m here to help you move things forward."
+              }
+            ]
+          },
+          "n15": {
+            "props": {
+              "className": "mobile-only"
+            },
+            "children": []
+          },
+          "n16": {
+            "props": {
+              "className": "prompt-grid"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n17": {
+            "props": {
+              "className": "prompt-card"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n18": {
+            "props": {
+              "className": "prompt-icon"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n19": {
+            "props": {},
+            "children": []
+          },
+          "n20": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n21": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n22": {
+            "props": {
+              "className": "prompt-arrow"
+            },
+            "children": []
+          },
+          "n23": {
+            "props": {
+              "className": "welcome-footnote"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n24": {
+            "props": {},
+            "children": []
+          },
+          "n25": {
+            "props": {},
+            "children": [
+              {
+                "text": "Every conversation adds to your workspace\u2019s understanding."
+              }
+            ]
+          },
+          "n26": {
+            "props": {
+              "className": "message-list"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n27": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              },
+              {
+                "slot": 4
+              }
+            ]
+          },
+          "n28": {
+            "props": {
+              "className": "message-author"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n29": {
+            "props": {},
+            "children": []
+          },
+          "n30": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n31": {
+            "props": {},
+            "children": [
+              {
+                "text": "Company agent"
+              }
+            ]
+          },
+          "n32": {
+            "props": {
+              "className": "message-body"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n33": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n34": {
+            "props": {
+              "className": "chat-documents",
+              "aria-label": "Attached documents"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n35": {
+            "props": {
+              "className": "chat-document"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n36": {
+            "props": {},
+            "children": []
+          },
+          "n37": {
+            "props": {
+              "className": "chat-document-name"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n38": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n39": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "text": " \u00b7 Saved to documents"
+              }
+            ]
+          },
+          "n40": {
+            "props": {
+              "className": "icon-button"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n41": {
+            "props": {},
+            "children": []
+          },
+          "n42": {
+            "props": {},
+            "children": []
+          },
+          "n43": {
+            "props": {
+              "className": "message-actions"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n44": {
+            "props": {
+              "aria-label": "Copy response"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n45": {
+            "props": {},
+            "children": []
+          },
+          "n46": {
+            "props": {},
+            "children": []
+          },
+          "n47": {
+            "props": {
+              "aria-label": "Read response aloud"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n48": {
+            "props": {},
+            "children": []
+          },
+          "n49": {
+            "props": {},
+            "children": [
+              {
+                "text": "View work "
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n50": {
+            "props": {},
+            "children": []
+          },
+          "n51": {
+            "props": {
+              "className": "stream-status"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n52": {
+            "props": {
+              "className": "working-dot"
+            },
+            "children": []
+          },
+          "n53": {
+            "props": {
+              "className": "thinking-dots"
+            },
+            "children": [
+              {
+                "text": "\u00b7\u00b7\u00b7"
+              }
+            ]
+          },
+          "n54": {
+            "props": {},
+            "children": []
+          },
+          "n55": {
+            "props": {
+              "className": "composer-region"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              },
+              {
+                "slot": 4
+              },
+              {
+                "slot": 5
+              }
+            ]
+          },
+          "n56": {
+            "props": {
+              "className": "chat-error"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n57": {
+            "props": {},
+            "children": [
+              {
+                "text": "Retry"
+              }
+            ]
+          },
+          "n58": {
+            "props": {
+              "className": "chat-error"
+            },
+            "children": [
+              {
+                "text": "This conversation\u2019s model is unavailable. Choose another model to continue."
+              }
+            ]
+          },
+          "n59": {
+            "props": {
+              "className": "chat-error"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n60": {
+            "props": {},
+            "children": [
+              {
+                "text": "Inspect Ollaya alert"
+              }
+            ]
+          },
+          "n61": {
+            "props": {
+              "aria-label": "Dismiss error"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n62": {
+            "props": {},
+            "children": []
+          },
+          "n63": {
+            "props": {
+              "className": "admin-panel"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n64": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n65": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n66": {
+            "props": {
+              "className": "admin-actions"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n67": {
+            "props": {
+              "className": "admin-primary"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n68": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n69": {
+            "props": {
+              "aria-label": "Your response"
+            },
+            "children": []
+          },
+          "n70": {
+            "props": {},
+            "children": [
+              {
+                "text": "Send response"
+              }
+            ]
+          },
+          "n71": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              },
+              {
+                "slot": 4
+              }
+            ]
+          },
+          "n72": {
+            "props": {
+              "className": "composer-document-drop"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n73": {
+            "props": {},
+            "children": []
+          },
+          "n74": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n75": {
+            "props": {},
+            "children": [
+              {
+                "text": "Saved to documents and your workspace graph"
+              }
+            ]
+          },
+          "n76": {
+            "props": {
+              "className": "composer-documents",
+              "aria-label": "Documents for this message"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n77": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n78": {
+            "props": {},
+            "children": []
+          },
+          "n79": {
+            "props": {
+              "className": "chat-document-name"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n80": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n81": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n82": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n83": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n84": {
+            "props": {
+              "className": "icon-button",
+              "title": "Detach from message; saved documents are retained"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n85": {
+            "props": {},
+            "children": []
+          },
+          "n86": {
+            "props": {
+              "className": "document-help"
+            },
+            "children": [
+              {
+                "text": "Removing an attachment keeps its saved document."
+              }
+            ]
+          },
+          "n87": {
+            "props": {
+              "aria-label": "Upload documents"
+            },
+            "children": []
+          },
+          "n88": {
+            "props": {},
+            "children": []
+          },
+          "n89": {
+            "props": {
+              "className": "composer-toolbar"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n90": {
+            "props": {
+              "className": "composer-left"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n91": {
+            "props": {},
+            "children": []
+          },
+          "n92": {
+            "props": {
+              "className": "composer-context",
+              "href": "/context"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n93": {
+            "props": {},
+            "children": []
+          },
+          "n94": {
+            "props": {
+              "className": "composer-model",
+              "aria-label": "Chat model"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n95": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n96": {
+            "props": {},
+            "children": [
+              {
+                "text": "Unavailable saved model"
+              }
+            ]
+          },
+          "n97": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "text": " "
+              },
+              {
+                "text": "\u00b7 "
+              },
+              {
+                "slot": 3
+              },
+              {
+                "slot": 4
+              }
+            ]
+          },
+          "n98": {
+            "props": {
+              "className": "composer-model-settings",
+              "aria-label": "Configure chat models",
+              "href": "/settings/models"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n99": {
+            "props": {
+              "className": "composer-right"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n100": {
+            "props": {
+              "className": "icon-button",
+              "aria-label": "Attach images",
+              "title": "PNG, JPEG or WebP \u00b7 up to 4 MB each, 5 per message"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n101": {
+            "props": {},
+            "children": []
+          },
+          "n102": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ],
+            "enabled": false
+          },
+          "n103": {
+            "props": {},
+            "children": []
+          },
+          "n104": {
+            "props": {
+              "className": "send-button",
+              "aria-label": "Stop response"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n105": {
+            "props": {},
+            "children": []
+          },
+          "n106": {
+            "props": {
+              "className": "send-button",
+              "aria-label": "Send message"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n107": {
+            "props": {},
+            "children": []
+          },
+          "n108": {
+            "props": {
+              "className": "composer-footer"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n109": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "text": "Your company\u2019s context stays yours."
+              }
+            ]
+          },
+          "n110": {
+            "props": {},
+            "children": []
+          },
+          "n111": {
+            "props": {},
+            "children": [
+              {
+                "text": "Organisation workspace"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "value": {
+        "id": "template.admin.work-experience",
+        "type": "template",
+        "contract": "d774d30c3d1afa5fab4f93ec120c069f20638090ed642dcdd9acb2ccdb368de7",
+        "nodes": {
+          "n0": {
+            "props": {
+              "className": "admin-page work-page"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n1": {
+            "props": {
+              "className": "admin-topline"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n2": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "text": " "
+              },
+              {
+                "text": "YOUR COMPANY AT WORK"
+              }
+            ]
+          },
+          "n3": {
+            "props": {},
+            "children": []
+          },
+          "n4": {
+            "props": {},
+            "children": []
+          },
+          "n5": {
+            "props": {
+              "className": "admin-heading"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n6": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n7": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n8": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n9": {
+            "props": {
+              "className": "admin-primary",
+              "href": "/chat"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n10": {
+            "props": {},
+            "children": []
+          },
+          "n11": {
+            "props": {
+              "className": "admin-alert"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n12": {
+            "props": {
+              "className": "work-detail"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n13": {
+            "props": {
+              "className": "admin-text-link"
+            },
+            "children": [
+              {
+                "text": "\u2190 All "
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n14": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n15": {
+            "props": {
+              "className": "admin-callout"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n16": {
+            "props": {},
+            "children": []
+          },
+          "n17": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n18": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n19": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n20": {
+            "props": {
+              "className": "admin-text-link"
+            },
+            "children": [
+              {
+                "text": "Open conversation "
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n21": {
+            "props": {},
+            "children": []
+          },
+          "n22": {
+            "props": {
+              "className": "admin-panel"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n23": {
+            "props": {},
+            "children": [
+              {
+                "text": "Execution trace"
+              }
+            ]
+          },
+          "n24": {
+            "props": {
+              "className": "work-step"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n25": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n26": {
+            "props": {},
+            "children": []
+          },
+          "n27": {
+            "props": {},
+            "children": []
+          },
+          "n28": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n29": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n30": {
+            "props": {
+              "className": "admin-panel"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n31": {
+            "props": {},
+            "children": [
+              {
+                "text": "Evidence & outcomes"
+              }
+            ]
+          },
+          "n32": {
+            "props": {
+              "className": "admin-event-row"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n33": {
+            "props": {},
+            "children": []
+          },
+          "n34": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n35": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n36": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n37": {
+            "props": {
+              "className": "admin-text-link",
+              "href": "/admin/graph"
+            },
+            "children": [
+              {
+                "text": "Explore the graph "
+              },
+              {
+                "slot": 1
+              }
+            ],
+            "enabled": false
+          },
+          "n38": {
+            "props": {},
+            "children": []
+          },
+          "n39": {
+            "props": {
+              "className": "admin-panel artifact-content"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n40": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n41": {
+            "props": {
+              "className": "admin-muted"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "text": " \u00b7 "
+              },
+              {
+                "slot": 2
+              },
+              {
+                "text": " KB \u00b7 Text extraction: "
+              },
+              {
+                "slot": 4
+              }
+            ]
+          },
+          "n42": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n43": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n44": {
+            "props": {
+              "className": "admin-muted"
+            },
+            "children": [
+              {
+                "text": "Source: "
+              },
+              {
+                "slot": 1
+              },
+              {
+                "text": " \u00b7"
+              },
+              {
+                "text": " "
+              },
+              {
+                "slot": 4
+              }
+            ]
+          },
+          "n45": {
+            "props": {
+              "className": "admin-secondary"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n46": {
+            "props": {
+              "className": "admin-muted"
+            },
+            "children": [
+              {
+                "text": "This document has no stored downloadable file."
+              }
+            ]
+          },
+          "n47": {
+            "props": {},
+            "children": []
+          },
+          "n48": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n49": {
+            "props": {
+              "className": "work-tabs"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n50": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n51": {
+            "props": {
+              "className": "work-list"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n52": {
+            "props": {
+              "className": "work-list-item"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n53": {
+            "props": {
+              "className": "work-item-icon"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n54": {
+            "props": {},
+            "children": []
+          },
+          "n55": {
+            "props": {},
+            "children": []
+          },
+          "n56": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n57": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n58": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n59": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "text": " "
+              },
+              {
+                "text": "\u00b7 "
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n60": {
+            "props": {
+              "className": "admin-tag"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n61": {
+            "props": {},
+            "children": []
+          },
+          "n62": {
+            "props": {
+              "className": "admin-empty"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n63": {
+            "props": {},
+            "children": []
+          },
+          "n64": {
+            "props": {},
+            "children": [
+              {
+                "text": "Ready for your next move."
+              }
+            ]
+          },
+          "n65": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n66": {
+            "props": {
+              "href": "/chat"
+            },
+            "children": [
+              {
+                "text": "Start a conversation \u2192"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "value": {
+        "id": "template.layout.recent-conversations",
+        "type": "template",
+        "contract": "ebe9de3053e6a97df9f07cf76d50fb7e8bc34030add35ef9695f10f394f4c15d",
+        "nodes": {
+          "n0": {
+            "props": {
+              "className": "recent-chats"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n1": {
+            "props": {
+              "className": "recent-chat"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n2": {
+            "props": {
+              "className": "recent-chat-row"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n3": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n4": {
+            "props": {
+              "className": "chat-rename-button"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ],
+            "enabled": false
+          },
+          "n5": {
+            "props": {},
+            "children": []
+          },
+          "n6": {
+            "props": {
+              "className": "chat-title-editor",
+              "aria-label": "Rename conversation"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              },
+              {
+                "slot": 4
+              },
+              {
+                "slot": 5
+              }
+            ]
+          },
+          "n7": {
+            "props": {},
+            "children": [
+              {
+                "text": "Conversation name"
+              }
+            ]
+          },
+          "n8": {
+            "props": {},
+            "children": []
+          },
+          "n9": {
+            "props": {
+              "className": "chat-title-toggle"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n10": {
+            "props": {},
+            "children": [
+              {
+                "text": "Automatic naming"
+              }
+            ]
+          },
+          "n11": {
+            "props": {},
+            "children": []
+          },
+          "n12": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n13": {
+            "props": {
+              "className": "chat-title-actions"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n14": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n15": {
+            "props": {},
+            "children": [
+              {
+                "text": "Cancel"
+              }
+            ]
+          },
+          "n16": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n17": {
+            "props": {},
+            "children": [
+              {
+                "text": "Your next idea starts here."
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "value": {
+        "id": "template.layout.app-shell",
+        "type": "template",
+        "contract": "4f7fbec38ebdb85a0f185a6c035af029cdc86cddc643d72b3ac0edc80c8cdcf0",
+        "nodes": {
+          "n0": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n1": {
+            "props": {},
+            "children": []
+          },
+          "n2": {
+            "props": {},
+            "children": []
+          },
+          "n3": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n4": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n5": {
+            "props": {
+              "className": "app-shell"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              },
+              {
+                "slot": 4
+              }
+            ]
+          },
+          "n6": {
+            "props": {
+              "className": "mobile-menu icon-button",
+              "aria-label": "Open navigation"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n7": {
+            "props": {},
+            "children": []
+          },
+          "n8": {
+            "props": {
+              "aria-label": "Close navigation",
+              "className": "nav-scrim"
+            },
+            "children": []
+          },
+          "n9": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n10": {
+            "props": {
+              "className": "brand",
+              "href": "/"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n11": {
+            "props": {
+              "className": "brand-icon"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n12": {
+            "props": {},
+            "children": []
+          },
+          "n13": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n20": {
+            "props": {
+              "className": "new-chat",
+              "href": "/chat"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "text": "New conversation"
+              }
+            ]
+          },
+          "n21": {
+            "props": {},
+            "children": []
+          },
+          "n24": {
+            "props": {
+              "className": "primary-nav",
+              "aria-label": "Main navigation"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n25": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n26": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          },
+          "n27": {
+            "props": {
+              "className": "shrink-0"
+            },
+            "children": []
+          },
+          "n28": {
+            "props": {
+              "className": "min-w-0 flex-1 truncate"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n29": {
+            "props": {
+              "className": "nav-dot"
+            },
+            "children": []
+          },
+          "n30": {
+            "props": {
+              "className": "pb-2 pl-[42px] pr-3"
+            },
+            "children": []
+          },
+          "n31": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n32": {
+            "props": {
+              "className": "sidebar-section-heading"
+            },
+            "children": [
+              {
+                "text": "RECENT CONVERSATIONS"
+              }
+            ]
+          },
+          "n33": {
+            "props": {},
+            "children": []
+          },
+          "n34": {
+            "props": {
+              "className": "sidebar-bottom"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n35": {
+            "props": {},
+            "children": []
+          },
+          "n36": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n37": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n38": {
+            "props": {},
+            "children": []
+          },
+          "n39": {
+            "props": {
+              "className": "min-w-0 flex-1 truncate"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n40": {
+            "props": {
+              "className": "pb-2 pl-[42px] pr-3"
+            },
+            "children": []
+          },
+          "n41": {
+            "props": {
+              "className": "sidebar-settings"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n42": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n43": {
+            "props": {},
+            "children": []
+          },
+          "n44": {
+            "props": {},
+            "children": []
+          },
+          "n45": {
+            "props": {
+              "className": "profile"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n46": {
+            "props": {
+              "className": "profile-avatar",
+              "href": "/settings/profile",
+              "aria-label": "Change profile photo"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n47": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n48": {
+            "props": {},
+            "children": [
+              {
+                "text": "Workspace "
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n51": {
+            "props": {
+              "className": "app-main"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n52": {
+            "props": {
+              "aria-label": "Global chat"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n53": {
+            "props": {
+              "className": "global-chat-header"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              },
+              {
+                "slot": 3
+              }
+            ]
+          },
+          "n54": {
+            "props": {},
+            "children": []
+          },
+          "n55": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              }
+            ]
+          },
+          "n56": {
+            "props": {},
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n57": {
+            "props": {},
+            "children": [
+              {
+                "text": "Your company agent"
+              }
+            ]
+          },
+          "n58": {
+            "props": {
+              "className": "icon-button",
+              "aria-label": "Expand global chat"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n59": {
+            "props": {},
+            "children": []
+          },
+          "n60": {
+            "props": {
+              "className": "icon-button",
+              "aria-label": "Minimise global chat"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n61": {
+            "props": {},
+            "children": []
+          },
+          "n62": {
+            "props": {},
+            "children": []
+          },
+          "n63": {
+            "props": {
+              "className": "global-chat-orb"
+            },
+            "children": [
+              {
+                "slot": 0
+              }
+            ]
+          },
+          "n64": {
+            "props": {},
+            "children": []
+          },
+          "n65": {
+            "props": {
+              "className": "sidebar-scroll"
+            },
+            "children": [
+              {
+                "slot": 0
+              },
+              {
+                "slot": 1
+              },
+              {
+                "slot": 2
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "value": {
+        "id": "configuration.chat",
+        "type": "configuration",
+        "name": "chat",
+        "prompts": [
+          {
+            "icon": "Zap",
+            "label": "What needs me?",
+            "description": "Review unfinished work",
+            "text": "Show my unfinished tasks and what needs attention."
+          },
+          {
+            "icon": "Layers3",
+            "label": "Continue my work",
+            "description": "Resume a retained task",
+            "text": "Help me continue my last unfinished task."
+          },
+          {
+            "icon": "TrendingUp",
+            "label": "Change my interface",
+            "description": "Make this workspace your own",
+            "text": "Help me customise the appearance of this interface."
+          },
+          {
+            "icon": "FileText",
+            "label": "Explore the workspace",
+            "description": "Find files, skills and memory",
+            "text": "Show me the files, skills and memory available in my workspace."
+          }
+        ]
+      }
+    },
+    {
+      "value": {
+        "id": "page.browser",
+        "type": "page",
+        "path": "/browser",
+        "root": "component.browser",
+        "title": "Browser"
+      }
+    },
+    {
+      "value": {
+        "id": "component.browser",
+        "type": "component",
+        "renderer": "browser",
+        "props": {}
+      }
+    }
+  ]
+}

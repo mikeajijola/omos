@@ -1,0 +1,40 @@
+# Platform-agnostic Litestream SQLite/Fossil WAL replication config.
+# Replicates /data/workspace/omos/omos.fossil and /data/omos-home/thread-repos
+# every 1s to any S3-compatible object store (MinIO, Cloudflare R2, AWS S3,
+# or GCS S3-interop) using LITESTREAM_S3_BUCKET & LITESTREAM_S3_ENDPOINT.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: litestream-config
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: litestream
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: backup
+data:
+  litestream.yml: |
+    dbs:
+      - path: /data/workspace/omos/omos.fossil
+        replicas:
+          - type: s3
+            bucket: ${LITESTREAM_S3_BUCKET}
+            path: omos/omos.fossil
+            endpoint: ${LITESTREAM_S3_ENDPOINT}
+            region: ${LITESTREAM_S3_REGION}
+            force-path-style: true
+            sync-interval: 1s
+            retention: 168h
+            snapshot-interval: 6h
+      - path: /data/omos-home/thread-repos/threads.sqlite
+        meta-path: /data/omos-home/thread-repos/.litestream
+        replicas:
+          - type: s3
+            bucket: ${LITESTREAM_S3_BUCKET}
+            path: omos/thread-repos/threads.sqlite
+            endpoint: ${LITESTREAM_S3_ENDPOINT}
+            region: ${LITESTREAM_S3_REGION}
+            force-path-style: true
+            sync-interval: 1s
+            retention: 168h
+            snapshot-interval: 6h

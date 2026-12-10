@@ -1,0 +1,56 @@
+{
+  "work": {
+    "query": "work.list",
+    "kind": "work",
+    "title": "Work",
+    "description": "From intent to outcome. Every step accounted for.",
+    "filters": [
+      {
+        "id": "all",
+        "label": "All work",
+        "statuses": [],
+        "action": "filter.select"
+      },
+      {
+        "id": "active",
+        "label": "Active",
+        "statuses": ["running", "planned", "waiting"],
+        "action": "filter.select"
+      },
+      {
+        "id": "waiting",
+        "label": "Waiting on me",
+        "statuses": ["approval_required"],
+        "action": "filter.select"
+      },
+      {
+        "id": "completed",
+        "label": "Completed",
+        "statuses": ["completed"],
+        "action": "filter.select"
+      }
+    ],
+    "actions": {
+      "open": "work.open",
+      "download": null
+    }
+  },
+  "artifacts": {
+    "query": "work.list",
+    "kind": "artifact",
+    "title": "Documents",
+    "description": "Your personal files and agent-created outputs in one place.",
+    "filters": [
+      {
+        "id": "all",
+        "label": "All documents",
+        "statuses": [],
+        "action": "filter.select"
+      }
+    ],
+    "actions": {
+      "open": "artifact.open",
+      "download": "artifact.download"
+    }
+  }
+}

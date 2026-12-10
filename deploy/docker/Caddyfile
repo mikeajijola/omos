@@ -1,0 +1,204 @@
+{$PUBLIC_HOST} {
+	encode zstd gzip
+	redir /neo /neo/ permanent
+
+	# Strip any client-supplied actor identity headers at the edge before auth/proxying;
+	# only verified identity headers copied from telegram-bot:8090 /auth-check reach upstream.
+	request_header -X-Omos-Actor-Id
+	request_header -X-Omos-Actor-Name
+	request_header -X-Omos-Actor-Role
+
+	# Strip /admin* at the edge on the employee host; Fleet Admin lives strictly on {$ADMIN_HOST}.
+	handle /admin* {
+		respond "Not Found" 404
+	}
+
+	# Owner-only Telegram-approved web sign-in & employee single-use invite redemption
+	# (/auth/login, /auth/request, /auth/status, /auth/complete, /auth/logout,
+	# /auth/invite, /auth/invite/accept).
+	handle /auth/* {
+		reverse_proxy telegram-bot:8090 {
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	@neo_token_login {
+		path /neo*
+		query t=*
+	}
+	handle @neo_token_login {
+		reverse_proxy telegram-bot:8090 {
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	@web_token_login {
+		path / /web*
+		query t=*
+	}
+	handle @web_token_login {
+		reverse_proxy telegram-bot:8090 {
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	handle /websockify* {
+		forward_auth telegram-bot:8090 {
+			uri /auth-check
+			header_up X-Forwarded-Host {host}
+			copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+		}
+		reverse_proxy neo:6080
+	}
+
+	handle_path /neo* {
+		forward_auth telegram-bot:8090 {
+			uri /auth-check
+			header_up X-Forwarded-Host {host}
+			copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+		}
+		reverse_proxy neo:6080
+	}
+
+	# Shared channel-agnostic omos gateway + omos-ui API surface:
+	# - Bearer-authenticated CLI/channel calls reach gateway:3220 directly.
+	# - Browser UI API calls and embedded desktop WebSocket upgrades require
+	#   an owner or invited employee cookie validated by telegram-bot:8090 /auth-check.
+	handle /api/* {
+		@public_branding {
+			method GET HEAD
+			path /api/branding /api/branding/logo
+		}
+		handle @public_branding {
+			reverse_proxy gateway:3220
+		}
+		@api_bearer {
+			header_regexp Authorization (?i)^Bearer\s+\S+
+		}
+		handle @api_bearer {
+			reverse_proxy gateway:3220
+		}
+		handle {
+			forward_auth telegram-bot:8090 {
+				uri /auth-check
+				header_up X-Forwarded-Host {host}
+				copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+			}
+			reverse_proxy gateway:3220
+		}
+	}
+
+	# Public token-protected Zero-Exposure Vault Card & signed SMS webhook ONLY.
+	# Internal broker routes (/v1/handles, /v1/login-requests/*, /v1/cards) are
+	# never exposed through Caddy.
+	handle /vault/card/* {
+		reverse_proxy vault-broker:3230
+	}
+
+	handle /v1/sms/webhook {
+		reverse_proxy vault-broker:3230
+	}
+
+	# Public WhatsApp multi-provider webhooks (Meta Cloud API, Twilio, Vonage Messages API).
+	# Authenticated inside whatsapp-bot via provider signatures (HMAC-SHA256 / Twilio / Vonage JWT).
+	handle /webhook/whatsapp* {
+		reverse_proxy whatsapp-bot:3250
+	}
+
+	# Public short-lived owner-only Android screen viewer ONLY.
+	# Internal phone routes (/v1/phone/sessions, /v1/phone/otp) are never exposed.
+	handle /phone/s/* {
+		reverse_proxy android-bridge:3240
+	}
+
+	handle /v1/* {
+		respond "Not Found" 404
+	}
+
+	# Full OmniSeedOS React UI shell, routes, assets, and WebSocket upgrades
+	# protected by owner or invited employee cookie auth.
+	handle {
+		forward_auth telegram-bot:8090 {
+			uri /auth-check
+			header_up X-Forwarded-Host {host}
+			copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+		}
+		reverse_proxy gateway:3220
+	}
+}
+
+# Dedicated Fleet Admin Console origin (zero cookie sharing with {$PUBLIC_HOST};
+# host-only 8-hour `omos_admin_auth` cookie enforced by telegram-bot:8090).
+{$ADMIN_HOST} {
+	encode zstd gzip
+
+	# Strip any client-supplied actor identity headers on the admin origin as well.
+	request_header -X-Omos-Actor-Id
+	request_header -X-Omos-Actor-Name
+	request_header -X-Omos-Actor-Role
+
+	# Optional production IP/VPN allowlist (uncomment and configure your corporate CIDR/VPN ranges):
+	# @blocked not remote_ip 10.0.0.0/8 192.168.0.0/16 203.0.113.0/24
+	# respond @blocked "Forbidden" 403
+
+	# Owner-only Telegram-approved Fleet Admin sign-in flow (/auth/login, /auth/request,
+	# /auth/status, /auth/complete, /auth/logout).
+	handle /auth/* {
+		reverse_proxy telegram-bot:8090 {
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	@admin_token_login {
+		path /
+		query t=*
+	}
+	handle @admin_token_login {
+		reverse_proxy telegram-bot:8090 {
+			header_up X-Forwarded-Host {host}
+		}
+	}
+
+	# Fleet Admin API surface:
+	# - Bearer-authenticated CLI/automation calls reach gateway:3220 directly.
+	# - Browser API calls require the isolated 8h `omos_admin_auth` cookie validated by /auth-check.
+	handle /api/* {
+		@admin_public_branding {
+			method GET HEAD
+			path /api/branding /api/branding/logo
+		}
+		handle @admin_public_branding {
+			reverse_proxy gateway:3220 {
+				header_up X-Forwarded-Host {host}
+			}
+		}
+		@api_bearer {
+			header_regexp Authorization (?i)^Bearer\s+\S+
+		}
+		handle @api_bearer {
+			reverse_proxy gateway:3220 {
+				header_up X-Forwarded-Host {host}
+			}
+		}
+		handle {
+			forward_auth telegram-bot:8090 {
+				uri /auth-check
+				header_up X-Forwarded-Host {host}
+			}
+			reverse_proxy gateway:3220 {
+				header_up X-Forwarded-Host {host}
+			}
+		}
+	}
+
+	# Fleet Admin Console UI shell, routes, and assets protected by isolated 8h admin cookie auth.
+	handle {
+		forward_auth telegram-bot:8090 {
+			uri /auth-check
+			header_up X-Forwarded-Host {host}
+		}
+		reverse_proxy gateway:3220 {
+			header_up X-Forwarded-Host {host}
+		}
+	}
+}

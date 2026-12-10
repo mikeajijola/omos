@@ -1,0 +1,17 @@
+# Protect the singleton Control Plane gateway StatefulSet during voluntary
+# cluster maintenance and node drains (caddy-pdb is defined in k8s/base).
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: gateway-pdb
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: control-plane
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway

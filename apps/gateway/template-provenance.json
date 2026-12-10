@@ -1,0 +1,18 @@
+{
+  "repository": "https://github.com/mikeajijola/omniseedos-saas",
+  "revision": "90f0ca95a79c358803b837d415fdf28d5c78b934",
+  "copied_sources": [
+    "src/components/layout/app-shell.tsx",
+    "src/components/layout/global-chat.css",
+    "src/components/layout/recent-conversations.tsx",
+    "src/components/layout/time-context.tsx",
+    "src/components/chat/chat-experience.tsx",
+    "src/components/generative-ui/projected-element.tsx",
+    "src/components/admin/admin.css",
+    "src/app/globals.css",
+    "src/lib/voice/local.ts"
+  ],
+  "templates": "src/lib/ui/templates/*.json",
+  "purpose": "Reusable presentation source with typed native host bindings.",
+  "notes": "Runtime transport lives in src/gateway/ (channel-agnostic omos.gateway/v1 HTTP gateway); the browser UI is one adapter in front of it."
+}

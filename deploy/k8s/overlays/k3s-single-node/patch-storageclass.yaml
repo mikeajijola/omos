@@ -1,0 +1,103 @@
+# Bind persistent volumes to k3s's built-in local-path provisioner.
+# Note: StatefulSet.spec.volumeClaimTemplates is replaced as a list by Kustomize
+# strategic merge patches, so accessModes and storage requests are preserved here.
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: gateway
+  namespace: omos-system
+spec:
+  volumeClaimTemplates:
+    - metadata:
+        name: omos-workspace
+        labels:
+          app.kubernetes.io/name: gateway
+          app.kubernetes.io/part-of: omos
+      spec:
+        storageClassName: local-path
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 20Gi
+    - metadata:
+        name: omos-home
+        labels:
+          app.kubernetes.io/name: gateway
+          app.kubernetes.io/part-of: omos
+      spec:
+        storageClassName: local-path
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vault-broker
+  namespace: omos-system
+spec:
+  volumeClaimTemplates:
+    - metadata:
+        name: vault-data
+        labels:
+          app.kubernetes.io/name: vault-broker
+          app.kubernetes.io/part-of: omos
+      spec:
+        storageClassName: local-path
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: neo
+  namespace: omos-system
+spec:
+  volumeClaimTemplates:
+    - metadata:
+        name: neo-profile
+        labels:
+          app.kubernetes.io/name: neo
+          app.kubernetes.io/part-of: omos
+      spec:
+        storageClassName: local-path
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: android-redroid
+  namespace: omos-system
+spec:
+  volumeClaimTemplates:
+    - metadata:
+        name: android-data
+        labels:
+          app.kubernetes.io/name: android-redroid
+          app.kubernetes.io/part-of: omos-android-phone
+      spec:
+        storageClassName: local-path
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: telegram-bot-state
+  namespace: omos-system
+spec:
+  storageClassName: local-path

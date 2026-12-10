@@ -1,0 +1,25 @@
+# Scale each SandboxWarmPool down to 1 warm pod for single-node k3s VMs.
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-worker-private-pool
+  namespace: omos-sandboxes
+spec:
+  replicas: 1
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-worker-shared-pool
+  namespace: omos-sandboxes
+spec:
+  replicas: 1
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-reader-untrusted-pool
+  namespace: omos-sandboxes
+spec:
+  replicas: 1

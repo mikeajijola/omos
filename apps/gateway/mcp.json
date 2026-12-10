@@ -1,0 +1,1 @@
+{"mcp":{"browseros-neo":{"type":"http","url":"http://127.0.0.1:9010/mcp","enabled":true,"always_loaded":true,"always_loaded_tools":["run","name_session","tabs","read","snapshot","act","pdf","screenshot","upload","read_output","request_human_help","await_human_help"],"startup_timeout_ms":30000,"operation_timeout_ms":120000}}}

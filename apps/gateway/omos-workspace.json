@@ -1,0 +1,5 @@
+{
+  "repository": "/data/workspace/omos/omos.fossil",
+  "workspace_id": "eb1a2c6e28eaedba2d8b3852be041fda31476135eb3939de7fe791403f045577",
+  "_comment": "Gateway workspace binding for the persistent career/campaign Fossil on the data disk. fx rejects a binding whose workspace_id does not match the bound Fossil's identity (WorkspaceBindingMismatch), which exits the native host and crash-loops the gateway. The entrypoint restores this binding on a fresh disk and repairs a binding that still points at personal.fossil. Update workspace_id if the career Fossil is regenerated."
+}

@@ -1,0 +1,52 @@
+FROM node:22-bookworm-slim
+
+# fx (the omos native host) links libsqlite3; fossil (2.28) is statically
+# linked but is required in PATH for workspace bootstrap. git/ripgrep are
+# used by the agent for coding tasks inside the mounted workspace.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libsqlite3-0 \
+    sqlite3 \
+    python3 \
+    jq \
+    procps \
+    ca-certificates \
+    git \
+    curl \
+    ripgrep \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /opt/gateway
+
+COPY package.json package-lock.json ./
+COPY browser-client/package.json browser-client/package-lock.json ./browser-client/
+RUN npm ci --omit=dev \
+  && npm ci --prefix browser-client --ignore-scripts
+
+COPY bin/ ./bin/
+COPY src/ ./src/
+COPY template/ ./template/
+COPY scripts/ ./scripts/
+COPY skills/ /opt/skills/
+COPY fx /opt/fx
+COPY fossil /usr/local/bin/fossil
+COPY omos-workspace.json /opt/omos-workspace.json
+COPY mcp.json /opt/mcp.json
+COPY neo-mcp-proxy.mjs /usr/local/bin/neo-mcp-proxy.mjs
+COPY entrypoint.sh /usr/local/bin/entrypoint.sh
+
+RUN chmod 0755 /opt/fx /usr/local/bin/fossil /usr/local/bin/entrypoint.sh \
+  && ln -sf /opt/fx /usr/local/bin/omos \
+  && mkdir -p /data/tool-output /data/downloads \
+  && chown -R 1000:1000 /data/tool-output /data/downloads
+
+ENV NODE_ENV=production \
+    NODE_OPTIONS="--max-old-space-size=4096" \
+    FX_SOUND=0 \
+    FX_AUTO_UPGRADE=0 \
+    FX_DISABLE_KEYCHAIN=1 \
+    HOME=/data/omos-home \
+    PATH="/data/omos-home/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+EXPOSE 3220
+
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

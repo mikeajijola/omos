@@ -1,0 +1,44 @@
+# Portable network-attached CSI StorageClasses for OmniSeedOS Fleet employee
+# browser/Fossil persistent volumes (default 10Gi per employee).
+#
+# Both StorageClasses enforce:
+#   - volumeBindingMode: WaitForFirstConsumer (provisions in the exact zone of
+#     the freshly autoscaled worker node that wakes the employee surface)
+#   - allowVolumeExpansion: true (online resize without data loss)
+#   - reclaimPolicy: Retain (disks survive worker scale-down to 0 and re-attach
+#     cleanly to whichever fresh worker node wakes the employee later)
+#
+# Configure the gateway with:
+#   OMOS_SURFACE_STORAGE_CLASS=omos-gcp-pd-balanced   (on GCP)
+#   OMOS_SURFACE_STORAGE_CLASS=omos-hetzner-volumes   (on Hetzner Cloud)
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: omos-gcp-pd-balanced
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: storage
+    omos.io/storage-provider: gcp
+provisioner: pd.csi.storage.gke.io
+parameters:
+  type: pd-balanced
+  replication-type: none
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Retain
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: omos-hetzner-volumes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: storage
+    omos.io/storage-provider: hetzner
+provisioner: csi.hetzner.cloud
+parameters:
+  fsType: ext4
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Retain

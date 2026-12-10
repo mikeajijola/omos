@@ -1,0 +1,171 @@
+.global-chat-surface.is-full-page {
+  height: 100%;
+  min-height: 0;
+}
+.global-chat-surface[hidden] {
+  display: none !important;
+}
+.global-chat-orb {
+  position: fixed;
+  right: 24px;
+  bottom: 24px;
+  z-index: 2147483001;
+  width: 62px;
+  height: 62px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--card);
+  box-shadow: 0 6px 24px #0003;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+}
+.global-chat-orb .eve-orb {
+  width: 48px;
+  height: 48px;
+}
+.global-chat-orb:focus-visible {
+  outline: 3px solid var(--foreground);
+  outline-offset: 4px;
+}
+.global-chat-surface.is-popup {
+  position: fixed;
+  right: 24px;
+  bottom: 100px;
+  z-index: 2147483000;
+  width: min(440px, calc(100vw - 32px));
+  height: min(690px, calc(100dvh - 130px));
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  background: var(--background);
+  box-shadow: 0 16px 64px #0003;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.global-chat-header {
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  background: var(--card);
+}
+.global-chat-header > div {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  font-size: 14px;
+}
+.global-chat-header span:not(.eve-orb) {
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.is-popup .chat-layout {
+  height: auto;
+  flex: 1;
+  min-height: 0;
+}
+.is-popup .conversation-pane {
+  min-height: 0;
+  height: 100%;
+}
+.is-popup .conversation-scroll {
+  padding: 20px 18px;
+}
+.is-popup .welcome-content {
+  width: 100%;
+  padding: 10px 0;
+}
+.is-popup .welcome-content h1 {
+  font-size: 26px;
+}
+.is-popup .welcome-eyebrow,
+.is-popup .welcome-footnote {
+  display: none;
+}
+.is-popup .welcome-orb {
+  margin: 8px auto 18px;
+}
+.is-popup .welcome-orb .eve-orb {
+  height: 64px;
+  width: 64px;
+}
+.is-popup .prompt-grid {
+  grid-template-columns: 1fr;
+  gap: 8px;
+}
+.is-popup .prompt-card {
+  padding: 12px;
+}
+.is-popup .composer-region {
+  padding: 12px;
+}
+.is-popup .composer-toolbar {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.is-popup .composer-model {
+  max-width: 170px;
+}
+.is-popup .composer-context,
+.is-popup .composer-footer {
+  display: none;
+}
+.is-popup .chat-message {
+  margin-bottom: 22px;
+}
+@media (max-width: 700px) {
+  .global-chat-orb {
+    right: 16px;
+    bottom: max(16px, env(safe-area-inset-bottom));
+    width: 56px;
+    height: 56px;
+  }
+  .global-chat-surface.is-popup {
+    right: 12px;
+    bottom: 88px;
+    width: calc(100vw - 24px);
+    height: min(670px, calc(100dvh - 112px));
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .global-chat-orb .eve-orb,
+  .global-chat-orb .eve-orb * {
+    animation: none;
+  }
+}
+.is-popup .composer-right {
+  margin-left: auto;
+}
+.is-popup .composer-region {
+  max-height: 62%;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.is-popup .conversation-scroll.is-welcome {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.is-popup .welcome-description {
+  margin: 12px 0 20px;
+}
+.is-popup .prompt-grid {
+  grid-template-columns: 1fr 1fr;
+}
+.is-popup .prompt-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 54px;
+}
+.is-popup .prompt-icon {
+  margin: 0;
+  flex-shrink: 0;
+}
+.is-popup .prompt-card p,
+.is-popup .prompt-arrow {
+  display: none;
+}

@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# HA multi-node company overlay (GKE Standard, Amazon EKS, Azure AKS,
+# Hetzner, or bare-metal multi-node Kubernetes):
+#   - WarmPool replicas: 3 per trust tier
+#   - PodDisruptionBudget on both caddy (from base, bumped to 2 replicas) and gateway
+#   - Node affinity & pod anti-affinity spreading omos-sandboxes across worker nodes
+#   - Optional OpenBao HA vault backend patch (uncomment when using OpenBao)
+resources:
+  - ../../base
+  - pdb.yaml
+
+patches:
+  - path: patch-warmpools.yaml
+  - path: patch-ha-control-plane.yaml
+  - path: patch-sandbox-affinity.yaml
+  # Optional: uncomment to switch vault-broker from local-envelope to OpenBao:
+  # - path: patch-openbao-vault.yaml

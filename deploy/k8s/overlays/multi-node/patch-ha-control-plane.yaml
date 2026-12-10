@@ -1,0 +1,21 @@
+# Scale stateless Caddy edge proxy to 2 replicas spread across nodes so
+# voluntary node drains and rolling upgrades maintain zero downtime.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: caddy
+  namespace: omos-system
+spec:
+  replicas: 2
+  template:
+    spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: caddy
+                topologyKey: kubernetes.io/hostname

@@ -1,0 +1,34 @@
+# OPTIONAL DEV FALLBACK ONLY:
+# Overrides runtimeClassName from "gvisor" (runsc) to default container runtime
+# for single-node k3s VMs where gVisor has not yet been installed.
+# Production and untrusted workloads should always keep gVisor (runsc) enabled.
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-worker-private
+  namespace: omos-sandboxes
+spec:
+  podTemplate:
+    spec:
+      runtimeClassName: ""
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-worker-shared
+  namespace: omos-sandboxes
+spec:
+  podTemplate:
+    spec:
+      runtimeClassName: ""
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-reader-untrusted
+  namespace: omos-sandboxes
+spec:
+  podTemplate:
+    spec:
+      runtimeClassName: ""

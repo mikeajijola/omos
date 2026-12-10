@@ -1,0 +1,8 @@
+{
+  "name": "@omos/desktop-viewer",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "@novnc/novnc": "1.6.0"
+  }
+}

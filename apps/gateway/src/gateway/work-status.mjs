@@ -1,0 +1,317 @@
+// Pure Work status normalization and cache-bypass helpers for GET /api/work.
+// Reconciles Fossil contract state with live background workers and active foreground turns.
+
+const COMPLETED_TASK_STATES = new Set([
+  "accepted",
+  "published",
+  "verified",
+  "completed",
+  "done",
+  "closed",
+]);
+
+const PUBLISHING_TASK_STATES = new Set(["publication_pending", "publishing"]);
+
+const ATTENTION_TASK_STATES = new Set([
+  "conflict",
+  "diverged",
+  "stale",
+  "needs_attention",
+]);
+
+const APPROVAL_TASK_STATES = new Set([
+  "approval_required",
+  "awaiting_approval",
+  "needs_input",
+  "waiting_for_input",
+]);
+
+const CANCELLED_TASK_STATES = new Set(["cancelled", "canceled", "aborted"]);
+
+const FAILED_TASK_STATES = new Set(["failed", "error", "errored", "rejected"]);
+
+const WAITING_TASK_STATES = new Set(["paused", "blocked", "waiting", "idle"]);
+
+const PLANNED_TASK_STATES = new Set([
+  "queued",
+  "pending",
+  "planned",
+  "draft",
+  "open",
+  "scheduled",
+]);
+
+const RUNNING_TASK_STATES = new Set([
+  "active",
+  "running",
+  "in_progress",
+  "working",
+  "starting",
+  "executing",
+]);
+
+const ACTIVE_WORKER_STATES = new Set([
+  "running",
+  "starting",
+  "working",
+  "executing",
+]);
+
+function normalizeState(value) {
+  if (typeof value !== "string") return "";
+  return value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function hasPendingRequests(entity) {
+  if (!entity || typeof entity !== "object") return false;
+  if (Array.isArray(entity.pending) && entity.pending.length > 0) return true;
+  if (Array.isArray(entity.pendingRequests) && entity.pendingRequests.length > 0)
+    return true;
+  return false;
+}
+
+/**
+ * Resolve the canonical UI status for a Work item by combining:
+ * 1. Sealed/terminal Fossil contract truth (`task`)
+ * 2. Live background worker execution state (`worker`)
+ * 3. Active foreground conversation turn state (`liveSession`)
+ *
+ * Canonical statuses returned:
+ * - "completed"          Verified and published
+ * - "publishing"         Accepted and awaiting final publication
+ * - "approval_required"  Waiting on a human approval or answer ("Waiting on me")
+ * - "running"            Actively executing right now
+ * - "planned"            Queued / scheduled / not yet started
+ * - "waiting"            Paused, blocked, or awaiting continuation
+ * - "needs_attention"    Conflict, error, or interrupted execution needing review
+ * - "failed"             Execution failed
+ * - "cancelled"          Cancelled by user
+ */
+export function resolveWorkStatus({
+  task = null,
+  worker = null,
+  liveSession = null,
+  liveChecked = false,
+} = {}) {
+  const rawTask = normalizeState(task?.state);
+  const rawWorker = normalizeState(worker?.record?.state ?? worker?.state);
+  const rawSession = normalizeState(liveSession?.status);
+
+  const workerError =
+    typeof worker?.error === "string" && worker.error.trim().length > 0;
+  const sessionError =
+    typeof liveSession?.error === "string" &&
+    liveSession.error.trim().length > 0;
+  const taskError =
+    typeof task?.error === "string" && task.error.trim().length > 0;
+  const taskPublicationPending = Boolean(
+    task?.publication_pending ||
+      task?.publicationPending ||
+      PUBLISHING_TASK_STATES.has(rawTask),
+  );
+
+  // 1. Sealed / terminal Fossil states take precedence over historical worker records.
+  if (COMPLETED_TASK_STATES.has(rawTask)) {
+    return taskPublicationPending ? "publishing" : "completed";
+  }
+  if (PUBLISHING_TASK_STATES.has(rawTask) || taskPublicationPending) {
+    if (FAILED_TASK_STATES.has(rawWorker) || workerError) {
+      return "needs_attention";
+    }
+    return "publishing";
+  }
+  if (ATTENTION_TASK_STATES.has(rawTask) || task?.conflict) {
+    return "needs_attention";
+  }
+  if (CANCELLED_TASK_STATES.has(rawTask)) {
+    return "cancelled";
+  }
+  if (FAILED_TASK_STATES.has(rawTask)) {
+    return "failed";
+  }
+
+  // 2. Pending human input or approval always surfaces under "Waiting on me".
+  if (
+    hasPendingRequests(worker) ||
+    hasPendingRequests(liveSession) ||
+    rawSession === "waiting" ||
+    APPROVAL_TASK_STATES.has(rawTask)
+  ) {
+    return "approval_required";
+  }
+
+  // 3. Live background worker state overrides stale non-terminal Fossil state.
+  if (worker && rawWorker) {
+    if (COMPLETED_TASK_STATES.has(rawWorker)) {
+      const published = Boolean(
+        worker?.record?.publication_revision || worker?.publication_revision,
+      );
+      return published ? "completed" : "publishing";
+    }
+    if (ACTIVE_WORKER_STATES.has(rawWorker)) {
+      return "running";
+    }
+    if (rawWorker === "queued" || rawWorker === "planned") {
+      return "planned";
+    }
+    if (WAITING_TASK_STATES.has(rawWorker)) {
+      return "waiting";
+    }
+    if (CANCELLED_TASK_STATES.has(rawWorker)) {
+      return "cancelled";
+    }
+    if (FAILED_TASK_STATES.has(rawWorker) || workerError) {
+      return "failed";
+    }
+  } else if (workerError) {
+    return "failed";
+  }
+
+  // 4. Live foreground session turn state overrides stale "active" Fossil state.
+  if (liveSession && rawSession) {
+    if (ACTIVE_WORKER_STATES.has(rawSession) || rawSession === "active") {
+      return "running";
+    }
+    if (FAILED_TASK_STATES.has(rawSession) || sessionError) {
+      return "needs_attention";
+    }
+    if (CANCELLED_TASK_STATES.has(rawSession)) {
+      return "cancelled";
+    }
+    if (COMPLETED_TASK_STATES.has(rawSession)) {
+      // Foreground turn completed, but Fossil contract is not yet accepted/published.
+      return "waiting";
+    }
+  } else if (sessionError) {
+    return "needs_attention";
+  }
+
+  // 5. Fallback to static Fossil state when no live worker/session supersedes it.
+  if (taskError) return "failed";
+  if (WAITING_TASK_STATES.has(rawTask)) return "waiting";
+  if (PLANNED_TASK_STATES.has(rawTask)) return "planned";
+  if (RUNNING_TASK_STATES.has(rawTask)) {
+    if (task?.idle === true || task?.has_active_worker === false) {
+      return "waiting";
+    }
+    // When the caller explicitly checked live workers & sessions and found
+    // neither running, an unaccepted "active" contract is awaiting continuation
+    // rather than actively executing right now.
+    if (liveChecked && !worker && !liveSession) {
+      return "waiting";
+    }
+    return "running";
+  }
+
+  return rawTask || "planned";
+}
+
+/**
+ * Normalize obligation steps for a Work item using resolved status and any
+ * per-obligation completion markers.
+ */
+export function resolveWorkSteps({
+  task = null,
+  resolvedStatus = null,
+  worker = null,
+} = {}) {
+  const obligations = Array.isArray(task?.definition?.obligations)
+    ? task.definition.obligations
+    : [];
+  const effectiveStatus =
+    resolvedStatus || resolveWorkStatus({ task, worker });
+
+  return obligations.map((obligation) => {
+    const label =
+      typeof obligation === "string"
+        ? obligation
+        : String(obligation?.description || obligation?.label || "Step");
+    if (effectiveStatus === "completed") {
+      return { label, status: "completed" };
+    }
+    const rawStep = normalizeState(obligation?.status);
+    if (obligation?.satisfied === true || obligation?.completed === true) {
+      return { label, status: "completed" };
+    }
+    if (COMPLETED_TASK_STATES.has(rawStep)) {
+      return { label, status: "completed" };
+    }
+    if (FAILED_TASK_STATES.has(rawStep)) {
+      return { label, status: "failed" };
+    }
+    if (ACTIVE_WORKER_STATES.has(rawStep) || rawStep === "active") {
+      return { label, status: "running" };
+    }
+    return { label, status: "pending" };
+  });
+}
+
+function truthyParam(value) {
+  if (value === null || value === undefined) return false;
+  const clean = String(value).trim().toLowerCase();
+  return clean === "1" || clean === "true" || clean === "yes";
+}
+
+/**
+ * Determine whether GET /api/work should bypass the short-TTL workCache.
+ * Bypasses cache on explicit refresh query params, detail item lookups (`?id=`),
+ * or while background workers / foreground turns are actively executing.
+ */
+export function shouldBypassWorkCache(
+  url,
+  { hasActiveWorkers = false, hasActiveTurns = false } = {},
+) {
+  if (hasActiveWorkers || hasActiveTurns) return true;
+  if (!url) return false;
+  let parsed = null;
+  try {
+    parsed =
+      url instanceof URL
+        ? url
+        : new URL(String(url), "http://workspace.invalid");
+  } catch {
+    return false;
+  }
+  const params = parsed.searchParams;
+  if (
+    truthyParam(params.get("fresh")) ||
+    truthyParam(params.get("nocache")) ||
+    truthyParam(params.get("refresh"))
+  ) {
+    return true;
+  }
+  if (params.has("t") || params.has("_")) return true;
+  const detailId = params.get("id");
+  if (typeof detailId === "string" && detailId.trim().length > 0) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Human-readable label for a canonical work status.
+ */
+export function formatWorkStatusLabel(status) {
+  switch (normalizeState(status)) {
+    case "running":
+      return "In progress";
+    case "approval_required":
+      return "Waiting on you";
+    case "waiting":
+      return "Waiting";
+    case "planned":
+      return "Planned";
+    case "publishing":
+      return "Publishing";
+    case "completed":
+      return "Completed";
+    case "needs_attention":
+      return "Needs attention";
+    case "failed":
+      return "Failed";
+    case "cancelled":
+      return "Cancelled";
+    default:
+      return status ? String(status).replaceAll("_", " ") : "Unknown";
+  }
+}

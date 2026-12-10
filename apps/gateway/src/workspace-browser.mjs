@@ -1,0 +1,643 @@
+import http from "node:http";
+import fs from "node:fs/promises";
+import { build } from "esbuild";
+
+const prefix = "/api/browser/desktop/";
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const ACTOR_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const DEFAULT_SURFACE_NAMESPACE = "omos-system";
+
+function sanitizeDnsLabel(raw, maxLen = 63) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, maxLen);
+}
+
+import { resolveActorBrowserMcpUrl } from "./gateway/surface-lifecycle.mjs";
+export { resolveActorBrowserMcpUrl };
+
+export function resolveBrowserOrigin(
+  actorId = null,
+  {
+    template = process.env.OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE || null,
+    fallbackOrigin = process.env.OMOS_BROWSER_VIEWER_ORIGIN ||
+      "http://127.0.0.1:6080",
+  } = {},
+) {
+  const fallback =
+    fallbackOrigin instanceof URL
+      ? fallbackOrigin.origin
+      : new URL(fallbackOrigin).origin;
+  const cleanTemplate = typeof template === "string" ? template.trim() : "";
+  const cleanActorId = typeof actorId === "string" ? actorId.trim() : "";
+  if (
+    !cleanTemplate ||
+    !cleanActorId ||
+    cleanActorId.includes("..") ||
+    !ACTOR_SLUG_RE.test(cleanActorId)
+  ) {
+    return fallback;
+  }
+  const dnsLabel = sanitizeDnsLabel(cleanActorId, 63);
+  if (!dnsLabel) {
+    return fallback;
+  }
+  try {
+    const candidate = new URL(cleanTemplate.replaceAll("{actorId}", dnsLabel));
+    if (
+      candidate.protocol !== "http:" ||
+      !isAllowedInternalHost(candidate.hostname) ||
+      candidate.username ||
+      candidate.password ||
+      candidate.pathname !== "/" ||
+      candidate.search ||
+      candidate.hash
+    ) {
+      return fallback;
+    }
+    return candidate.origin;
+  } catch {
+    return fallback;
+  }
+}
+
+function isPrivateIpv4(host) {
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return false;
+  const octets = match.slice(1).map(Number);
+  if (octets.some((n) => n < 0 || n > 255)) return false;
+  const [a, b] = octets;
+  return (
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) ||
+    a === 127
+  );
+}
+
+function isAllowedInternalHost(host) {
+  if (LOOPBACK_HOSTS.has(host)) return true;
+  if (isPrivateIpv4(host)) return true;
+  if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(host)) return true;
+  if (
+    host === "host.docker.internal" ||
+    host.endsWith(".internal") ||
+    host.endsWith(".local")
+  )
+    return true;
+  return false;
+}
+
+// Project the existing workspace desktop. This service never starts a second
+// browser or accepts a destination supplied by editable interface code.
+export class WorkspaceBrowser {
+  constructor({
+    origin = "http://127.0.0.1:6080",
+    allowInternal = false,
+    actorOriginTemplate = undefined,
+    env = process.env,
+    fetchImpl = globalThis.fetch,
+    probeTimeoutMs = 1500,
+    surfaces = null,
+    runnerMode = undefined,
+  } = {}) {
+    this.origin = new URL(origin);
+    const hostAllowed = allowInternal
+      ? isAllowedInternalHost(this.origin.hostname)
+      : LOOPBACK_HOSTS.has(this.origin.hostname);
+    if (
+      this.origin.protocol !== "http:" ||
+      !hostAllowed ||
+      this.origin.username ||
+      this.origin.password ||
+      this.origin.pathname !== "/" ||
+      this.origin.search ||
+      this.origin.hash
+    )
+      throw Error(
+        "The workspace browser viewer must be a loopback HTTP origin",
+      );
+    this.actorOriginTemplate = actorOriginTemplate;
+    this.env = env;
+    this.fetchImpl = fetchImpl;
+    this.surfaces = surfaces || null;
+    this.runnerMode = String(
+      runnerMode ?? env?.OMOS_RUNNER_MODE ?? "local",
+    )
+      .trim()
+      .toLowerCase();
+    this.probeTimeoutMs =
+      Number.isFinite(probeTimeoutMs) && probeTimeoutMs > 0
+        ? probeTimeoutMs
+        : 1500;
+    this.sockets = new Set();
+    this.clientBundle = null;
+    this._recentTargets = new Map();
+    this._wakingActors = new Map();
+  }
+
+  isLocalFallbackAllowed() {
+    if (this.runnerMode === "k8s-sandbox") return false;
+    if (this.env?.OMOS_BROWSER_ALLOW_LOCAL_FALLBACK === "0") return false;
+    return true;
+  }
+
+  _effectiveActorOriginTemplate() {
+    if (this.actorOriginTemplate !== undefined) {
+      return this.actorOriginTemplate;
+    }
+    if (
+      typeof this.env?.OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE === "string" &&
+      this.env.OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE.trim()
+    ) {
+      return this.env.OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE.trim();
+    }
+    if (this.runnerMode === "k8s-sandbox") {
+      const ns =
+        sanitizeDnsLabel(
+          this.surfaces?.namespace ||
+            this.env?.OMOS_SURFACE_NAMESPACE ||
+            this.env?.OMOS_SYSTEM_NAMESPACE ||
+            DEFAULT_SURFACE_NAMESPACE,
+          63,
+        ) || DEFAULT_SURFACE_NAMESPACE;
+      return `http://neo-{actorId}.${ns}.svc.cluster.local:6080`;
+    }
+    return null;
+  }
+
+  resolveBrowserOrigin(actorId = null) {
+    return resolveBrowserOrigin(actorId, {
+      template: this._effectiveActorOriginTemplate(),
+      fallbackOrigin: this.origin,
+    });
+  }
+
+  resolveActorBrowserMcpUrl(actorId = null) {
+    return resolveActorBrowserMcpUrl(actorId, {
+      env: this.env,
+      template: this._effectiveActorOriginTemplate(),
+      runnerMode: this.runnerMode,
+      namespace: this.surfaces?.namespace,
+    });
+  }
+
+  _triggerSurfaceWake(actorId) {
+    if (!actorId || !this.surfaces || typeof this.surfaces.wakeSurface !== "function") {
+      return false;
+    }
+    const now = Date.now();
+    const existing = this._wakingActors.get(actorId);
+    if (existing && (existing.inFlight || now - existing.startedAt < 15_000)) {
+      return true;
+    }
+    const entry = { startedAt: now, inFlight: true };
+    this._wakingActors.set(actorId, entry);
+    void Promise.resolve()
+      .then(() =>
+        this.surfaces.wakeSurface(actorId, "browser", { autoProvision: true }),
+      )
+      .catch(() => {})
+      .finally(() => {
+        entry.inFlight = false;
+      });
+    return true;
+  }
+
+  async _probeOrigin(targetOrigin, timeoutMs = this.probeTimeoutMs) {
+    if (typeof this.fetchImpl !== "function") return false;
+    try {
+      const response = await this.fetchImpl(
+        new URL("vnc_lite.html", targetOrigin),
+        {
+          signal: AbortSignal.timeout(timeoutMs),
+          redirect: "error",
+        },
+      );
+      await response?.body?.cancel?.();
+      return Boolean(response?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  async _provisionActorBrowser(actorId) {
+    const rawUrl =
+      typeof this.env?.OMOS_BROWSER_PROVISIONER_URL === "string"
+        ? this.env.OMOS_BROWSER_PROVISIONER_URL.trim()
+        : "";
+    if (!rawUrl || !actorId || typeof this.fetchImpl !== "function") {
+      return false;
+    }
+    const endpoint = `${rawUrl.replace(/\/+$/, "")}/provision`;
+    const bearer =
+      typeof this.env?.OMOS_GATEWAY_TOKEN === "string" &&
+      this.env.OMOS_GATEWAY_TOKEN.trim()
+        ? this.env.OMOS_GATEWAY_TOKEN.trim()
+        : null;
+    try {
+      const response = await this.fetchImpl(endpoint, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(bearer ? { authorization: `Bearer ${bearer}` } : {}),
+        },
+        body: JSON.stringify({ actorId }),
+        signal: AbortSignal.timeout(5000),
+      });
+      await response?.body?.cancel?.();
+      return Boolean(response?.ok);
+    } catch {
+      return false;
+    }
+  }
+
+  async resolveActiveBrowserTarget({ actorId = null, wake = false } = {}) {
+    const cleanActorId =
+      typeof actorId === "string" && actorId.trim() ? actorId.trim() : null;
+    const defaultOrigin = this.origin.origin;
+    const candidateOrigin = this.resolveBrowserOrigin(cleanActorId);
+    const hasDedicatedCandidate = Boolean(
+      cleanActorId && candidateOrigin !== defaultOrigin,
+    );
+    const allowLocalFallback = this.isLocalFallbackAllowed();
+
+    let resolved;
+    if (!hasDedicatedCandidate) {
+      if (cleanActorId && !allowLocalFallback) {
+        if (this._triggerSurfaceWake(cleanActorId)) {
+          resolved = {
+            available: false,
+            waking: true,
+            targetOrigin: candidateOrigin,
+            dedicated: false,
+            fallback: false,
+            isolation: "dedicated",
+            reason: "dedicated_browser_waking",
+            message: "Waking your dedicated private browser (~13s)...",
+          };
+        } else {
+          resolved = {
+            available: false,
+            targetOrigin: candidateOrigin,
+            dedicated: false,
+            fallback: false,
+            isolation: "dedicated",
+            reason: "dedicated_browser_not_provisioned",
+            message:
+              "Your dedicated browser container is not started yet. Ask your admin to wake it in Fleet & Surfaces.",
+          };
+        }
+      } else {
+        const ok = await this._probeOrigin(defaultOrigin, this.probeTimeoutMs);
+        resolved = ok
+          ? {
+              available: true,
+              targetOrigin: defaultOrigin,
+              dedicated: false,
+              fallback: false,
+              isolation: "default",
+              message: "Workspace browser available",
+            }
+          : {
+              available: false,
+              targetOrigin: defaultOrigin,
+              dedicated: false,
+              fallback: false,
+              isolation: "default",
+              message:
+                "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+            };
+      }
+    } else {
+      let dedicatedReachable = await this._probeOrigin(
+        candidateOrigin,
+        this.probeTimeoutMs,
+      );
+      if (
+        !dedicatedReachable &&
+        typeof this.env?.OMOS_BROWSER_PROVISIONER_URL === "string" &&
+        this.env.OMOS_BROWSER_PROVISIONER_URL.trim()
+      ) {
+        await this._provisionActorBrowser(cleanActorId);
+        dedicatedReachable = await this._probeOrigin(
+          candidateOrigin,
+          this.probeTimeoutMs,
+        );
+      }
+
+      if (dedicatedReachable) {
+        this._wakingActors.delete(cleanActorId);
+        resolved = {
+          available: true,
+          targetOrigin: candidateOrigin,
+          dedicated: true,
+          fallback: false,
+          isolation: "dedicated",
+          message: "Workspace browser available",
+        };
+      } else if (!allowLocalFallback) {
+        if (this._triggerSurfaceWake(cleanActorId)) {
+          resolved = {
+            available: false,
+            waking: true,
+            targetOrigin: candidateOrigin,
+            dedicated: false,
+            fallback: false,
+            isolation: "dedicated",
+            reason: "dedicated_browser_waking",
+            message: "Waking your dedicated private browser (~13s)...",
+          };
+        } else {
+          resolved = {
+            available: false,
+            targetOrigin: candidateOrigin,
+            dedicated: false,
+            fallback: false,
+            isolation: "dedicated",
+            reason: "dedicated_browser_not_provisioned",
+            message:
+              "Your dedicated browser container is not started yet. Ask your admin to wake it in Fleet & Surfaces.",
+          };
+        }
+      } else if (wake && this._triggerSurfaceWake(cleanActorId)) {
+        resolved = {
+          available: false,
+          waking: true,
+          targetOrigin: candidateOrigin,
+          dedicated: false,
+          fallback: false,
+          isolation: "dedicated",
+          reason: "dedicated_browser_waking",
+          message: "Waking your dedicated private browser (~13s)...",
+        };
+      } else {
+        const defaultReachable = await this._probeOrigin(
+          defaultOrigin,
+          this.probeTimeoutMs,
+        );
+        if (defaultReachable) {
+          resolved = {
+            available: true,
+            targetOrigin: defaultOrigin,
+            dedicated: false,
+            fallback: true,
+            isolation: "shared-local",
+            message: "Connected to workspace browser (shared local mode).",
+          };
+        } else {
+          resolved = {
+            available: false,
+            targetOrigin: defaultOrigin,
+            dedicated: false,
+            fallback: false,
+            isolation: "shared-local",
+            message:
+              "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+          };
+        }
+      }
+    }
+
+    const cacheKey = cleanActorId || "__default__";
+    if (resolved.available) {
+      this._recentTargets.set(cacheKey, {
+        ...resolved,
+        expiresAt: Date.now() + 3000,
+      });
+    } else {
+      this._recentTargets.delete(cacheKey);
+    }
+    return resolved;
+  }
+
+  async status({ actorId = null, wake = false } = {}) {
+    const resolved = await this.resolveActiveBrowserTarget({ actorId, wake });
+    return {
+      name: "BrowserOS neo",
+      available: resolved.available,
+      ...(resolved.waking ? { waking: true } : {}),
+      surface: "browser.desktop",
+      dedicated: resolved.dedicated,
+      fallback: resolved.fallback,
+      isolation: resolved.isolation,
+      ...(resolved.reason ? { reason: resolved.reason } : {}),
+      message: resolved.message,
+    };
+  }
+
+  matches(url) {
+    return url.pathname.startsWith(prefix);
+  }
+
+  async serve(req, res, url, { actorId = null } = {}) {
+    if (req.method !== "GET") {
+      res.writeHead(405).end();
+      return;
+    }
+    const file = url.pathname.slice(prefix.length);
+    if (!file) {
+      res.writeHead(200, {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-store",
+        "content-security-policy":
+          "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data: blob:; frame-ancestors 'self'; base-uri 'none'",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(
+        `<!doctype html><html><head><meta charset="utf-8"><title>BrowserOS neo desktop</title><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#192c26}#desktop{position:absolute;inset:0}#retained,.desktop-attempt{position:absolute;inset:0;width:100%;height:100%}#retained{object-fit:contain;pointer-events:none}#connection{position:absolute;left:12px;bottom:12px;border-radius:8px;padding:7px 10px;background:#192c26df;color:#fafbf8;font:12px system-ui;pointer-events:none}[hidden]{display:none!important}</style></head><body><canvas id="retained" hidden></canvas><div id="desktop"></div><div id="connection" role="status" hidden>Connecting to BrowserOS neo…</div><script type="module" src="./viewer.js"></script></body></html>`,
+      );
+      return;
+    }
+    if (file === "viewer.js") {
+      res.writeHead(200, {
+        "content-type": "text/javascript",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(
+        await fs.readFile(
+          new URL("./browser-viewer.js", import.meta.url),
+          "utf8",
+        ),
+      );
+      return;
+    }
+    // Pinned viewer code is served by this host even while the desktop is
+    // restarting. No arbitrary proxy URLs, cookies or CDP cross this route.
+    if (file !== "rfb.js") {
+      res.writeHead(404).end();
+      return;
+    }
+    this.clientBundle ||= build({
+      stdin: {
+        contents:
+          "import { webCodecsReady } from '@novnc/novnc/lib/util/browser.js'; import RFB from '@novnc/novnc/lib/rfb.js'; await webCodecsReady; export default RFB;",
+        resolveDir: new URL("../browser-client/", import.meta.url).pathname,
+      },
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      write: false,
+      plugins: [
+        {
+          name: "novnc-browser-probe",
+          setup(builder) {
+            builder.onLoad(
+              { filter: /[/\\]novnc[/\\]lib[/\\]util[/\\]browser\.js$/ },
+              async ({ path }) => {
+                const contents = await fs.readFile(path, "utf8");
+                // noVNC 1.6's published CommonJS module retains top-level await.
+                // Keep its exports synchronous and await the same probe from
+                // our ESM entry before exposing the transport constructor.
+                const probe =
+                  "exports.supportsWebCodecsH264Decode = supportsWebCodecsH264Decode = await _checkWebCodecsH264DecodeSupport();";
+                if (!contents.includes(probe))
+                  throw Error("The pinned noVNC feature probe has changed");
+                return {
+                  contents: contents.replace(
+                    probe,
+                    "exports.webCodecsReady = _checkWebCodecsH264DecodeSupport().then(value => { exports.supportsWebCodecsH264Decode = supportsWebCodecsH264Decode = value; });",
+                  ),
+                  loader: "js",
+                };
+              },
+            );
+          },
+        },
+      ],
+      legalComments: "inline",
+      banner: {
+        js: "/* noVNC 1.6.0 - Mozilla Public License 2.0; source: https://github.com/novnc/noVNC/tree/v1.6.0 */",
+      },
+    })
+      .then((result) => result.outputFiles[0].text)
+      .catch((error) => {
+        this.clientBundle = null;
+        throw error;
+      });
+    res.writeHead(200, {
+      "content-type": "text/javascript",
+      "cache-control": "no-cache",
+      "x-content-type-options": "nosniff",
+    });
+    res.end(await this.clientBundle);
+  }
+
+  upgrade(req, socket, head, { actorId = null } = {}) {
+    socket.setKeepAlive(true, 10000);
+    this.sockets.add(socket);
+    socket.once("close", () => {
+      this.sockets.delete(socket);
+    });
+    socket.on("error", () => socket.destroy());
+
+    const cleanActorId =
+      typeof actorId === "string" && actorId.trim() ? actorId.trim() : null;
+    const allowLocalFallback = this.isLocalFallbackAllowed();
+    const cacheKey = cleanActorId || "__default__";
+    const cached = this._recentTargets.get(cacheKey);
+    const hasFreshCache = Boolean(
+      cached &&
+        cached.available &&
+        cached.expiresAt > Date.now() &&
+        (!cleanActorId || allowLocalFallback || cached.dedicated === true),
+    );
+    const candidateOrigin = this.resolveBrowserOrigin(cleanActorId);
+    const needsProbe =
+      !hasFreshCache &&
+      Boolean(
+        cleanActorId &&
+          (candidateOrigin !== this.origin.origin || !allowLocalFallback),
+      );
+
+    const connectUpstream = (targetOrigin) => {
+      if (socket.destroyed) return;
+      const upstream = http.request(new URL("websockify", targetOrigin), {
+        headers: {
+          connection: "Upgrade",
+          upgrade: "websocket",
+          "sec-websocket-key": req.headers["sec-websocket-key"],
+          "sec-websocket-version": "13",
+          ...(req.headers["sec-websocket-protocol"]
+            ? {
+                "sec-websocket-protocol": req.headers["sec-websocket-protocol"],
+              }
+            : {}),
+        },
+      });
+      socket.once("close", () => {
+        upstream.destroy();
+      });
+      upstream.setTimeout(5000, () =>
+        upstream.destroy(Error("Browser connection timed out")),
+      );
+      upstream.once("upgrade", (response, peer, upstreamHead) => {
+        upstream.setTimeout(0);
+        peer.setKeepAlive(true, 10000);
+        this.sockets.add(peer);
+        peer.once("close", () => {
+          this.sockets.delete(peer);
+          socket.destroy();
+        });
+        peer.on("error", () => socket.destroy());
+        socket.once("close", () => peer.destroy());
+        let headers = "HTTP/1.1 101 Switching Protocols\r\n";
+        for (const name of [
+          "upgrade",
+          "connection",
+          "sec-websocket-accept",
+          "sec-websocket-protocol",
+        ])
+          if (response.headers[name])
+            headers += name + ": " + response.headers[name] + "\r\n";
+        socket.write(headers + "\r\n");
+        if (upstreamHead.length) socket.write(upstreamHead);
+        if (head.length) peer.write(head);
+        peer.pipe(socket);
+        socket.pipe(peer);
+      });
+      upstream.on("response", () => {
+        socket.end(
+          "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+        );
+        upstream.destroy();
+      });
+      upstream.on("error", () => socket.destroy());
+      upstream.end();
+    };
+
+    if (hasFreshCache) {
+      connectUpstream(cached.targetOrigin);
+      return;
+    }
+    if (!needsProbe) {
+      connectUpstream(candidateOrigin);
+      return;
+    }
+    void this.resolveActiveBrowserTarget({ actorId: cleanActorId })
+      .then((resolved) => {
+        if (socket.destroyed) return;
+        if (
+          !resolved.available ||
+          (cleanActorId && !allowLocalFallback && !resolved.dedicated)
+        ) {
+          socket.end(
+            "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+          );
+          return;
+        }
+        connectUpstream(resolved.targetOrigin);
+      })
+      .catch(() => {
+        if (!socket.destroyed) socket.destroy();
+      });
+  }
+
+  close() {
+    for (const socket of this.sockets) socket.destroy();
+  }
+}

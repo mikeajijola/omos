@@ -1,0 +1,387 @@
+# Zero-trust Kubernetes NetworkPolicies for omos-sandboxes and omos-system.
+# Enforces:
+#   - Default deny all ingress & egress in omos-sandboxes (zero lateral movement)
+#   - DNS egress strictly to kube-system CoreDNS (UDP/TCP 53)
+#   - Tier-specific egress with RFC1918 + 169.254.0.0/16 cloud metadata blocks
+#   - Strict ingress isolation for vault-broker:3230 and android:5555 in omos-system
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes-default-deny-all
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes-allow-dns
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector: {}
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-private-egress
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+    omos.io/trust-tier: private
+spec:
+  podSelector:
+    matchLabels:
+      omos.io/trust-tier: private
+  policyTypes:
+    - Egress
+  egress:
+    # Control Plane gateway RPC only.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: omos-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 3220
+    # Owner-scoped BrowserOS Neo MCP only.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: omos-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: neo
+      ports:
+        - protocol: TCP
+          port: 9010
+    # Public internet only (blocks RFC1918, cloud metadata 169.254.0.0/16, loopback).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-shared-egress
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+    omos.io/trust-tier: shared
+spec:
+  podSelector:
+    matchLabels:
+      omos.io/trust-tier: shared
+  policyTypes:
+    - Egress
+  egress:
+    # Control Plane gateway RPC only (ZERO access to neo, vault-broker, or android).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: omos-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 3220
+    # Public internet only (blocks RFC1918, cloud metadata 169.254.0.0/16, loopback).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-untrusted-egress
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+    omos.io/trust-tier: untrusted
+spec:
+  podSelector:
+    matchLabels:
+      omos.io/trust-tier: untrusted
+  policyTypes:
+    - Egress
+  egress:
+    # Public HTTP/HTTPS ONLY (ZERO access to gateway, vault-broker, neo, android,
+    # sibling sandboxes, RFC1918 ranges, loopback, or cloud metadata 169.254.169.254).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 80
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: browser-surfaces-egress
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+    omos.io/surface: browser
+spec:
+  podSelector:
+    matchLabels:
+      omos.io/surface: browser
+  policyTypes:
+    - Egress
+  egress:
+    # Per-actor BrowserOS Neo surfaces may reach the public internet only
+    # (blocks RFC1918, cloud metadata 169.254.0.0/16, loopback, and lateral traffic).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: vault-broker-ingress-isolation
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: vault-broker
+  policyTypes:
+    - Ingress
+  ingress:
+    # Strictly allow vault-broker:3230 ONLY from gateway, telegram-bot, and caddy.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: telegram-bot
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: caddy
+      ports:
+        - protocol: TCP
+          port: 3230
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: android-redroid-adb-isolation
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/part-of: omos-android-phone
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: android-redroid
+  policyTypes:
+    - Ingress
+  ingress:
+    # STRICT ADB ISOLATION: Block all ingress to android:5555 except android-bridge.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: android-bridge
+      ports:
+        - protocol: TCP
+          port: 5555
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: android-bridge-network-policy
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/part-of: omos-android-phone
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: android-bridge
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: telegram-bot
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vault-broker
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: caddy
+      ports:
+        - protocol: TCP
+          port: 3240
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: android-redroid
+      ports:
+        - protocol: TCP
+          port: 5555
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: neo-ingress-isolation
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: neo
+  policyTypes:
+    - Ingress
+  ingress:
+    # MCP (9010) accessible only by gateway, vault-broker, and private sandboxes.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vault-broker
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: omos-sandboxes
+          podSelector:
+            matchLabels:
+              omos.io/trust-tier: private
+      ports:
+        - protocol: TCP
+          port: 9010
+    # Viewer (6080) accessible only by caddy and gateway.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: caddy
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      ports:
+        - protocol: TCP
+          port: 6080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-ingress-isolation
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: network-policy
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  policyTypes:
+    - Ingress
+  ingress:
+    # Gateway API (3220) accessible by caddy, telegram-bot, whatsapp-bot, and private/shared sandboxes only.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: caddy
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: telegram-bot
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: whatsapp-bot
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: omos-sandboxes
+          podSelector:
+            matchLabels:
+              omos.io/trust-tier: private
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: omos-sandboxes
+          podSelector:
+            matchLabels:
+              omos.io/trust-tier: shared
+      ports:
+        - protocol: TCP
+          port: 3220

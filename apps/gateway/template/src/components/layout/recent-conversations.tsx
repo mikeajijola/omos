@@ -1,0 +1,461 @@
+"use client";
+import { subscribeCompanyEvents } from "@/lib/company-stream/client";
+import { companyFetch } from "@/lib/ui/company-fetch";
+import { ProjectedElement } from "@/components/generative-ui/projected-element";
+
+import { Link } from "../../bridge/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Pencil } from "lucide-react";
+import type { GraphNode } from "@/lib/contracts";
+
+export function shouldShowConversationInHistory(
+  chat: GraphNode,
+  activePath = "",
+): boolean {
+  if (!chat?.id) return false;
+  if (chat.metadata?.turnCount !== 0) return true;
+  if (chat.metadata?.active === true) return true;
+  if (activePath && activePath.endsWith(`/${chat.id}`)) return true;
+  const title = typeof chat.title === "string" ? chat.title.trim() : "";
+  if (title && title !== "Conversation") return true;
+  return false;
+}
+
+const MICRO_ACK_RE =
+  /^(?:ok|okay|k|kk|yes|yep|yeah|yup|no|nope|nah|sure|thanks|thank\s+you|thx|ty|go|go\s+ahead|continue|proceed|do\s+it|done|great|nice|cool|awesome|sounds\s+good|got\s+it|alright|right|fine|👍|👌|✅|\.+|!+|\?+)$/i;
+
+type ConversationUpdateDetail = {
+  conversationId?: string;
+  title?: string;
+  active?: boolean;
+};
+
+export function RecentConversations({ path }: { path: string }) {
+  const [chats, setChats] = useState<GraphNode[]>([]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [title, setTitle] = useState("");
+  const [automatic, setAutomatic] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const generation = useRef(0);
+  const optimistic = useRef(new Map<string, { node: GraphNode; at: number }>());
+
+  const mergeWithOptimistic = useCallback((serverChats: GraphNode[]) => {
+    const now = Date.now();
+    for (const [id, entry] of optimistic.current.entries()) {
+      if (now - entry.at > 60_000) optimistic.current.delete(id);
+    }
+    const byId = new Map<string, GraphNode>();
+    for (const chat of serverChats) {
+      const pending = optimistic.current.get(chat.id);
+      if (pending) {
+        const serverTitle =
+          typeof chat.title === "string" && chat.title.trim()
+            ? chat.title.trim()
+            : "";
+        const pendingTitle =
+          typeof pending.node.title === "string" && pending.node.title.trim()
+            ? pending.node.title.trim()
+            : "";
+        const isManual = chat.metadata?.titleMode === "manual";
+        // For auto-titled chats, prefer the fresh optimistic latest-topic title
+        // while the turn is active so the sidebar updates immediately on every new topic.
+        const betterTitle = isManual
+          ? serverTitle || pendingTitle || "Conversation"
+          : pendingTitle && pendingTitle !== "Conversation"
+            ? pendingTitle
+            : serverTitle || "Conversation";
+        const serverCount = Number(chat.metadata?.turnCount ?? 0);
+        const pendingCount = Number(pending.node.metadata?.turnCount ?? 1);
+        byId.set(chat.id, {
+          ...chat,
+          title: betterTitle,
+          metadata: {
+            ...chat.metadata,
+            turnCount: Math.max(serverCount, pendingCount),
+            ...(pending.node.metadata?.active ? { active: true } : {}),
+          },
+        });
+      } else {
+        byId.set(chat.id, chat);
+      }
+    }
+    for (const [id, entry] of optimistic.current.entries()) {
+      if (!byId.has(id)) {
+        byId.set(id, entry.node);
+      }
+    }
+    return [...byId.values()].sort((a, b) =>
+      String(b.updatedAt || b.createdAt || "").localeCompare(
+        String(a.updatedAt || a.createdAt || ""),
+      ),
+    );
+  }, []);
+
+  const refresh = useCallback(async () => {
+    if (document.visibilityState === "hidden") return;
+    const current = ++generation.current;
+    try {
+      const response = await companyFetch("/api/conversations", {
+        cache: "no-store",
+      });
+      if (!response.ok) return;
+      const data = await response.json();
+      if (current === generation.current) {
+        setChats(mergeWithOptimistic(data.conversations ?? []));
+      }
+    } catch {
+      // Sidebar refreshes never interrupt the active conversation.
+    }
+  }, [mergeWithOptimistic]);
+  useEffect(() => {
+    void refresh();
+    const unsubscribe = subscribeCompanyEvents(
+      ["activity", "authority"],
+      (notification) => {
+        if (notification.type === "revoked") {
+          generation.current++;
+          optimistic.current.clear();
+          setChats([]);
+          setEditing(null);
+        } else void refresh();
+      },
+    );
+    const update = (event?: Event) => {
+      const detail = (event as CustomEvent<ConversationUpdateDetail> | undefined)
+        ?.detail;
+      if (detail?.conversationId) {
+        const id = detail.conversationId;
+        const nowIso = new Date().toISOString();
+        const existingOpt = optimistic.current.get(id)?.node;
+        const rawTitle =
+          typeof detail.title === "string" && detail.title.trim()
+            ? detail.title.trim()
+            : "";
+        const isSubstantive = Boolean(rawTitle && !MICRO_ACK_RE.test(rawTitle));
+        const cleanTitle = isSubstantive
+          ? rawTitle
+          : !existingOpt?.title || existingOpt.title === "Conversation"
+            ? rawTitle
+            : "";
+        const nextNode: GraphNode = {
+          id,
+          organisationId: existingOpt?.organisationId ?? "",
+          kind: "conversation",
+          title:
+            cleanTitle ||
+            existingOpt?.title ||
+            "Conversation",
+          source: existingOpt?.source ?? "omos",
+          visibilityScope: existingOpt?.visibilityScope ?? "workspace",
+          createdAt: existingOpt?.createdAt || nowIso,
+          updatedAt: nowIso,
+          metadata: {
+            titleMode: "auto",
+            turnCount: Math.max(Number(existingOpt?.metadata?.turnCount ?? 0), 1),
+            ...(detail.active !== false ? { active: true } : {}),
+          },
+          content: existingOpt?.content ?? {},
+        };
+        if (detail.active === false) {
+          optimistic.current.delete(id);
+        } else {
+          optimistic.current.set(id, { node: nextNode, at: Date.now() });
+        }
+        setChats((prev) => {
+          const existing = prev.find((c) => c.id === id);
+          const isManual = existing?.metadata?.titleMode === "manual";
+          const existingSubstantive =
+            existing?.title && existing.title !== "Conversation"
+              ? existing.title
+              : "";
+          const nextTitle = isManual
+            ? existingSubstantive || nextNode.title
+            : isSubstantive
+              ? rawTitle
+              : existingSubstantive || rawTitle || "Conversation";
+          const mergedNode: GraphNode = existing
+            ? {
+                ...existing,
+                title: nextTitle,
+                updatedAt: nowIso,
+                metadata: {
+                  ...existing.metadata,
+                  turnCount: Math.max(
+                    Number(existing.metadata?.turnCount ?? 0),
+                    1,
+                  ),
+                  ...(detail.active !== false ? { active: true } : { active: false }),
+                },
+              }
+            : nextNode;
+          return [mergedNode, ...prev.filter((c) => c.id !== id)];
+        });
+      }
+      void refresh();
+    };
+    window.addEventListener("omniseed:conversations-updated", update);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      generation.current++;
+      unsubscribe();
+      window.removeEventListener("omniseed:conversations-updated", update);
+      document.removeEventListener("visibilitychange", update);
+    };
+  }, [path, refresh]);
+
+  async function save(id: string) {
+    if (saving) return;
+    setSaving(true);
+    setError("");
+    try {
+      const response = await companyFetch(
+        `/api/conversations/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: title.trim(),
+            titleMode: automatic ? "auto" : "manual",
+          }),
+        },
+      );
+      const data = await response.json();
+      if (!response.ok)
+        throw new Error(data.error ?? "Could not rename conversation");
+      generation.current++;
+      setChats((items) =>
+        items.map((chat) => (chat.id === id ? data.conversation : chat)),
+      );
+      setEditing(null);
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : "Could not rename conversation",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const recentChats = chats.filter((chat) =>
+    shouldShowConversationInHistory(chat, path),
+  );
+
+  return (
+    <ProjectedElement
+      template="template.layout.recent-conversations"
+      node="n0"
+      count={2}
+      element={
+        <div>
+          {recentChats.slice(0, 6).map((chat) => (
+            <ProjectedElement
+              template="template.layout.recent-conversations"
+              node="n1"
+              count={2}
+              key={chat.id}
+              element={
+                <div key={chat.id}>
+                  <ProjectedElement
+                    template="template.layout.recent-conversations"
+                    node="n2"
+                    count={2}
+                    element={
+                      <div>
+                        <ProjectedElement
+                          template="template.layout.recent-conversations"
+                          node="n3"
+                          count={1}
+                          element={
+                            <Link
+                              className={
+                                path.endsWith(chat.id) ? "selected" : ""
+                              }
+                              href={`/chat/${chat.id}`}
+                              title={chat.title ?? "Conversation"}
+                            >
+                              {chat.title || "Conversation"}
+                            </Link>
+                          }
+                        />
+                        <ProjectedElement
+                          template="template.layout.recent-conversations"
+                          node="n4"
+                          count={1}
+                          element={
+                            <button
+                              type="button"
+                              aria-label={`Rename ${chat.title || "conversation"}`}
+                              onClick={() => {
+                                setEditing(chat.id);
+                                setTitle(chat.title ?? "");
+                                setAutomatic(
+                                  chat.metadata.titleMode !== "manual",
+                                );
+                                setError("");
+                              }}
+                            >
+                              <ProjectedElement
+                                template="template.layout.recent-conversations"
+                                node="n5"
+                                count={0}
+                                element={<Pencil size={13} />}
+                              />
+                            </button>
+                          }
+                        />
+                      </div>
+                    }
+                  />
+                  {editing === chat.id && (
+                    <ProjectedElement
+                      template="template.layout.recent-conversations"
+                      node="n6"
+                      count={6}
+                      element={
+                        <form
+                          onSubmit={(event) => {
+                            event.preventDefault();
+                            void save(chat.id);
+                          }}
+                        >
+                          <ProjectedElement
+                            template="template.layout.recent-conversations"
+                            node="n7"
+                            count={1}
+                            element={
+                              <label htmlFor={`title-${chat.id}`}>{null}</label>
+                            }
+                          />
+                          <ProjectedElement
+                            template="template.layout.recent-conversations"
+                            node="n8"
+                            count={0}
+                            element={
+                              <input
+                                id={`title-${chat.id}`}
+                                value={title}
+                                maxLength={120}
+                                autoFocus
+                                disabled={saving}
+                                onChange={(event) =>
+                                  setTitle(event.target.value)
+                                }
+                                onKeyDown={(event) => {
+                                  if (event.key === "Escape" && !saving)
+                                    setEditing(null);
+                                }}
+                              />
+                            }
+                          />
+                          <ProjectedElement
+                            template="template.layout.recent-conversations"
+                            node="n9"
+                            count={2}
+                            element={
+                              <label>
+                                <ProjectedElement
+                                  template="template.layout.recent-conversations"
+                                  node="n10"
+                                  count={1}
+                                  element={<span>{null}</span>}
+                                />
+                                <ProjectedElement
+                                  template="template.layout.recent-conversations"
+                                  node="n11"
+                                  count={0}
+                                  element={
+                                    <input
+                                      type="checkbox"
+                                      role="switch"
+                                      checked={automatic}
+                                      disabled={saving}
+                                      aria-describedby={`title-help-${chat.id}`}
+                                      onChange={(event) =>
+                                        setAutomatic(event.target.checked)
+                                      }
+                                    />
+                                  }
+                                />
+                              </label>
+                            }
+                          />
+                          <ProjectedElement
+                            template="template.layout.recent-conversations"
+                            node="n12"
+                            count={1}
+                            element={
+                              <p id={`title-help-${chat.id}`}>
+                                {automatic
+                                  ? "On: the name follows your latest topic, even after a manual edit."
+                                  : "Off: this name stays until you change it."}
+                              </p>
+                            }
+                          />
+                          <ProjectedElement
+                            template="template.layout.recent-conversations"
+                            node="n13"
+                            count={2}
+                            element={
+                              <div>
+                                <ProjectedElement
+                                  template="template.layout.recent-conversations"
+                                  node="n14"
+                                  count={1}
+                                  element={
+                                    <button
+                                      type="submit"
+                                      disabled={saving || !title.trim()}
+                                    >
+                                      {saving ? "Saving…" : "Save name"}
+                                    </button>
+                                  }
+                                />
+                                <ProjectedElement
+                                  template="template.layout.recent-conversations"
+                                  node="n15"
+                                  count={1}
+                                  element={
+                                    <button
+                                      type="button"
+                                      disabled={saving}
+                                      onClick={() => setEditing(null)}
+                                    >
+                                      {null}
+                                    </button>
+                                  }
+                                />
+                              </div>
+                            }
+                          />
+                          {error && (
+                            <ProjectedElement
+                              template="template.layout.recent-conversations"
+                              node="n16"
+                              count={1}
+                              element={<p role="alert">{error}</p>}
+                            />
+                          )}
+                        </form>
+                      }
+                    />
+                  )}
+                </div>
+              }
+            />
+          ))}
+          {!recentChats.length && (
+            <ProjectedElement
+              template="template.layout.recent-conversations"
+              node="n17"
+              count={1}
+              element={<p>{null}</p>}
+            />
+          )}
+        </div>
+      }
+    />
+  );
+}

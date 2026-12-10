@@ -1,0 +1,11 @@
+{
+  "version": "omos.ui-source/v1",
+  "bridge": "omos.ui-bridge/v1",
+  "renderer": "omos.react/v1",
+  "entry": "src/main.tsx",
+  "stylesheet": "src/app/globals.css",
+  "reference": {
+    "repository": "mikeajijola/omniseedos-saas",
+    "revision": "90f0ca95a79c358803b837d415fdf28d5c78b934"
+  }
+}

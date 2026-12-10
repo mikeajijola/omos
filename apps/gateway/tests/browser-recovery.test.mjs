@@ -1,0 +1,296 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import vm from "node:vm";
+
+// Exercise the shipped viewer against a controllable RFB transport and clock.
+// noVNC removes its screen on disconnect, just as this transport does.
+async function viewer() {
+  const timers = new Map(),
+    frames = new Map(),
+    listeners = new Map(),
+    attempts = [];
+  let sequence = 0;
+  const elements = new Map();
+  function element(id) {
+    return {
+      id,
+      style: {},
+      hidden: true,
+      width: 0,
+      height: 0,
+      children: [],
+      append(child) {
+        this.children.push(child);
+        child.parent = this;
+      },
+      remove() {
+        if (this.parent)
+          this.parent.children = this.parent.children.filter((c) => c !== this);
+      },
+      querySelector() {
+        return this.canvas;
+      },
+      getContext() {
+        return {
+          drawImage: (canvas) => {
+            this.copiedFrom = canvas;
+          },
+          getImageData: () => ({ data: new Uint8Array([40, 50, 60, 255]) }),
+        };
+      },
+    };
+  }
+  for (const id of ["desktop", "retained", "connection"])
+    elements.set(id, element(id));
+  class RFB {
+    constructor(stage) {
+      this.stage = stage;
+      this.listeners = new Map();
+      attempts.push(this);
+    }
+    addEventListener(name, fn) {
+      this.listeners.set(name, fn);
+    }
+    connect() {
+      this.stage.canvas = { width: 1440, height: 900, frame: attempts.length };
+      this.listeners.get("connect")();
+    }
+    disconnect() {
+      this.stage.canvas = null;
+      this.listeners.get("disconnect")?.();
+    }
+  }
+  const messages = [],
+    parent = { postMessage: (m) => messages.push(m) };
+  const context = vm.createContext({
+    document: {
+      getElementById: (id) => elements.get(id),
+      createElement: () => element(),
+    },
+    location: { protocol: "http:", origin: "http://localhost" },
+    parent,
+    URL,
+    performance: { now: () => 0 },
+    Date,
+    loadRfb: async () => ({ default: RFB }),
+    setTimeout: (fn) => {
+      const id = ++sequence;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimeout: (id) => timers.delete(id),
+    requestAnimationFrame: (fn) => {
+      const id = ++sequence;
+      frames.set(id, fn);
+      return id;
+    },
+    cancelAnimationFrame: (id) => frames.delete(id),
+    addEventListener: (name, fn) => listeners.set(name, fn),
+  });
+  const source = (
+    await fs.readFile(
+      new URL("../src/browser-viewer.js", import.meta.url),
+      "utf8",
+    )
+  )
+    .replaceAll(
+      "import.meta.url",
+      JSON.stringify("http://localhost/api/browser/desktop/viewer.js"),
+    )
+    .replace('import("./rfb.js")', "loadRfb()");
+  vm.runInContext(source, context);
+  const settle = async () => {
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+  };
+  await settle();
+  return {
+    attempts,
+    elements,
+    messages,
+    listeners,
+    parent,
+    async paint() {
+      for (const [id, fn] of [...frames]) {
+        frames.delete(id);
+        fn();
+      }
+      await settle();
+    },
+    async retry() {
+      const pending = [...timers];
+      timers.clear();
+      for (const [, fn] of pending) fn();
+      await settle();
+    },
+  };
+}
+
+test("desktop retains its exact last framebuffer while a failed transport reconnects", async () => {
+  const v = await viewer();
+  const first = v.attempts[0];
+  first.connect();
+  await v.paint();
+  const lastCanvas = first.stage.canvas;
+  assert.equal(first.stage.style.visibility, "visible");
+  first.disconnect();
+  const retained = v.elements.get("retained");
+  assert.equal(retained.hidden, false);
+  assert.equal(retained.copiedFrom, lastCanvas);
+  assert.equal(retained.width, 1440);
+  assert.equal(v.elements.get("desktop").children.length, 0);
+  await v.retry();
+  const next = v.attempts[1];
+  assert.equal(next.stage.style.visibility, "hidden");
+  assert.equal(retained.copiedFrom, lastCanvas);
+  next.connect();
+  await v.paint();
+  assert.equal(next.stage.style.visibility, "visible");
+  assert.equal(v.messages.at(-1).status, "connected");
+  assert.equal(v.messages.at(-1).framebuffer.width, 1440);
+  assert.equal(v.messages.at(-1).framebuffer.height, 900);
+  assert.equal(v.messages.filter((m) => m.status === "disconnected").length, 0);
+  v.listeners.get("pagehide")();
+});
+
+test("late disconnects cannot destroy a recovered desktop; page exit stops retries", async () => {
+  const v = await viewer();
+  const first = v.attempts[0];
+  first.connect();
+  await v.paint();
+  first.disconnect();
+  await v.retry();
+  const second = v.attempts[1];
+  second.connect();
+  await v.paint();
+  first.disconnect();
+  assert.equal(v.elements.get("desktop").children.length, 1);
+  assert.equal(second.stage.style.visibility, "visible");
+  v.listeners.get("pagehide")();
+  await v.retry();
+  assert.equal(v.attempts.length, 2);
+});
+
+test("opening chat, route changes and preview swaps reuse the desktop socket", async () => {
+  const source = await fs.readFile(
+    new URL("../src/browser-host.js", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("let browserSurface = null;");
+  const end = source.indexOf("async function requestBridge", start);
+  const appended = [];
+  const owner = {
+    channel: "original",
+    frame: { style: {}, contentWindow: { postMessage() {} } },
+  };
+  const context = vm.createContext({
+    current: owner,
+    innerWidth: 1400,
+    innerHeight: 1000,
+    base: "/",
+    window: { __OMOS_HOST__: { browserAvailable: true } },
+    addEventListener() {},
+    document: {
+      createElement: () => ({ style: {}, setAttribute() {} }),
+      body: { append: (f) => appended.push(f) },
+    },
+  });
+  vm.runInContext(source.slice(start, end), context);
+  vm.runInContext(
+    "projectBrowser(current, { rect: { x: 240, y: 180, width: 1100, height: 780 } });",
+    context,
+  );
+  const frame = appended[0];
+  assert.equal(frame.src, "/api/browser/desktop/");
+  vm.runInContext(
+    "current.browserOverlays = [{ x: 1280, y: 880, width: 62, height: 62 }, { x: 900, y: 100, width: 440, height: 690 }]; updateBrowserLayers();",
+    context,
+  );
+  assert.equal(appended.length, 1);
+  assert.match(owner.frame.style.clipPath, /M900,100/);
+  assert.match(frame.style.cssText, /display:block/);
+  vm.runInContext(
+    "current.browserOverlays = [{ x: 1280, y: 880, width: 62, height: 62, radius: 31 }, { x: 900, y: 100, width: 440, height: 690, radius: 20 }]; updateBrowserLayers();",
+    context,
+  );
+  assert.match(owner.frame.style.clipPath, /M1311,880H1311A31,31/);
+  assert.match(owner.frame.style.clipPath, /M920,100H1320A20,20/);
+  assert.doesNotMatch(owner.frame.style.clipPath, /M1280,880h62/);
+  vm.runInContext(
+    "closeBrowserSurface(); projectBrowser(current, { rect: { x: 240, y: 180, width: 1100, height: 780 } });",
+    context,
+  );
+  assert.equal(appended[0], frame);
+  assert.equal(appended.length, 1);
+});
+
+test("an unavailable company browser shows an availability notice without requesting a desktop", async () => {
+  const source = await fs.readFile(
+    new URL("../src/browser-host.js", import.meta.url),
+    "utf8",
+  );
+  const start = source.indexOf("let browserSurface = null;");
+  const end = source.indexOf("async function requestBridge", start);
+  const appended = [];
+  const owner = {
+    channel: "company",
+    frame: { style: {}, contentWindow: { postMessage() {} } },
+  };
+  const context = vm.createContext({
+    current: owner,
+    innerWidth: 1400,
+    innerHeight: 1000,
+    base: "/",
+    window: { __OMOS_HOST__: { browserAvailable: false } },
+    addEventListener() {},
+    document: {
+      createElement: () => ({ style: {}, setAttribute() {} }),
+      body: { append: (frame) => appended.push(frame) },
+    },
+  });
+  vm.runInContext(source.slice(start, end), context);
+  vm.runInContext(
+    "projectBrowser(current, { rect: { x: 240, y: 180, width: 1100, height: 780 }, overlays: [{ x: 1250, y: 850, width: 60, height: 60 }] });",
+    context,
+  );
+  assert.equal(appended.length, 1);
+  assert.equal(appended[0].src, undefined);
+  assert.match(appended[0].srcdoc, /Browser is not configured/);
+  assert.match(owner.frame.style.clipPath, /M1250,850/);
+  vm.runInContext(
+    "closeBrowserSurface(); projectBrowser(current, { rect: { x: 240, y: 180, width: 1100, height: 780 } });",
+    context,
+  );
+  assert.equal(appended.length, 1);
+});
+
+test("concurrent projection reads wait for the same in-flight refresh", async () => {
+  const { Artifacts } = await import("../src/artifacts.mjs");
+  let finish,
+    calls = 0;
+  const artifacts = new Artifacts({
+    native: {
+      request() {
+        calls++;
+        return new Promise((resolve) => {
+          finish = resolve;
+        });
+      },
+    },
+    cacheRoot: "/unused",
+  });
+  artifacts.lastTrunk = "same-revision";
+  const first = artifacts.refresh(),
+    second = artifacts.refresh();
+  assert.equal(first, second);
+  assert.equal(calls, 1);
+  let completed = false;
+  second.then(() => {
+    completed = true;
+  });
+  await Promise.resolve();
+  assert.equal(completed, false);
+  finish({ saved_revision: "same-revision" });
+  await second;
+  assert.equal(completed, true);
+});

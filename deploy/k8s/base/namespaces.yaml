@@ -1,0 +1,28 @@
+# Control Plane & Sandbox Execution Plane namespaces.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: omos-system
+  labels:
+    app.kubernetes.io/part-of: omos
+    kubernetes.io/metadata.name: omos-system
+    omos.io/plane: control-plane
+    # Privileged enforcement is required only for android-redroid init/binder;
+    # all other control-plane workloads run hardened non-root containers.
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: baseline
+    pod-security.kubernetes.io/warn: baseline
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    kubernetes.io/metadata.name: omos-sandboxes
+    omos.io/plane: sandbox
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

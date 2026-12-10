@@ -1,0 +1,17 @@
+# OPTIONAL: Switch vault-broker from local AES-256-GCM envelope storage to an
+# external HA OpenBao (>=2.7.2) cluster. Ensure OPENBAO_ADDR and OPENBAO_TOKEN
+# are populated in omos-vault-secret before enabling this patch.
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vault-broker
+  namespace: omos-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: vault-broker
+          env:
+            - name: VAULT_BACKEND
+              value: "openbao"

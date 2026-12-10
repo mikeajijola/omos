@@ -1,0 +1,26 @@
+# Scale each SandboxWarmPool to 3 pre-booted gVisor pods for instant (<1s)
+# multi-actor sandbox claims across the cluster.
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-worker-private-pool
+  namespace: omos-sandboxes
+spec:
+  replicas: 3
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-worker-shared-pool
+  namespace: omos-sandboxes
+spec:
+  replicas: 3
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-reader-untrusted-pool
+  namespace: omos-sandboxes
+spec:
+  replicas: 3

@@ -1,0 +1,17 @@
+{
+  "name": "omos-vault-broker",
+  "version": "1.0.0",
+  "description": "Platform-agnostic zero-exposure credential vault broker with out-of-band BrowserOS Neo autofill",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "vault-broker": "./bin/vault-broker.mjs"
+  },
+  "scripts": {
+    "start": "node ./bin/vault-broker.mjs",
+    "test": "node --test ./test/*.test.mjs"
+  }
+}

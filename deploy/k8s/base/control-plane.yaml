@@ -1,0 +1,1272 @@
+# Platform-agnostic omos Control Plane manifests (namespace: omos-system).
+# Components:
+#   - PriorityClass omos-control-plane-critical (prevents sandbox starvation)
+#   - ConfigMap omos-branding-defaults (11-field parametrised company branding defaults)
+#   - ConfigMap omos-channels-config (non-secret Telegram + WhatsApp channel integration metadata)
+#   - gateway (StatefulSet + Litestream init-restore & WAL replication sidecar)
+#   - telegram-bot (Deployment, Recreate)
+#   - whatsapp-bot (Deployment, RollingUpdate, multi-provider webhooks)
+#   - caddy (ConfigMap + Deployment, RollingUpdate maxUnavailable=0 + PDB)
+#   - vault-broker (hardened non-root StatefulSet, local-envelope or openbao)
+#   - neo (singleton BrowserOS Neo StatefulSet with bounded resources + /dev/shm)
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: omos-control-plane-critical
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: control-plane
+value: 1000000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Guarantees Control Plane pods (gateway, caddy, auth, vault) can never be starved by queued sandbox pods."
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omos-branding-defaults
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: branding
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: control-plane
+data:
+  OMOS_COMPANY_NAME: "OmniSeed"
+  OMOS_ASSISTANT_NAME: "OmniSeed"
+  OMOS_BRAND_TAGLINE: "Private AI Workspace"
+  OMOS_BRAND_LOGO_URL: ""
+  OMOS_BRAND_FAVICON_URL: ""
+  OMOS_BRAND_ACCENT: "#1e4d3a"
+  OMOS_BRAND_SURFACE: "#f8f7f4"
+  OMOS_BRAND_WELCOME_HEADLINE: ""
+  OMOS_BRAND_WELCOME_SUBTEXT: ""
+  OMOS_BRAND_CHANNEL_GREETING: ""
+  OMOS_BRAND_SUPPORT_EMAIL: ""
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: omos-channels-config
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: channels
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: control-plane
+data:
+  OMOS_TELEGRAM_ENABLED: "1"
+  OMOS_TELEGRAM_BOT_USERNAME: ""
+  OMOS_TELEGRAM_GROUP_TRUST_MODE: "owner_only"
+  OMOS_TELEGRAM_PROACTIVE_CHECKINS: "1"
+  OMOS_WHATSAPP_ENABLED: "1"
+  OMOS_WHATSAPP_PROVIDER: "vonage"
+  OMOS_WHATSAPP_DISPLAY_NUMBER: ""
+  OMOS_WHATSAPP_WEBHOOK_URL: ""
+  OMOS_WHATSAPP_PROACTIVE_CHECKINS: "1"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: control-plane
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: gateway
+  ports:
+    - name: http
+      protocol: TCP
+      port: 3220
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: gateway
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: gateway
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: control-plane
+spec:
+  serviceName: gateway
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gateway
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: control-plane
+    spec:
+      priorityClassName: omos-control-plane-critical
+      serviceAccountName: omos-gateway
+      automountServiceAccountToken: true
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: litestream-restore
+          image: litestream/litestream:0.3
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+          args:
+            - |
+              mkdir -p /data/workspace/omos /data/omos-home/thread-repos /data/omos-home/.fx
+              # Clear Kubernetes fsGroup setgid bit and lock private state permissions
+              # so omos never logs private_state_permissions_unsupported after restarts.
+              chmod g-s /data/omos-home/.fx 2>/dev/null || true
+              chmod 0700 /data/omos-home/.fx 2>/dev/null || true
+              [ -f /data/omos-home/.fx/settings.json ] && chmod 0600 /data/omos-home/.fx/settings.json 2>/dev/null || true
+              if [ -n "${LITESTREAM_S3_BUCKET:-}" ]; then
+                litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/workspace/omos/omos.fossil
+                litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/omos-home/thread-repos/threads.sqlite
+              else
+                echo "LITESTREAM_S3_BUCKET not set; skipping automatic restore."
+              fi
+          envFrom:
+            - secretRef:
+                name: omos-litestream-secret
+                optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          volumeMounts:
+            - name: omos-workspace
+              mountPath: /data/workspace
+            - name: omos-home
+              mountPath: /data/omos-home
+            - name: litestream-config
+              mountPath: /etc/litestream/litestream.yml
+              subPath: litestream.yml
+              readOnly: true
+      containers:
+        - name: gateway
+          image: ghcr.io/mikeajijola/omos-gateway:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3220
+              protocol: TCP
+          env:
+            - name: NODE_OPTIONS
+              value: "--max-old-space-size=2048"
+            - name: NODE_EXTRA_CA_CERTS
+              value: "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+            - name: OMOS_RUNNER_MODE
+              value: "k8s-sandbox"
+            - name: OMOS_SANDBOX_NAMESPACE
+              value: "omos-sandboxes"
+            - name: OMOS_SURFACES_NAMESPACE
+              value: "omos-sandboxes"
+            - name: OMOS_SURFACE_NAMESPACE
+              value: "omos-sandboxes"
+            - name: OMOS_MAX_ACTOR_STEPS
+              value: "0"
+            - name: OMOS_MAX_AGENT_STEPS
+              value: "0"
+            - name: OMOS_WORKSPACE
+              value: "/data/workspace"
+            - name: HOME
+              value: "/data/omos-home"
+            - name: OMOS_COORDINATOR
+              value: "0"
+            - name: OMOS_CONTRACT_REVIEW
+              value: "1"
+            - name: FX_CONTRACT_REVIEW
+              value: "1"
+            - name: OMOS_PERMISSION_MODE
+              value: "auto"
+            - name: FX_PERMISSION_MODE
+              value: "auto"
+            - name: OMOS_TRUNK_MAX_TURNS
+              value: "25"
+            - name: OMOS_TRUNK_MAX_TOOLS
+              value: "15"
+            - name: OMOS_SHOW_TOOL_TRACES
+              value: "0"
+            - name: OMOS_ASSISTANT_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: OMOS_ASSISTANT_NAME
+                  optional: true
+            - name: AUTH_REVOKE_WEBHOOK_URL
+              value: "http://telegram-bot:8090/internal/actor-revoked"
+            - name: OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE
+              value: "http://neo-{actorId}.omos-sandboxes.svc.cluster.local:6080"
+            - name: OMOS_BROWSER_ALLOW_LOCAL_FALLBACK
+              value: "0"
+            - name: OMOS_MAX_CLIENT_VIEWS
+              value: "10000"
+            - name: OMOS_EAGER_SANDBOX_MINT
+              value: "0"
+            - name: OMOS_DISABLE_OWNER_WORKSPACE_ACCESS
+              value: "1"
+            - name: OMOS_BROWSER_VIEWER_ORIGIN
+              value: "http://neo:6080"
+            - name: NEO_MCP_URL
+              value: "http://neo:9010/mcp"
+            - name: VAULT_BROKER_URL
+              value: "http://vault-broker:3230"
+            - name: ANDROID_BRIDGE_URL
+              value: "http://android-bridge:3240"
+            - name: OMOS_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: OMOS_GATEWAY_TOKEN
+            - name: PUBLIC_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: PUBLIC_HOST
+            - name: OMOS_ADMIN_HOST
+              value: "admin.$(PUBLIC_HOST)"
+            - name: OMOS_GATEWAY_PUBLIC_ORIGIN
+              value: "https://$(PUBLIC_HOST)"
+            - name: OMOS_UI_PUBLIC_ORIGIN
+              value: "https://$(PUBLIC_HOST)"
+            - name: VAULT_BROKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: omos-vault-secret
+                  key: VAULT_BROKER_TOKEN
+                  optional: true
+            - name: ANDROID_BRIDGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: android-bridge-secret
+                  key: token
+                  optional: true
+          envFrom:
+            - configMapRef:
+                name: omos-branding-defaults
+                optional: true
+            - configMapRef:
+                name: omos-channels-config
+                optional: true
+            - secretRef:
+                name: omos-llm-secrets
+                optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /api/host/health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /api/host/health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
+          volumeMounts:
+            - name: omos-workspace
+              mountPath: /data/workspace
+            - name: omos-home
+              mountPath: /data/omos-home
+            - name: tmp
+              mountPath: /tmp
+        - name: litestream
+          image: litestream/litestream:0.3
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/sh
+            - -ec
+          args:
+            - |
+              if [ -n "${LITESTREAM_S3_BUCKET:-}" ]; then
+                exec litestream replicate -config /etc/litestream/litestream.yml
+              else
+                echo "LITESTREAM_S3_BUCKET not set; Litestream sidecar idle."
+                exec sleep infinity
+              fi
+          envFrom:
+            - secretRef:
+                name: omos-litestream-secret
+                optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          volumeMounts:
+            - name: omos-workspace
+              mountPath: /data/workspace
+            - name: omos-home
+              mountPath: /data/omos-home
+            - name: litestream-config
+              mountPath: /etc/litestream/litestream.yml
+              subPath: litestream.yml
+              readOnly: true
+      volumes:
+        - name: litestream-config
+          configMap:
+            name: litestream-config
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: omos-workspace
+        labels:
+          app.kubernetes.io/name: gateway
+          app.kubernetes.io/part-of: omos
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 20Gi
+    - metadata:
+        name: omos-home
+        labels:
+          app.kubernetes.io/name: gateway
+          app.kubernetes.io/part-of: omos
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: telegram-bot-state
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: telegram-bot
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: adapter
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: telegram-bot
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: telegram-bot
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: adapter
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: telegram-bot
+  ports:
+    - name: http
+      protocol: TCP
+      port: 8090
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telegram-bot
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: telegram-bot
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: adapter
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telegram-bot
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telegram-bot
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: adapter
+    spec:
+      priorityClassName: omos-control-plane-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: telegram-bot
+          image: ghcr.io/mikeajijola/omos-telegram-bot:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8090
+              protocol: TCP
+          env:
+            - name: OMOS_GATEWAY_URL
+              value: "http://gateway:3220"
+            - name: VAULT_BROKER_URL
+              value: "http://vault-broker:3230"
+            - name: ANDROID_BRIDGE_URL
+              value: "http://android-bridge:3240"
+            - name: STATE_DIR
+              value: "/data/telegram-bot"
+            - name: TELEGRAM_SHOW_TOOL_TRACES
+              value: "0"
+            - name: OMOS_ACTOR_VERIFY_CACHE_MS
+              value: "5000"
+            - name: OMOS_FLEET_MULTI_ACTOR
+              value: "1"
+            - name: OMOS_ASSISTANT_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: OMOS_ASSISTANT_NAME
+                  optional: true
+            - name: PUBLIC_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: PUBLIC_HOST
+            - name: ADMIN_HOST
+              value: "admin.$(PUBLIC_HOST)"
+            - name: OPENCODE_PUBLIC_URL
+              value: "https://$(PUBLIC_HOST)"
+            - name: NEO_PUBLIC_URL
+              value: "https://$(PUBLIC_HOST)/neo/"
+            - name: OMOS_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: OMOS_GATEWAY_TOKEN
+            - name: TELEGRAM_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: omos-telegram-secret
+                  key: TELEGRAM_BOT_TOKEN
+                  optional: true
+            - name: TELEGRAM_ALLOWED_USER_ID
+              valueFrom:
+                secretKeyRef:
+                  name: omos-telegram-secret
+                  key: TELEGRAM_ALLOWED_USER_ID
+                  optional: true
+            - name: OPENCODE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: omos-telegram-secret
+                  key: OPENCODE_PASSWORD
+                  optional: true
+            - name: VAULT_BROKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: omos-vault-secret
+                  key: VAULT_BROKER_TOKEN
+                  optional: true
+            - name: ANDROID_BRIDGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: android-bridge-secret
+                  key: token
+                  optional: true
+          envFrom:
+            - configMapRef:
+                name: omos-branding-defaults
+                optional: true
+            - configMapRef:
+                name: omos-channels-config
+                optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1500m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: telegram-bot-state
+              mountPath: /data/telegram-bot
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: telegram-bot-state
+          persistentVolumeClaim:
+            claimName: telegram-bot-state
+        - name: tmp
+          emptyDir:
+            sizeLimit: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whatsapp-bot
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: whatsapp-bot
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: adapter
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: whatsapp-bot
+  ports:
+    - name: http
+      protocol: TCP
+      port: 3250
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: whatsapp-bot
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: whatsapp-bot
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: adapter
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: whatsapp-bot
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: whatsapp-bot
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: adapter
+    spec:
+      priorityClassName: omos-control-plane-critical
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: whatsapp-bot
+          image: ghcr.io/mikeajijola/omos-whatsapp-bot:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3250
+              protocol: TCP
+          env:
+            - name: WHATSAPP_BOT_PORT
+              value: "3250"
+            - name: OMOS_GATEWAY_URL
+              value: "http://gateway:3220"
+            - name: OMOS_GATEWAY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: OMOS_GATEWAY_TOKEN
+            - name: WHATSAPP_ENABLED
+              value: "1"
+            - name: WHATSAPP_PROVIDER
+              value: "vonage"
+          envFrom:
+            - configMapRef:
+                name: omos-branding-defaults
+                optional: true
+            - configMapRef:
+                name: omos-channels-config
+                optional: true
+            - secretRef:
+                name: omos-whatsapp-secret
+                optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "64Mi"
+            limits:
+              cpu: "250m"
+              memory: "256Mi"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: caddy-config
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: caddy
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: edge
+data:
+  Caddyfile: |
+    {$PUBLIC_HOST} {
+      encode zstd gzip
+      redir /neo /neo/ permanent
+
+      # Strip any client-supplied actor identity headers at the edge before auth/proxying;
+      # only verified identity headers copied from telegram-bot:8090 /auth-check reach upstream.
+      request_header -X-Omos-Actor-Id
+      request_header -X-Omos-Actor-Name
+      request_header -X-Omos-Actor-Role
+
+      # Strip /admin* at the edge on the employee host; Fleet Admin lives strictly on {$ADMIN_HOST}.
+      handle /admin* {
+        respond "Not Found" 404
+      }
+
+      # Owner-only Telegram-approved web sign-in & employee single-use invite redemption.
+      handle /auth/* {
+        reverse_proxy telegram-bot:8090 {
+          header_up X-Forwarded-Host {host}
+        }
+      }
+
+      @neo_token_login {
+        path /neo*
+        query t=*
+      }
+      handle @neo_token_login {
+        reverse_proxy telegram-bot:8090 {
+          header_up X-Forwarded-Host {host}
+        }
+      }
+
+      @web_token_login {
+        path / /web*
+        query t=*
+      }
+      handle @web_token_login {
+        reverse_proxy telegram-bot:8090 {
+          header_up X-Forwarded-Host {host}
+        }
+      }
+
+      handle /websockify* {
+        forward_auth telegram-bot:8090 {
+          uri /auth-check
+          header_up X-Forwarded-Host {host}
+          copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+        }
+        reverse_proxy neo:6080
+      }
+
+      handle_path /neo* {
+        forward_auth telegram-bot:8090 {
+          uri /auth-check
+          header_up X-Forwarded-Host {host}
+          copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+        }
+        reverse_proxy neo:6080
+      }
+
+      # Shared channel-agnostic omos gateway + omos-ui API surface.
+      handle /api/* {
+        @public_branding {
+          method GET HEAD
+          path /api/branding /api/branding/logo
+        }
+        handle @public_branding {
+          reverse_proxy gateway:3220
+        }
+        @api_bearer {
+          header_regexp Authorization (?i)^Bearer\s+\S+
+        }
+        handle @api_bearer {
+          reverse_proxy gateway:3220
+        }
+        handle {
+          forward_auth telegram-bot:8090 {
+            uri /auth-check
+            header_up X-Forwarded-Host {host}
+            copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+          }
+          reverse_proxy gateway:3220
+        }
+      }
+
+      # Public token-protected Zero-Exposure Vault Card & signed SMS webhook ONLY.
+      handle /vault/card/* {
+        reverse_proxy vault-broker:3230
+      }
+
+      handle /v1/sms/webhook {
+        reverse_proxy vault-broker:3230
+      }
+
+      # Public WhatsApp multi-provider webhooks (Meta Cloud API, Twilio, Vonage Messages API).
+      handle /webhook/whatsapp* {
+        reverse_proxy whatsapp-bot:3250
+      }
+
+      # Public short-lived owner-only Android screen viewer ONLY.
+      handle /phone/s/* {
+        reverse_proxy android-bridge:3240
+      }
+
+      handle /v1/* {
+        respond "Not Found" 404
+      }
+
+      # Full OmniSeedOS React UI shell protected by owner or invited employee cookie auth.
+      handle {
+        forward_auth telegram-bot:8090 {
+          uri /auth-check
+          header_up X-Forwarded-Host {host}
+          copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+        }
+        reverse_proxy gateway:3220
+      }
+    }
+
+    # Dedicated Fleet Admin Console origin (zero cookie sharing with {$PUBLIC_HOST};
+    # host-only 8-hour `omos_admin_auth` cookie enforced by telegram-bot:8090).
+    {$ADMIN_HOST} {
+      encode zstd gzip
+
+      # Strip any client-supplied actor identity headers on the admin origin as well.
+      request_header -X-Omos-Actor-Id
+      request_header -X-Omos-Actor-Name
+      request_header -X-Omos-Actor-Role
+
+      # Optional production IP/VPN allowlist (uncomment and configure your corporate CIDR/VPN ranges):
+      # @blocked not remote_ip 10.0.0.0/8 192.168.0.0/16 203.0.113.0/24
+      # respond @blocked "Forbidden" 403
+
+      # Owner-only Telegram-approved Fleet Admin sign-in flow.
+      handle /auth/* {
+        reverse_proxy telegram-bot:8090 {
+          header_up X-Forwarded-Host {host}
+        }
+      }
+
+      @admin_token_login {
+        path /
+        query t=*
+      }
+      handle @admin_token_login {
+        reverse_proxy telegram-bot:8090 {
+          header_up X-Forwarded-Host {host}
+        }
+      }
+
+      # Fleet Admin API surface.
+      handle /api/* {
+        @admin_public_branding {
+          method GET HEAD
+          path /api/branding /api/branding/logo
+        }
+        handle @admin_public_branding {
+          reverse_proxy gateway:3220 {
+            header_up X-Forwarded-Host {host}
+          }
+        }
+        @api_bearer {
+          header_regexp Authorization (?i)^Bearer\s+\S+
+        }
+        handle @api_bearer {
+          reverse_proxy gateway:3220 {
+            header_up X-Forwarded-Host {host}
+          }
+        }
+        handle {
+          forward_auth telegram-bot:8090 {
+            uri /auth-check
+            header_up X-Forwarded-Host {host}
+          }
+          reverse_proxy gateway:3220 {
+            header_up X-Forwarded-Host {host}
+          }
+        }
+      }
+
+      # Fleet Admin Console UI shell protected by isolated 8h admin cookie auth.
+      handle {
+        forward_auth telegram-bot:8090 {
+          uri /auth-check
+          header_up X-Forwarded-Host {host}
+        }
+        reverse_proxy gateway:3220 {
+          header_up X-Forwarded-Host {host}
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: caddy
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: caddy
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: edge
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: caddy
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: http
+    - name: https
+      protocol: TCP
+      port: 443
+      targetPort: https
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: caddy
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: caddy
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: edge
+spec:
+  replicas: 1
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: caddy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: caddy
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: edge
+    spec:
+      priorityClassName: omos-control-plane-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: caddy
+          image: caddy:2-alpine
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+            - name: https
+              containerPort: 443
+              protocol: TCP
+          env:
+            - name: PUBLIC_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: PUBLIC_HOST
+            - name: ADMIN_HOST
+              value: "admin.$(PUBLIC_HOST)"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - NET_BIND_SERVICE
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1500m"
+              memory: "1Gi"
+          volumeMounts:
+            - name: caddy-config
+              mountPath: /etc/caddy/Caddyfile
+              subPath: Caddyfile
+              readOnly: true
+            - name: caddy-data
+              mountPath: /data
+            - name: caddy-state
+              mountPath: /config
+      volumes:
+        - name: caddy-config
+          configMap:
+            name: caddy-config
+        - name: caddy-data
+          emptyDir:
+            sizeLimit: 256Mi
+        - name: caddy-state
+          emptyDir:
+            sizeLimit: 64Mi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: caddy-pdb
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: caddy
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: edge
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: caddy
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vault-broker
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: vault-broker
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: security
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: vault-broker
+  ports:
+    - name: http
+      protocol: TCP
+      port: 3230
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: vault-broker
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: vault-broker
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: security
+spec:
+  serviceName: vault-broker
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: vault-broker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: vault-broker
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: security
+    spec:
+      priorityClassName: omos-control-plane-critical
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: vault-broker
+          image: ghcr.io/mikeajijola/omos-vault-broker:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3230
+              protocol: TCP
+          env:
+            # Supported backends: "local-envelope" (AES-256-GCM on PVC) or "openbao"
+            - name: VAULT_BACKEND
+              value: "local-envelope"
+            - name: VAULT_DATA_DIR
+              value: "/data/vault"
+            - name: VAULT_NOTIFY_URL
+              value: "http://telegram-bot:8090/internal/vault-event"
+            - name: NEO_MCP_URL
+              value: "http://neo:9010/mcp"
+            - name: ANDROID_BRIDGE_URL
+              value: "http://android-bridge:3240"
+            - name: PUBLIC_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: omos-gateway-secret
+                  key: PUBLIC_HOST
+            - name: VAULT_PUBLIC_ORIGIN
+              value: "https://$(PUBLIC_HOST)"
+            - name: VAULT_MASTER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: omos-vault-secret
+                  key: VAULT_MASTER_KEY
+            - name: VAULT_BROKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: omos-vault-secret
+                  key: VAULT_BROKER_TOKEN
+            - name: VAULT_SMS_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: omos-vault-secret
+                  key: VAULT_SMS_WEBHOOK_SECRET
+                  optional: true
+            - name: OPENBAO_ADDR
+              valueFrom:
+                secretKeyRef:
+                  name: omos-vault-secret
+                  key: OPENBAO_ADDR
+                  optional: true
+            - name: OPENBAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: omos-vault-secret
+                  key: OPENBAO_TOKEN
+                  optional: true
+            - name: ANDROID_BRIDGE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: android-bridge-secret
+                  key: token
+                  optional: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          volumeMounts:
+            - name: vault-data
+              mountPath: /data/vault
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 32Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: vault-data
+        labels:
+          app.kubernetes.io/name: vault-broker
+          app.kubernetes.io/part-of: omos
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: neo
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: neo
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: browser
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: neo
+  ports:
+    - name: mcp
+      protocol: TCP
+      port: 9010
+      targetPort: mcp
+    - name: viewer
+      protocol: TCP
+      port: 6080
+      targetPort: viewer
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: neo
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: neo
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: browser
+spec:
+  serviceName: neo
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: neo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: neo
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: browser
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: neo
+          image: ghcr.io/browseros-ai/neo:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: mcp
+              containerPort: 9010
+              protocol: TCP
+            - name: viewer
+              containerPort: 6080
+              protocol: TCP
+          env:
+            - name: BROWSERCLAW_HOSTED_MODE
+              value: "0"
+          readinessProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: mcp
+            initialDelaySeconds: 20
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "3Gi"
+          volumeMounts:
+            - name: neo-profile
+              mountPath: /data
+            - name: dshm
+              mountPath: /dev/shm
+      volumes:
+        - name: dshm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: neo-profile
+        labels:
+          app.kubernetes.io/name: neo
+          app.kubernetes.io/part-of: omos
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi

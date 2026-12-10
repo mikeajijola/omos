@@ -95,9 +95,45 @@ omos/
 │   ├── gateway/              provider HTTP/SSE transport
 │   └── acp/                  Agent Client Protocol JSON-RPC 2.0 server
 ├── sdk/                      libfx JavaScript/WebAssembly SDK
+├── apps/
+│   ├── gateway/              shared HTTP gateway, workspace UI, sandbox dispatcher, and worker images
+│   ├── telegram-bot/         Telegram omnichannel adapter and owner/member command surface
+│   ├── whatsapp-bot/         pluggable WhatsApp adapter (Vonage, Meta Cloud API, Twilio)
+│   ├── vault-broker/         credential envelope broker and BrowserOS Neo autofill bridge
+│   └── android-phone/        ReDroid Android ADB bridge for virtual mobile verification
+├── deploy/
+│   ├── k8s/                  Kubernetes base manifests, single-node/multi-node overlays, and Cluster Autoscaler specs
+│   ├── terraform/            reusable GCP, Hetzner Cloud, and Kubernetes Fleet Terraform modules plus Acme example
+│   ├── pulumi/               @omniseed/pulumi TypeScript ComponentResource SDK (GCP, Hetzner, Kubernetes)
+│   ├── docker/               Docker Compose stack, Caddy 3-origin reverse proxy, and k3s bootstrap script
+│   └── test/                 automated infrastructure, HCL, YAML, and Pulumi validation tests
 ├── tests/                    deterministic E2E tests (tests/e2e), model evals, and TLA+ specs
 └── benchmarks/               startup latency, UI activity, and file-index benchmarks
 ```
+
+## Unified Platform & Deployment Structure
+
+This monorepo is the single source of truth for the entire OmniSeedOS core platform:
+
+- **Native Zig Core (`src/`, `sdk/`)**: The contract-driven agent runtime, Fossil workspace engine, capability and realisation graph, permission gate, and `libfx` SDK.
+- **Control Plane & Channel Adapters (`apps/`)**:
+  - `apps/gateway/`: Single shared HTTP gateway, Web UI shell, multi-actor minting, company branding store, Kubernetes gVisor sandbox dispatcher, `Dockerfile.gateway`, and `Dockerfile.worker`.
+  - `apps/telegram-bot/`: Thin Telegram adapter supporting self-serve `/pair CODE`, owner `/fleet` and `/brand` controls, group branching, and instant revocation cache eviction.
+  - `apps/whatsapp-bot/`: Pluggable WhatsApp adapter supporting Vonage Messages API, Meta Cloud API, and Twilio with HMAC webhook verification.
+  - `apps/vault-broker/`: Pluggable credential vault broker (local envelope or OpenBao/Vault) and OTP/autofill coordinator.
+  - `apps/android-phone/`: Optional ReDroid virtual Android device bridge for mobile OTP and verification flows.
+- **Infrastructure & Deployment (`deploy/`)**:
+  - `deploy/k8s/`: Kubernetes manifests with 3-origin separation (`app.<domain>`, `admin.<domain>`, and isolated sandbox browser pods), gVisor `RuntimeClass`, `SandboxTemplate`/`SandboxWarmPool` specs, NetworkPolicies, and Cluster Autoscaler manifests.
+  - `deploy/terraform/`: Reusable Terraform modules (`modules/omniseed-gcp`, `modules/omniseed-hetzner`, `modules/omniseed-fleet-k8s`) plus a neutral reference stack in `examples/acme-gcp/`.
+  - `deploy/pulumi/`: `@omniseed/pulumi` TypeScript SDK exposing `new OmniSeedFleet(...)` across GCP, Hetzner Cloud, and Bring-Your-Own Kubernetes.
+  - `deploy/docker/`: Self-hosted Docker Compose stack, Caddyfile, and `scripts/k3s-bootstrap.sh`.
+
+### Two-Layer Client Deployment Model
+
+Organizations deploy OmniSeedOS using a clean two-layer repository separation:
+
+1. **Core Platform Monorepo (`github.com/mikeajijola/omos`, public)**: Owns all core runtime code (`src/`, `apps/*`) and reusable infrastructure modules (`deploy/{k8s,terraform,pulumi,docker}`). Contains zero client-specific domains, secrets, or environment state.
+2. **Per-Company Deployment Repo (private, ~150 lines of config)**: Consumes the public Terraform modules (`git::https://github.com/mikeajijola/omos.git//deploy/terraform/modules/...`) or `@omniseed/pulumi` SDK directly, holding only that organization's non-secret branding, hostnames, channel metadata, and autoscaling bounds, with secrets supplied at apply time via environment variables or a secret manager.
 
 ## Workspace Documentation
 

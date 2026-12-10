@@ -1,0 +1,19 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Platform-agnostic Kustomize base for omos Control Plane + Agent Sandbox Plane.
+# Works identically on single-node k3s, GKE Standard, Amazon EKS, Azure AKS,
+# Hetzner, or bare-metal Kubernetes.
+#
+# NOTE: Secrets are intentionally NOT included here. Create secrets out-of-band
+# using k8s/base/secrets.example.yaml as a reference before applying.
+# NOTE: Namespaces are set explicitly per resource so omos-system and
+# omos-sandboxes resources remain cleanly separated.
+resources:
+  - namespaces.yaml
+  - rbac.yaml
+  - litestream-config.yaml
+  - control-plane.yaml
+  - android-redroid.yaml
+  - sandboxes.yaml
+  - network-policies.yaml

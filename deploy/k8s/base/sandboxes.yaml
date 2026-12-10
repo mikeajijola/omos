@@ -1,0 +1,299 @@
+# Platform-agnostic Kubernetes Agent Sandbox Execution Plane.
+# Uses kubernetes-sigs/agent-sandbox (extensions.agents.x-k8s.io/v1alpha1)
+# paired with gVisor (runsc) kernel isolation across 3 immutable trust tiers:
+#   1. omos-worker-private   (private)
+#   2. omos-worker-shared    (shared)
+#   3. omos-reader-untrusted (untrusted)
+---
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: sandbox-runtime
+handler: runsc
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: omos-sandbox-workload
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: sandbox
+value: 100000
+globalDefault: false
+preemptionPolicy: PreemptLowerPriority
+description: "Priority tier for per-actor Agent Sandbox workloads, strictly below Control Plane pods."
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-worker-private
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: sandbox
+    omos.io/trust-tier: private
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: sandbox
+        omos.io/trust-tier: private
+        omos.io/sandbox-profile: omos-worker-private
+    spec:
+      priorityClassName: omos-sandbox-workload
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/mikeajijola/omos-sandbox-worker:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - /bin/sh
+            - -c
+            - "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
+          env:
+            - name: OMOS_TRUST_TIER
+              value: "private"
+            - name: OMOS_NETPOL_GATE
+              value: "1"
+            - name: OMOS_MAX_ACTOR_STEPS
+              value: "0"
+            - name: OMOS_MAX_AGENT_STEPS
+              value: "0"
+            - name: OMOS_WORKSPACE
+              value: "/workspace"
+            - name: HOME
+              value: "/workspace/home"
+            - name: OMOS_GATEWAY_URL
+              value: "http://gateway.omos-system.svc.cluster.local:3220"
+            - name: NEO_MCP_URL
+              value: "http://neo.omos-system.svc.cluster.local:9010/mcp"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          volumeMounts:
+            # Scoped per-actor workspace mount; zero Vault PVC is ever mounted.
+            - name: actor-workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: actor-workspace
+          emptyDir:
+            sizeLimit: 4Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-worker-private-pool
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: sandbox-pool
+    omos.io/trust-tier: private
+spec:
+  replicas: 2
+  sandboxTemplateRef:
+    name: omos-worker-private
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-worker-shared
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: sandbox
+    omos.io/trust-tier: shared
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: sandbox
+        omos.io/trust-tier: shared
+        omos.io/sandbox-profile: omos-worker-shared
+    spec:
+      priorityClassName: omos-sandbox-workload
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: worker
+          image: ghcr.io/mikeajijola/omos-sandbox-worker:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - /bin/sh
+            - -c
+            - "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
+          env:
+            - name: OMOS_TRUST_TIER
+              value: "shared"
+            - name: OMOS_NETPOL_GATE
+              value: "1"
+            - name: OMOS_MAX_ACTOR_STEPS
+              value: "0"
+            - name: OMOS_MAX_AGENT_STEPS
+              value: "0"
+            - name: OMOS_WORKSPACE
+              value: "/workspace"
+            - name: HOME
+              value: "/workspace/home"
+            - name: OMOS_GATEWAY_URL
+              value: "http://gateway.omos-system.svc.cluster.local:3220"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "2000m"
+              memory: "2Gi"
+          volumeMounts:
+            # Ephemeral shared workspace; zero personal Fossil, Neo, or Vault access.
+            - name: shared-workspace
+              mountPath: /workspace
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: shared-workspace
+          emptyDir:
+            sizeLimit: 2Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-worker-shared-pool
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: sandbox-pool
+    omos.io/trust-tier: shared
+spec:
+  replicas: 2
+  sandboxTemplateRef:
+    name: omos-worker-shared
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxTemplate
+metadata:
+  name: omos-reader-untrusted
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: sandbox
+    omos.io/trust-tier: untrusted
+spec:
+  podTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/part-of: omos
+        app.kubernetes.io/component: sandbox
+        omos.io/trust-tier: untrusted
+        omos.io/sandbox-profile: omos-reader-untrusted
+    spec:
+      priorityClassName: omos-sandbox-workload
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: reader
+          image: ghcr.io/mikeajijola/omos-sandbox-worker:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - /bin/sh
+            - -c
+            - "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
+          env:
+            - name: OMOS_TRUST_TIER
+              value: "untrusted"
+            - name: OMOS_NETPOL_GATE
+              value: "1"
+            - name: OMOS_READER_ONLY
+              value: "1"
+            - name: OMOS_MAX_ACTOR_STEPS
+              value: "0"
+            - name: OMOS_MAX_AGENT_STEPS
+              value: "0"
+            - name: HOME
+              value: "/tmp"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          volumeMounts:
+            # Read-only rootfs, empty /tmp only, zero PVCs.
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi
+---
+apiVersion: extensions.agents.x-k8s.io/v1alpha1
+kind: SandboxWarmPool
+metadata:
+  name: omos-reader-untrusted-pool
+  namespace: omos-sandboxes
+  labels:
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: sandbox-pool
+    omos.io/trust-tier: untrusted
+spec:
+  replicas: 2
+  sandboxTemplateRef:
+    name: omos-reader-untrusted

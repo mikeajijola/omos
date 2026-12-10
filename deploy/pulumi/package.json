@@ -1,0 +1,67 @@
+{
+  "name": "@omniseed/pulumi",
+  "version": "1.0.0",
+  "description": "Platform-agnostic Pulumi TypeScript ComponentResource SDK for deploying OmniSeedOS Fleets across GCP, Hetzner Cloud, or any Kubernetes cluster.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./src/index.ts"
+    },
+    "./gcp": {
+      "types": "./dist/gcp.d.ts",
+      "import": "./dist/gcp.js",
+      "default": "./src/gcp.ts"
+    },
+    "./hetzner": {
+      "types": "./dist/hetzner.d.ts",
+      "import": "./dist/hetzner.js",
+      "default": "./src/hetzner.ts"
+    },
+    "./k8s": {
+      "types": "./dist/k8s.d.ts",
+      "import": "./dist/k8s.js",
+      "default": "./src/k8s.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --test test/*.test.mjs"
+  },
+  "peerDependencies": {
+    "@pulumi/gcp": ">=7.0.0",
+    "@pulumi/hcloud": ">=1.18.0",
+    "@pulumi/kubernetes": ">=4.0.0",
+    "@pulumi/pulumi": ">=3.100.0"
+  },
+  "peerDependenciesMeta": {
+    "@pulumi/gcp": {
+      "optional": true
+    },
+    "@pulumi/hcloud": {
+      "optional": true
+    },
+    "@pulumi/kubernetes": {
+      "optional": true
+    },
+    "@pulumi/pulumi": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "typescript": ">=5.7.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "license": "MIT"
+}

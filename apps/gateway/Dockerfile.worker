@@ -1,0 +1,87 @@
+# syntax=docker/dockerfile:1
+# Lean, hardened, non-root omos-sandbox-worker image for Kubernetes gVisor
+# WarmPool / SandboxTemplate agent execution pods.
+#
+# Intentionally excludes:
+#   - omos-ui web assets and gateway HTTP server code
+#   - OpenHands Agent Canvas
+#   - Playwright / Chromium / BrowserOS Neo
+#   - Vault secrets, private keys, and host credentials
+
+FROM node:22-bookworm-slim
+
+# Minimal runtime tools required by omos workers:
+# - libsqlite3-0 / sqlite3: required by fx native host and Fossil inspection
+# - python3 / jq / git / curl / ripgrep: standard coding and inspection tools
+# - ca-certificates: TLS verification for outbound HTTPS and LLM APIs
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libsqlite3-0 \
+    sqlite3 \
+    python3 \
+    jq \
+    ca-certificates \
+    git \
+    curl \
+    ripgrep \
+  && rm -rf /var/lib/apt/lists/*
+
+# Create non-root user omos (uid=1000, gid=1000).
+# node:22-bookworm-slim ships with uid/gid 1000 assigned to user "node", so
+# rename uid/gid 1000 in place when present to guarantee deterministic 1000:1000.
+RUN if getent group 1000 >/dev/null 2>&1; then \
+      EXISTING_GROUP="$(getent group 1000 | cut -d: -f1)"; \
+      [ "$EXISTING_GROUP" = "omos" ] || groupmod -n omos "$EXISTING_GROUP"; \
+    else \
+      groupadd --gid 1000 omos; \
+    fi \
+  && if getent passwd 1000 >/dev/null 2>&1; then \
+      EXISTING_USER="$(getent passwd 1000 | cut -d: -f1)"; \
+      [ "$EXISTING_USER" = "omos" ] || usermod -l omos -d /home/omos -s /bin/bash "$EXISTING_USER"; \
+    else \
+      useradd --uid 1000 --gid 1000 --home-dir /home/omos --shell /bin/bash omos; \
+    fi \
+  && rm -rf /home/node \
+  && mkdir -p \
+      /home/omos/.fx \
+      /home/omos/.local/bin \
+      /home/omos/.agents/skills \
+      /workspace \
+  && chown -R 1000:1000 /home/omos /workspace
+
+# Copy only the native omos worker runtime, static Fossil binary, bundled skills,
+# workspace binding template, and NetworkPolicy boot-gate entrypoint.
+# No UI bundle, no gateway source, no secrets.
+COPY fx /opt/fx
+COPY fossil /usr/local/bin/fossil
+COPY skills/ /opt/skills/
+COPY omos-workspace.json /opt/omos-workspace.json
+COPY scripts/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh
+
+RUN chmod 0755 /opt/fx /usr/local/bin/fossil /usr/local/bin/worker-entrypoint.sh \
+  && chmod -R a+rX /opt/skills \
+  && chmod 0644 /opt/omos-workspace.json \
+  && ln -sf /opt/fx /usr/local/bin/omos
+
+# Unbounded internal actor/agent steps: contracts govern progress and stalls,
+# while token/spend budgets are enforced externally at the gateway/provider layer.
+ENV NODE_ENV=production \
+    FX_SOUND=0 \
+    FX_AUTO_UPGRADE=0 \
+    FX_DISABLE_KEYCHAIN=1 \
+    OMOS_MAX_ACTOR_STEPS=0 \
+    OMOS_MAX_AGENT_STEPS=0 \
+    HOME=/home/omos \
+    PATH="/home/omos/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+USER 1000:1000
+WORKDIR /workspace
+
+# Default entrypoint launches the native omos host in stdio mode for direct
+# pipe/exec attachment by the Control Plane Sandbox Dispatcher.
+#
+# For Kubernetes WarmPool SandboxTemplates that pre-boot standby gVisor pods
+# before a SandboxClaim arrives, override the container command with a lightweight
+# signal-aware standby loop and invoke `/opt/fx ui-host --stdio` on claim:
+#   command: ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"]
+ENTRYPOINT ["/usr/local/bin/worker-entrypoint.sh"]
+CMD ["/opt/fx", "ui-host", "--stdio"]

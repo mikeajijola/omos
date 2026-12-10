@@ -1,0 +1,227 @@
+services:
+  neo:
+    image: ghcr.io/browseros-ai/neo:latest
+    container_name: neo
+    restart: unless-stopped
+    shm_size: 1g
+    environment:
+      BROWSERCLAW_HOSTED_MODE: "0"
+    volumes:
+      - ${DATA_DIR:-./data}/neo:/data
+      - ${DATA_DIR:-./data}/workspace:/data/workspace
+    networks:
+      - sandbox-net
+
+  gateway:
+    build:
+      context: ../../apps/gateway
+      dockerfile: Dockerfile.gateway
+    container_name: gateway
+    restart: unless-stopped
+    depends_on:
+      - neo
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      NODE_OPTIONS: "${NODE_OPTIONS:---max-old-space-size=4096}"
+      OMOS_GATEWAY_TOKEN: ${OMOS_GATEWAY_TOKEN}
+      OMOS_GATEWAY_PUBLIC_ORIGIN: https://${PUBLIC_HOST}
+      OMOS_UI_PUBLIC_ORIGIN: https://${PUBLIC_HOST}
+      OMOS_ADMIN_HOST: ${ADMIN_HOST:-admin.${PUBLIC_HOST}}
+      OMOS_BROWSER_VIEWER_ORIGIN: http://neo:6080
+      OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE: "${OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE:-}"
+      OMOS_PROVIDER: "${OMOS_PROVIDER:-}"
+      OMOS_MODEL: "${OMOS_MODEL:-}"
+      OMOS_REVIEW_MODEL: "${OMOS_REVIEW_MODEL:-}"
+      OMOS_WORKSPACE: /data/workspace
+      OMOS_COORDINATOR: "0"
+      OMOS_CONTRACT_REVIEW: "${OMOS_CONTRACT_REVIEW:-1}"
+      FX_CONTRACT_REVIEW: "${FX_CONTRACT_REVIEW:-1}"
+      OMOS_PERMISSION_MODE: ${OMOS_PERMISSION_MODE:-auto}
+      FX_PERMISSION_MODE: ${FX_PERMISSION_MODE:-auto}
+      OMOS_CLASSIFIER_URL: "${OMOS_CLASSIFIER_URL:-http://host.docker.internal:11435}"
+      OMOS_CLASSIFIER_MODEL: "${OMOS_CLASSIFIER_MODEL:-winnow:e4b}"
+      OMOS_CONTRACT_SELECT: "${OMOS_CONTRACT_SELECT:-ollaya}"
+      OMOS_TOOL_SELECT: "${OMOS_TOOL_SELECT:-1}"
+      OMOS_MAX_BRANCH_RUNNERS: "${OMOS_MAX_BRANCH_RUNNERS:-4}"
+      OMOS_MAX_ACTOR_STEPS: "${OMOS_MAX_ACTOR_STEPS:-0}"
+      OMOS_MAX_AGENT_STEPS: "${OMOS_MAX_AGENT_STEPS:-0}"
+      OMOS_TRUNK_MAX_TURNS: "${OMOS_TRUNK_MAX_TURNS:-25}"
+      OMOS_TRUNK_MAX_TOOLS: "${OMOS_TRUNK_MAX_TOOLS:-15}"
+      OMOS_SHOW_TOOL_TRACES: "${OMOS_SHOW_TOOL_TRACES:-0}"
+      HOME: /data/omos-home
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GOOGLE_GENERATIVE_AI_API_KEY: ${GOOGLE_GENERATIVE_AI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-${GOOGLE_GENERATIVE_AI_API_KEY:-}}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      VAULT_BROKER_URL: http://vault-broker:3230
+      VAULT_BROKER_TOKEN: ${VAULT_BROKER_TOKEN:-}
+      ANDROID_BRIDGE_URL: http://android-bridge:3240
+      ANDROID_BRIDGE_TOKEN: ${ANDROID_BRIDGE_TOKEN:-}
+      TELEGRAM_BOT_USERNAME: "${TELEGRAM_BOT_USERNAME:-}"
+      WHATSAPP_BUSINESS_NUMBER: "${WHATSAPP_BUSINESS_NUMBER:-}"
+      OMOS_ASSISTANT_NAME: "${OMOS_ASSISTANT_NAME:-OmniSeed}"
+      AUTH_REVOKE_WEBHOOK_URL: "${AUTH_REVOKE_WEBHOOK_URL:-http://telegram-bot:8090/internal/actor-revoked}"
+    volumes:
+      - ${DATA_DIR:-./data}/omos-home:/data/omos-home
+      - ${DATA_DIR:-./data}/workspace:/data/workspace
+      - ${DATA_DIR:-./data}/neo/tool-output:/data/tool-output
+      - ${DATA_DIR:-./data}/neo/downloads:/data/downloads
+    networks:
+      - sandbox-net
+
+  vault-broker:
+    build:
+      context: ../../apps/vault-broker
+    container_name: vault-broker
+    restart: unless-stopped
+    depends_on:
+      - neo
+    environment:
+      VAULT_BACKEND: ${VAULT_BACKEND:-local-envelope}
+      VAULT_DATA_DIR: /data/vault
+      VAULT_MASTER_KEY: ${VAULT_MASTER_KEY}
+      VAULT_BROKER_TOKEN: ${VAULT_BROKER_TOKEN}
+      VAULT_SMS_WEBHOOK_SECRET: ${VAULT_SMS_WEBHOOK_SECRET:-}
+      VAULT_PUBLIC_ORIGIN: https://${PUBLIC_HOST}
+      VAULT_NOTIFY_URL: http://telegram-bot:8090/internal/vault-event
+      NEO_MCP_URL: http://neo:9010/mcp
+      ANDROID_BRIDGE_URL: http://android-bridge:3240
+      ANDROID_BRIDGE_TOKEN: ${ANDROID_BRIDGE_TOKEN:-}
+    volumes:
+      - ${DATA_DIR:-./data}/vault:/data/vault
+    networks:
+      - sandbox-net
+
+  android:
+    image: redroid/redroid:14.0.0_64only-latest
+    container_name: android
+    restart: unless-stopped
+    privileged: true
+    shm_size: 1g
+    command:
+      - androidboot.use_memfd=1
+      - androidboot.redroid_gpu_mode=guest
+      - androidboot.redroid_width=720
+      - androidboot.redroid_height=1280
+      - androidboot.redroid_dpi=320
+      - ro.lmk.use_psi=false
+    volumes:
+      - ${DATA_DIR:-./data}/android:/data
+    networks:
+      - sandbox-net
+
+  android-bridge:
+    build:
+      context: ../../apps/android-phone
+    container_name: android-bridge
+    restart: unless-stopped
+    depends_on:
+      - android
+    environment:
+      ANDROID_ADB_HOST: android
+      ANDROID_ADB_PORT: "5555"
+      ANDROID_BRIDGE_TOKEN: ${ANDROID_BRIDGE_TOKEN}
+      ANDROID_BRIDGE_PORT: "3240"
+    networks:
+      - sandbox-net
+
+  telegram-bot:
+    build:
+      context: ../../apps/telegram-bot
+    container_name: telegram-bot
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
+      TELEGRAM_ALLOWED_USER_ID: ${TELEGRAM_ALLOWED_USER_ID:-}
+      OMOS_FLEET_MULTI_ACTOR: "${OMOS_FLEET_MULTI_ACTOR:-0}"
+      OMOS_ACTOR_VERIFY_CACHE_MS: "${OMOS_ACTOR_VERIFY_CACHE_MS:-0}"
+      PUBLIC_HOST: ${PUBLIC_HOST:-}
+      ADMIN_HOST: ${ADMIN_HOST:-admin.${PUBLIC_HOST}}
+      OMOS_GATEWAY_URL: http://gateway:3220
+      OMOS_GATEWAY_TOKEN: ${OMOS_GATEWAY_TOKEN}
+      VAULT_BROKER_URL: http://vault-broker:3230
+      VAULT_BROKER_TOKEN: ${VAULT_BROKER_TOKEN:-}
+      ANDROID_BRIDGE_URL: http://android-bridge:3240
+      ANDROID_BRIDGE_TOKEN: ${ANDROID_BRIDGE_TOKEN:-}
+      OPENCODE_PASSWORD: ${OPENCODE_PASSWORD}
+      OPENCODE_PUBLIC_URL: https://${PUBLIC_HOST}
+      NEO_PUBLIC_URL: https://${PUBLIC_HOST}/neo/
+      OPENCODE_DEFAULT_DIR: /data/workspace
+      STATE_DIR: /data/telegram-bot
+      TELEGRAM_SHOW_TOOL_TRACES: "${TELEGRAM_SHOW_TOOL_TRACES:-0}"
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      GOOGLE_GENERATIVE_AI_API_KEY: ${GOOGLE_GENERATIVE_AI_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-${GOOGLE_GENERATIVE_AI_API_KEY:-}}
+    volumes:
+      - ${DATA_DIR:-./data}/telegram-bot:/data/telegram-bot
+      - ${DATA_DIR:-./data}/workspace:/data/workspace
+      - ${DATA_DIR:-./data}/neo/tool-output:/data/tool-output
+      - ${DATA_DIR:-./data}/neo/downloads:/data/downloads
+    networks:
+      - sandbox-net
+
+  whatsapp-bot:
+    build:
+      context: ../../apps/whatsapp-bot
+    container_name: whatsapp-bot
+    restart: unless-stopped
+    depends_on:
+      - gateway
+    environment:
+      WHATSAPP_BOT_PORT: "3250"
+      WHATSAPP_ENABLED: "${WHATSAPP_ENABLED:-0}"
+      WHATSAPP_PROVIDER: "${WHATSAPP_PROVIDER:-auto}"
+      OMOS_GATEWAY_URL: http://gateway:3220
+      OMOS_GATEWAY_TOKEN: ${OMOS_GATEWAY_TOKEN}
+      PUBLIC_HOST: ${PUBLIC_HOST:-}
+      WHATSAPP_VERIFY_TOKEN: "${WHATSAPP_VERIFY_TOKEN:-}"
+      WHATSAPP_APP_SECRET: "${WHATSAPP_APP_SECRET:-}"
+      WHATSAPP_ACCESS_TOKEN: "${WHATSAPP_ACCESS_TOKEN:-}"
+      WHATSAPP_PHONE_NUMBER_ID: "${WHATSAPP_PHONE_NUMBER_ID:-}"
+      WHATSAPP_GRAPH_VERSION: "${WHATSAPP_GRAPH_VERSION:-v21.0}"
+      WHATSAPP_BUSINESS_NUMBER: "${WHATSAPP_BUSINESS_NUMBER:-}"
+      TWILIO_ACCOUNT_SID: "${TWILIO_ACCOUNT_SID:-}"
+      TWILIO_AUTH_TOKEN: "${TWILIO_AUTH_TOKEN:-}"
+      TWILIO_WHATSAPP_FROM: "${TWILIO_WHATSAPP_FROM:-}"
+      TWILIO_WEBHOOK_URL: "${TWILIO_WEBHOOK_URL:-}"
+      VONAGE_API_KEY: "${VONAGE_API_KEY:-}"
+      VONAGE_API_SECRET: "${VONAGE_API_SECRET:-}"
+      VONAGE_APPLICATION_ID: "${VONAGE_APPLICATION_ID:-}"
+      VONAGE_PRIVATE_KEY: "${VONAGE_PRIVATE_KEY:-}"
+      VONAGE_SIGNATURE_SECRET: "${VONAGE_SIGNATURE_SECRET:-}"
+      VONAGE_WHATSAPP_NUMBER: "${VONAGE_WHATSAPP_NUMBER:-}"
+      VONAGE_SANDBOX: "${VONAGE_SANDBOX:-0}"
+    networks:
+      - sandbox-net
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: caddy
+    restart: unless-stopped
+    depends_on:
+      - gateway
+      - neo
+      - telegram-bot
+      - whatsapp-bot
+      - vault-broker
+      - android-bridge
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      PUBLIC_HOST: ${PUBLIC_HOST}
+      ADMIN_HOST: ${ADMIN_HOST:-admin.${PUBLIC_HOST}}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ${DATA_DIR:-./data}/caddy-data:/data
+      - ${DATA_DIR:-./data}/caddy-config:/config
+    networks:
+      - sandbox-net
+
+networks:
+  sandbox-net:
+    driver: bridge
