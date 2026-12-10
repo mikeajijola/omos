@@ -38,6 +38,7 @@ AGENT_SANDBOX_VERSION="${AGENT_SANDBOX_VERSION:-v0.2.1}"
 AGENT_SANDBOX_BASE="https://github.com/kubernetes-sigs/agent-sandbox/releases/download/${AGENT_SANDBOX_VERSION}"
 AGENT_SANDBOX_CORE_URL="${AGENT_SANDBOX_CORE_URL:-${AGENT_SANDBOX_BASE}/manifest.yaml}"
 AGENT_SANDBOX_EXTENSIONS_URL="${AGENT_SANDBOX_EXTENSIONS_URL:-${AGENT_SANDBOX_BASE}/extensions.yaml}"
+SKIP_OMOS_NAMESPACES="${SKIP_OMOS_NAMESPACES:-0}"
 
 log() {
   printf '\n[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"
@@ -229,23 +230,27 @@ install_agent_sandbox() {
 # 5. Create namespaces & print secret creation + Kustomize apply commands
 # ------------------------------------------------------------------------------
 setup_namespaces_and_summary() {
-  log "Step 5/5: Creating omos-system and omos-sandboxes namespaces..."
+  if [[ "$SKIP_OMOS_NAMESPACES" == "1" ]]; then
+    log "Step 5/5: Skipping omos-system / omos-sandboxes namespace creation (SKIP_OMOS_NAMESPACES=1; managed by Terraform/Pulumi)."
+  else
+    log "Step 5/5: Creating omos-system and omos-sandboxes namespaces..."
 
-  k3s kubectl create namespace omos-system --dry-run=client -o yaml | k3s kubectl apply -f -
-  k3s kubectl label namespace omos-system \
-    app.kubernetes.io/part-of=omos \
-    omos.io/plane=control-plane \
-    pod-security.kubernetes.io/enforce=privileged \
-    --overwrite
+    k3s kubectl create namespace omos-system --dry-run=client -o yaml | k3s kubectl apply -f -
+    k3s kubectl label namespace omos-system \
+      app.kubernetes.io/part-of=omos \
+      omos.io/plane=control-plane \
+      pod-security.kubernetes.io/enforce=privileged \
+      --overwrite
 
-  k3s kubectl create namespace omos-sandboxes --dry-run=client -o yaml | k3s kubectl apply -f -
-  k3s kubectl label namespace omos-sandboxes \
-    app.kubernetes.io/part-of=omos \
-    omos.io/plane=sandbox \
-    pod-security.kubernetes.io/enforce=restricted \
-    pod-security.kubernetes.io/audit=restricted \
-    pod-security.kubernetes.io/warn=restricted \
-    --overwrite
+    k3s kubectl create namespace omos-sandboxes --dry-run=client -o yaml | k3s kubectl apply -f -
+    k3s kubectl label namespace omos-sandboxes \
+      app.kubernetes.io/part-of=omos \
+      omos.io/plane=sandbox \
+      pod-security.kubernetes.io/enforce=restricted \
+      pod-security.kubernetes.io/audit=restricted \
+      pod-security.kubernetes.io/warn=restricted \
+      --overwrite
+  fi
 
   cat <<'EOF'
 

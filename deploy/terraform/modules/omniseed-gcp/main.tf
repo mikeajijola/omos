@@ -16,12 +16,15 @@ locals {
     support_email    = trimspace(var.branding.support_email)
   }
 
-  channels_public_host = trimspace(var.channels.public_host)
+  default_public_host  = "${google_compute_address.control_plane.address}.sslip.io"
+  default_admin_host   = "admin.${google_compute_address.control_plane.address}.sslip.io"
+  channels_public_host = trimspace(var.channels.public_host) != "" ? trimspace(var.channels.public_host) : local.default_public_host
+  resolved_admin_host  = "admin.${local.channels_public_host}"
   channels_wa_provider = var.channels.whatsapp.provider
   channels_wa_webhook_url = (
     trimspace(var.channels.whatsapp.webhook_url) != ""
     ? trimspace(var.channels.whatsapp.webhook_url)
-    : (local.channels_public_host != "" ? "https://${local.channels_public_host}/webhook/whatsapp/${local.channels_wa_provider}" : "")
+    : "https://${local.channels_public_host}/webhook/whatsapp/${local.channels_wa_provider}"
   )
 
   channels = {
@@ -61,13 +64,38 @@ locals {
   k3s_bootstrap_script = file("${path.module}/../../../docker/scripts/k3s-bootstrap.sh")
   worker_cloud_init_sh = file("${path.module}/../../../k8s/autoscaler/worker-cloud-init.sh")
 
+  ssh_public_key_clean = trimspace(var.ssh_public_key)
+
+  control_plane_ssh_bootstrap_script = <<-SSH_BASH
+    install -d -m 0700 /root/.ssh
+    touch /root/.ssh/authorized_keys
+    chmod 0600 /root/.ssh/authorized_keys
+    grep -qxF '${replace(local.ssh_public_key_clean, "'", "'\\''")}' /root/.ssh/authorized_keys || printf '%s\n' '${replace(local.ssh_public_key_clean, "'", "'\\''")}' >> /root/.ssh/authorized_keys
+    install -d -m 0755 /etc/ssh/sshd_config.d
+    printf 'PermitRootLogin prohibit-password\n' > /etc/ssh/sshd_config.d/99-omos-root-key.conf
+    systemctl reload ssh || systemctl reload sshd || true
+  SSH_BASH
+
+  control_plane_ssh_bootstrap = local.ssh_public_key_clean != "" ? local.control_plane_ssh_bootstrap_script : ""
+
+  control_plane_metadata = local.ssh_public_key_clean != "" ? {
+    enable-oslogin = "FALSE"
+    ssh-keys       = "ubuntu:${local.ssh_public_key_clean}\nroot:${local.ssh_public_key_clean}"
+    } : {
+    enable-oslogin = "TRUE"
+  }
+
   control_plane_startup = <<-BASH
     #!/usr/bin/env bash
     set -euo pipefail
 
+    ${local.control_plane_ssh_bootstrap}
+
     export K3S_TOKEN="${random_password.k3s_token.result}"
     export K3S_VERSION="${var.k3s_version}"
     export GVISOR_RELEASE="${var.gvisor_release}"
+    export AGENT_SANDBOX_VERSION="${var.agent_sandbox_version}"
+    export SKIP_OMOS_NAMESPACES="1"
     export INSTALL_K3S_EXEC="--write-kubeconfig-mode 644 --disable traefik --tls-san ${google_compute_address.control_plane.address} --node-label node-role.kubernetes.io/control-plane=true --node-label omos.io/plane=control-plane"
 
     cat > /usr/local/sbin/omos-k3s-bootstrap.sh <<'BOOTSTRAP_EOF'
@@ -177,20 +205,41 @@ resource "google_compute_firewall" "internal_cluster" {
   project     = var.project_id
   name        = "${var.name_prefix}-allow-internal-cluster"
   network     = var.network
-  description = "Allow internal k3s API, Flannel VXLAN, WireGuard, and kubelet traffic strictly between cluster nodes."
+  description = "Allow internal k3s API, Flannel VXLAN, WireGuard, kubelet, and pod-to-pod mesh traffic strictly between cluster nodes."
 
   allow {
     protocol = "tcp"
-    ports    = ["6443", "10250", "2379-2380"]
+    ports    = ["0-65535"]
   }
 
   allow {
     protocol = "udp"
-    ports    = ["8472", "51820-51821"]
+    ports    = ["0-65535"]
+  }
+
+  allow {
+    protocol = "icmp"
   }
 
   source_tags = [local.cp_tag, local.worker_tag]
   target_tags = [local.cp_tag, local.worker_tag]
+}
+
+resource "google_compute_firewall" "optional_k8s_api" {
+  count = length(var.k8s_api_allowed_cidrs) > 0 ? 1 : 0
+
+  project     = var.project_id
+  name        = "${var.name_prefix}-allow-k8s-api"
+  network     = var.network
+  description = "Allow restricted operator Kubernetes API (TCP 6443) access to the Control Plane from configured CIDR ranges."
+
+  allow {
+    protocol = "tcp"
+    ports    = ["6443"]
+  }
+
+  source_ranges = var.k8s_api_allowed_cidrs
+  target_tags   = [local.cp_tag]
 }
 
 resource "google_compute_firewall" "optional_ssh" {
@@ -257,9 +306,7 @@ resource "google_compute_instance" "control_plane" {
     enable_integrity_monitoring = true
   }
 
-  metadata = {
-    enable-oslogin = "TRUE"
-  }
+  metadata = local.control_plane_metadata
 
   metadata_startup_script = local.control_plane_startup
 }

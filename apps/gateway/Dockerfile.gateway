@@ -1,7 +1,9 @@
 FROM node:22-bookworm-slim
 
+ARG FOSSIL_VERSION=2.28
+
 # fx (the omos native host) links libsqlite3; fossil (2.28) is statically
-# linked but is required in PATH for workspace bootstrap. git/ripgrep are
+# linked and required in PATH for workspace bootstrap. git/ripgrep are
 # used by the agent for coding tasks inside the mounted workspace.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libsqlite3-0 \
@@ -13,6 +15,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     curl \
     ripgrep \
+  && ARCH="$(dpkg --print-architecture)" \
+  && if [ "$ARCH" = "amd64" ]; then \
+       curl -fsSL "https://fossil-scm.org/home/uv/fossil-linux-x64-${FOSSIL_VERSION}.tar.gz" \
+         | tar -xz -C /usr/local/bin fossil; \
+     else \
+       apt-get install -y --no-install-recommends fossil \
+         && ln -sf "$(command -v fossil)" /usr/local/bin/fossil; \
+     fi \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/gateway
@@ -28,7 +38,6 @@ COPY template/ ./template/
 COPY scripts/ ./scripts/
 COPY skills/ /opt/skills/
 COPY fx /opt/fx
-COPY fossil /usr/local/bin/fossil
 COPY omos-workspace.json /opt/omos-workspace.json
 COPY mcp.json /opt/mcp.json
 COPY neo-mcp-proxy.mjs /usr/local/bin/neo-mcp-proxy.mjs

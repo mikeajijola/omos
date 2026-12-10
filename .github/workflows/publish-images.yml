@@ -1,0 +1,156 @@
+name: Publish Container Images
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "apps/**"
+      - ".github/workflows/publish-images.yml"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-fx:
+    name: Build fx (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.0"
+
+      - name: Build fx binary
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux
+          chmod 0755 zig-out/bin/fx
+          ./zig-out/bin/fx --version
+
+      - name: Upload fx binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: zig-out/bin/fx
+          retention-days: 1
+
+  publish-standalone:
+    name: Publish ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: omos-telegram-bot
+            context: apps/telegram-bot
+            dockerfile: apps/telegram-bot/Dockerfile
+          - image: omos-whatsapp-bot
+            context: apps/whatsapp-bot
+            dockerfile: apps/whatsapp-bot/Dockerfile
+          - image: omos-vault-broker
+            context: apps/vault-broker
+            dockerfile: apps/vault-broker/Dockerfile
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase registry owner and short SHA
+        id: meta
+        run: |
+          echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.image }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:sha-${{ steps.meta.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+
+  publish-gateway-images:
+    name: Publish ${{ matrix.image }}
+    needs: [build-fx]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: omos-gateway
+            context: apps/gateway
+            dockerfile: apps/gateway/Dockerfile.gateway
+          - image: omos-sandbox-worker
+            context: apps/gateway
+            dockerfile: apps/gateway/Dockerfile.worker
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download fx binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: fx-linux-x86_64
+          path: apps/gateway
+
+      - name: Verify staged fx binary
+        run: |
+          chmod 0755 apps/gateway/fx
+          ls -lh apps/gateway/fx
+
+      - name: Compute lowercase registry owner and short SHA
+        id: meta
+        run: |
+          echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.image }}
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:latest
+            ghcr.io/${{ steps.meta.outputs.owner }}/${{ matrix.image }}:sha-${{ steps.meta.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max

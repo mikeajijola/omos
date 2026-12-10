@@ -56,6 +56,7 @@ locals {
     export K3S_TOKEN="${random_password.k3s_token.result}"
     export K3S_VERSION="${var.k3s_version}"
     export GVISOR_RELEASE="${var.gvisor_release}"
+    export SKIP_OMOS_NAMESPACES="1"
     export INSTALL_K3S_EXEC="--write-kubeconfig-mode 644 --disable traefik --advertise-address ${var.control_plane_private_ip} --node-ip ${var.control_plane_private_ip} --node-label node-role.kubernetes.io/control-plane=true --node-label omos.io/plane=control-plane"
 
     cat > /usr/local/sbin/omos-k3s-bootstrap.sh <<'BOOTSTRAP_EOF'

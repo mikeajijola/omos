@@ -150,9 +150,9 @@ variable "litestream_retention_days" {
 }
 
 variable "k3s_version" {
-  description = "Optional pinned k3s release version (e.g. v1.31.4+k3s1); empty uses latest stable."
+  description = "Pinned k3s release version (e.g. v1.37.3+k3s1); empty uses latest stable."
   type        = string
-  default     = ""
+  default     = "v1.37.3+k3s1"
 }
 
 variable "gvisor_release" {
@@ -161,8 +161,26 @@ variable "gvisor_release" {
   default     = "latest"
 }
 
+variable "agent_sandbox_version" {
+  description = "kubernetes-sigs/agent-sandbox CRD & controller release version."
+  type        = string
+  default     = "v0.2.1"
+}
+
+variable "ssh_public_key" {
+  description = "Optional SSH public key installed on the Control Plane VM (enables direct root/ubuntu SSH key login when non-empty; empty keeps GCP OS Login enabled)."
+  type        = string
+  default     = ""
+}
+
 variable "ssh_allowed_cidrs" {
   description = "Optional CIDR blocks allowed to SSH (TCP 22) to cluster nodes. Empty disables public SSH."
+  type        = list(string)
+  default     = []
+}
+
+variable "k8s_api_allowed_cidrs" {
+  description = "Optional CIDR blocks allowed to reach the k3s Kubernetes API (TCP 6443) directly on the Control Plane. Empty requires an SSH tunnel over port 22."
   type        = list(string)
   default     = []
 }

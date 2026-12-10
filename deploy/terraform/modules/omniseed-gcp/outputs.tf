@@ -3,6 +3,26 @@ output "control_plane_ip" {
   value       = google_compute_address.control_plane.address
 }
 
+output "default_public_host" {
+  description = "Zero-DNS sslip.io HTTPS hostname automatically derived from the static external IP (<ip>.sslip.io)."
+  value       = local.default_public_host
+}
+
+output "default_admin_host" {
+  description = "Zero-DNS sslip.io Fleet Admin HTTPS hostname automatically derived from the static external IP (admin.<ip>.sslip.io)."
+  value       = local.default_admin_host
+}
+
+output "resolved_public_host" {
+  description = "Resolved employee HTTPS hostname (var.channels.public_host when set, otherwise <control_plane_ip>.sslip.io)."
+  value       = local.channels_public_host
+}
+
+output "resolved_admin_host" {
+  description = "Resolved dedicated Fleet Admin HTTPS hostname (admin.<resolved_public_host>)."
+  value       = local.resolved_admin_host
+}
+
 output "control_plane_internal_ip" {
   description = "Internal VPC IPv4 address of the Control Plane VM."
   value       = google_compute_instance.control_plane.network_interface[0].network_ip

@@ -1,5 +1,5 @@
 locals {
-  admin_host = coalesce(var.admin_host, "admin.${var.public_host}")
+  admin_host = var.admin_host != null && trimspace(var.admin_host) != "" ? trimspace(var.admin_host) : "admin.${var.public_host}"
 
   branding = {
     company_name     = coalesce(trimspace(var.branding.company_name), "OmniSeed")
@@ -568,11 +568,11 @@ resource "kubernetes_secret_v1" "litestream" {
   }
   type = "Opaque"
   data = {
-    LITESTREAM_S3_BUCKET         = coalesce(var.litestream.bucket, "")
-    LITESTREAM_S3_ENDPOINT       = coalesce(var.litestream.endpoint, "")
-    LITESTREAM_S3_REGION         = coalesce(var.litestream.region, "us-east-1")
-    LITESTREAM_ACCESS_KEY_ID     = coalesce(var.litestream.access_key_id, "")
-    LITESTREAM_SECRET_ACCESS_KEY = coalesce(var.litestream.secret_access_key, "")
+    LITESTREAM_S3_BUCKET         = var.litestream.bucket != null ? var.litestream.bucket : ""
+    LITESTREAM_S3_ENDPOINT       = var.litestream.endpoint != null ? var.litestream.endpoint : ""
+    LITESTREAM_S3_REGION         = (var.litestream.region != null && var.litestream.region != "") ? var.litestream.region : "us-east-1"
+    LITESTREAM_ACCESS_KEY_ID     = var.litestream.access_key_id != null ? var.litestream.access_key_id : ""
+    LITESTREAM_SECRET_ACCESS_KEY = var.litestream.secret_access_key != null ? var.litestream.secret_access_key : ""
   }
 }
 
@@ -868,7 +868,7 @@ resource "kubernetes_stateful_set_v1" "gateway" {
         container {
           name              = "gateway"
           image             = var.images.gateway
-          image_pull_policy = "IfNotPresent"
+          image_pull_policy = var.image_pull_policy
 
           port {
             name           = "http"
@@ -1479,7 +1479,7 @@ resource "kubernetes_deployment_v1" "telegram_bot" {
         container {
           name              = "telegram-bot"
           image             = var.images.telegram_bot
-          image_pull_policy = "IfNotPresent"
+          image_pull_policy = var.image_pull_policy
 
           port {
             name           = "http"
@@ -1715,7 +1715,7 @@ resource "kubernetes_deployment_v1" "whatsapp_bot" {
         container {
           name              = "whatsapp-bot"
           image             = var.images.whatsapp_bot
-          image_pull_policy = "IfNotPresent"
+          image_pull_policy = var.image_pull_policy
 
           port {
             name           = "http"
@@ -1874,7 +1874,7 @@ resource "kubernetes_stateful_set_v1" "vault_broker" {
         container {
           name              = "vault-broker"
           image             = var.images.vault_broker
-          image_pull_policy = "IfNotPresent"
+          image_pull_policy = var.image_pull_policy
 
           port {
             name           = "http"
@@ -2026,7 +2026,7 @@ resource "kubernetes_manifest" "sandbox_template" {
             {
               name            = each.value.container
               image           = var.images.sandbox_worker
-              imagePullPolicy = "IfNotPresent"
+              imagePullPolicy = var.image_pull_policy
               args            = ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"]
               env             = each.value.env
               securityContext = {
@@ -2076,6 +2076,12 @@ resource "kubernetes_manifest" "sandbox_template" {
       }
     }
   }
+
+  depends_on = [
+    kubernetes_namespace_v1.sandboxes,
+    kubernetes_priority_class_v1.sandbox_workload,
+    kubernetes_runtime_class_v1.gvisor,
+  ]
 }
 
 resource "kubernetes_manifest" "sandbox_warm_pool" {

@@ -10,10 +10,13 @@
 
 FROM node:22-bookworm-slim
 
+ARG FOSSIL_VERSION=2.28
+
 # Minimal runtime tools required by omos workers:
 # - libsqlite3-0 / sqlite3: required by fx native host and Fossil inspection
 # - python3 / jq / git / curl / ripgrep: standard coding and inspection tools
 # - ca-certificates: TLS verification for outbound HTTPS and LLM APIs
+# - fossil: static 2.28 binary on amd64 (apt fallback on non-amd64)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libsqlite3-0 \
     sqlite3 \
@@ -23,6 +26,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     curl \
     ripgrep \
+  && ARCH="$(dpkg --print-architecture)" \
+  && if [ "$ARCH" = "amd64" ]; then \
+       curl -fsSL "https://fossil-scm.org/home/uv/fossil-linux-x64-${FOSSIL_VERSION}.tar.gz" \
+         | tar -xz -C /usr/local/bin fossil; \
+     else \
+       apt-get install -y --no-install-recommends fossil \
+         && ln -sf "$(command -v fossil)" /usr/local/bin/fossil; \
+     fi \
   && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user omos (uid=1000, gid=1000).
@@ -48,11 +59,10 @@ RUN if getent group 1000 >/dev/null 2>&1; then \
       /workspace \
   && chown -R 1000:1000 /home/omos /workspace
 
-# Copy only the native omos worker runtime, static Fossil binary, bundled skills,
+# Copy only the native omos worker runtime, bundled skills,
 # workspace binding template, and NetworkPolicy boot-gate entrypoint.
 # No UI bundle, no gateway source, no secrets.
 COPY fx /opt/fx
-COPY fossil /usr/local/bin/fossil
 COPY skills/ /opt/skills/
 COPY omos-workspace.json /opt/omos-workspace.json
 COPY scripts/worker-entrypoint.sh /usr/local/bin/worker-entrypoint.sh

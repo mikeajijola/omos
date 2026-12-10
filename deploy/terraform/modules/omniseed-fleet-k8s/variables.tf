@@ -9,13 +9,13 @@ variable "public_host" {
 }
 
 variable "admin_host" {
-  description = "Dedicated Fleet Admin Console HTTPS hostname (defaults to admin.<public_host>). Enforces strict 3-origin cookie isolation."
+  description = "Dedicated Fleet Admin Console HTTPS hostname (defaults to admin.<public_host> when null or empty). Enforces strict 3-origin cookie isolation."
   type        = string
   default     = null
 
   validation {
-    condition     = var.admin_host == null ? true : (can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.admin_host)) && var.admin_host != var.public_host)
-    error_message = "admin_host must be a valid DNS hostname distinct from public_host."
+    condition     = var.admin_host == null || trimspace(var.admin_host) == "" ? true : (can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.admin_host)) && var.admin_host != var.public_host)
+    error_message = "admin_host must be empty, null, or a valid DNS hostname distinct from public_host."
   }
 }
 
@@ -395,6 +395,17 @@ variable "admin_allowed_cidrs" {
   description = "Optional list of IP/VPN CIDR ranges permitted to access admin_host (empty list allows all authenticated owner sessions)."
   type        = list(string)
   default     = []
+}
+
+variable "image_pull_policy" {
+  description = "Kubernetes imagePullPolicy for OmniSeedOS application containers ('IfNotPresent', 'Always', or 'Never')."
+  type        = string
+  default     = "IfNotPresent"
+
+  validation {
+    condition     = contains(["Always", "IfNotPresent", "Never"], var.image_pull_policy)
+    error_message = "image_pull_policy must be one of 'Always', 'IfNotPresent', or 'Never'."
+  }
 }
 
 variable "images" {
