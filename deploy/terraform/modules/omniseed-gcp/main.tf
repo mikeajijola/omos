@@ -96,7 +96,7 @@ locals {
     export GVISOR_RELEASE="${var.gvisor_release}"
     export AGENT_SANDBOX_VERSION="${var.agent_sandbox_version}"
     export SKIP_OMOS_NAMESPACES="1"
-    export INSTALL_K3S_EXEC="--write-kubeconfig-mode 644 --disable traefik --tls-san ${google_compute_address.control_plane.address} --node-label node-role.kubernetes.io/control-plane=true --node-label omos.io/plane=control-plane"
+    export INSTALL_K3S_EXEC="--write-kubeconfig-mode 644 --disable traefik --tls-san ${google_compute_address.control_plane.address} --node-label omos.io/plane=control-plane"
 
     cat > /usr/local/sbin/omos-k3s-bootstrap.sh <<'BOOTSTRAP_EOF'
     ${local.k3s_bootstrap_script}
