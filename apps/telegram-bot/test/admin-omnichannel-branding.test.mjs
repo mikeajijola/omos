@@ -943,3 +943,135 @@ test("5. One-tap /start pair_<CODE> pairs employee immediately and paired employ
     bot.invalidateBrandingCache();
   }
 });
+
+test("6. Paired Owner (in allowedUserIds AND bound to active fleet owner actor) resolves real actorId for /fleet, /brand, /checkin, and actor-scoped /web", async () => {
+  bot.setBotIdentity({ id: 555000, username: "northstar_bot" });
+  bot.clearFleetActorCacheForTests();
+  bot.invalidateBrandingCache();
+  process.env.OMOS_FLEET_MULTI_ACTOR = "1";
+
+  const tgCalls = [];
+  const adminCommandCalls = [];
+  const checkinCalls = [];
+  const inviteCalls = [];
+  const jsonResponse = (data, status = 200) =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = new URL(String(url));
+    if (u.origin === "https://api.telegram.org") {
+      const method = u.pathname.split("/").pop();
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      tgCalls.push({ method, body });
+      return jsonResponse({ ok: true, result: { message_id: tgCalls.length, text: body.text || "" } });
+    }
+    if (u.origin === "http://gateway.local:3220") {
+      if (u.pathname === `/api/host/actors/by-channel/telegram/${OWNER_ID}`) {
+        return jsonResponse({
+          found: true,
+          active: true,
+          actor: {
+            actorId: "founder-owner",
+            name: "Founder Owner",
+            role: "founder",
+            fleetRole: "owner",
+            trustTier: "private",
+            status: "active",
+          },
+        });
+      }
+      if (u.pathname === "/api/branding") {
+        return jsonResponse({
+          branding: { companyName: "Acme Legal", assistantName: "Acme Assistant", accentColor: "#023225" },
+        });
+      }
+      if (u.pathname === "/api/host/admin-command" && opts.method === "POST") {
+        const body = JSON.parse(opts.body);
+        adminCommandCalls.push(body);
+        return jsonResponse({ ok: true, text: `OK:${body.actorId}:${body.commandText}`, brandingChanged: false });
+      }
+      if (u.pathname === "/api/checkins" && opts.method === "POST") {
+        const body = JSON.parse(opts.body);
+        checkinCalls.push(body);
+        return jsonResponse({
+          ok: true,
+          checkin: { id: "chk-1", title: body.title, actorId: body.actorId, cadence: "once", nextRunAt: Date.now() + 3600000 },
+        });
+      }
+      if (u.pathname === "/api/host/actors/founder-owner/invite" && opts.method === "POST") {
+        inviteCalls.push(JSON.parse(opts.body));
+        return jsonResponse({
+          ok: true,
+          token: "owner-actor-invite-tok",
+          inviteUrl: "https://acme.example.com/auth/invite?token=owner-actor-invite-tok",
+        });
+      }
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  try {
+    await bot.handleUpdate({
+      update_id: 9301,
+      message: {
+        message_id: 201,
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, first_name: "Founder" },
+        text: "/fleet status",
+      },
+    });
+    await bot.handleUpdate({
+      update_id: 9302,
+      message: {
+        message_id: 202,
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, first_name: "Founder" },
+        text: "/brand",
+      },
+    });
+    await bot.handleUpdate({
+      update_id: 9303,
+      message: {
+        message_id: 203,
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, first_name: "Founder" },
+        text: "/checkin 3h Review partner brief",
+      },
+    });
+    await bot.handleUpdate({
+      update_id: 9304,
+      message: {
+        message_id: 204,
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, first_name: "Founder" },
+        text: "/web",
+      },
+    });
+
+    assert.equal(adminCommandCalls.length, 2);
+    assert.equal(adminCommandCalls[0].actorId, "founder-owner");
+    assert.equal(adminCommandCalls[0].commandText, "/fleet status");
+    assert.equal(adminCommandCalls[1].actorId, "founder-owner");
+    assert.equal(adminCommandCalls[1].commandText, "/brand");
+
+    assert.equal(checkinCalls.length, 1);
+    assert.equal(checkinCalls[0].actorId, "founder-owner");
+
+    assert.equal(inviteCalls.length, 1);
+    const webReply = tgCalls[tgCalls.length - 1];
+    assert.match(webReply.body.text, /Acme Legal Workspace/);
+    assert.match(webReply.body.text, /Founder Owner/);
+    assert.equal(
+      webReply.body.reply_markup.inline_keyboard[0][0].url,
+      "https://acme.example.com/auth/invite?token=owner-actor-invite-tok",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    bot.clearFleetActorCacheForTests();
+    bot.invalidateBrandingCache();
+  }
+});

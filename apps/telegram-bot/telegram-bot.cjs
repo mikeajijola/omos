@@ -8369,7 +8369,7 @@ async function handleUpdate(update) {
     const cqAllowedUser =
       state.allowedUserIds.length === 0 || cqIsOwner;
     const cqFleetActor =
-      !cqIsGroup && !cqIsOwner
+      !cqIsGroup && (!cqIsOwner || process.env.OMOS_FLEET_MULTI_ACTOR === "1")
         ? await resolveFleetActorForTelegramUser(userId)
         : null;
     const cqAllowedDmUser =
@@ -9310,6 +9310,9 @@ async function handleUpdate(update) {
     }
     if (state.allowedUserIds.includes(userId)) {
       turnTrust = { allowed: true, trustTier: "private" };
+      if (process.env.OMOS_FLEET_MULTI_ACTOR === "1") {
+        fleetActor = await resolveFleetActorForTelegramUser(userId);
+      }
     } else {
       fleetActor = await resolveFleetActorForTelegramUser(userId);
       if (fleetActor) {
@@ -9470,9 +9473,10 @@ async function handleUpdate(update) {
       (Boolean(imageAttachmentMeta) && /^\/(?:brand\s+logo|fleet\s+brand\s+logo)(?:\s|$)/i.test(text)))
   ) {
     const isOwner = state.allowedUserIds.includes(userId);
-    const verifiedActor = isOwner
-      ? fleetActor
-      : await resolveFleetActorForTelegramUser(userId, { forceRefresh: true });
+    const verifiedActor =
+      !isOwner || process.env.OMOS_FLEET_MULTI_ACTOR === "1"
+        ? await resolveFleetActorForTelegramUser(userId, { forceRefresh: true })
+        : fleetActor;
     if (!isTelegramFleetAdmin(userId, verifiedActor)) {
       await tgSendHtmlSafe({
         chat_id: chatId,
@@ -10198,7 +10202,11 @@ async function handleUpdate(update) {
 
   if (!imageAttachmentMeta && !audioAttachmentMeta && (text === "/web" || text.startsWith("/web "))) {
     const isOwner = state.allowedUserIds.includes(userId);
-    if (isOwner) {
+    const pairedOwnerActor =
+      isOwner && !isGroup && process.env.OMOS_FLEET_MULTI_ACTOR === "1"
+        ? await resolveFleetActorForTelegramUser(userId, { forceRefresh: true })
+        : null;
+    if (isOwner && !(pairedOwnerActor && pairedOwnerActor.status === "active")) {
       const signedUrl = getWebSignedUrl(userId);
       if (!signedUrl) {
         await tgSendHtmlSafe({
@@ -10233,10 +10241,13 @@ async function handleUpdate(update) {
       return;
     }
 
-    // Paired active fleet employee self-serve re-login (single-use 15m invite link)
-    const activeActor = await resolveFleetActorForTelegramUser(userId, {
-      forceRefresh: true,
-    });
+    // Paired active fleet employee (or paired fleet owner) self-serve re-login (single-use 15m invite link)
+    const activeActor =
+      pairedOwnerActor && pairedOwnerActor.status === "active"
+        ? pairedOwnerActor
+        : await resolveFleetActorForTelegramUser(userId, {
+            forceRefresh: true,
+          });
     if (!activeActor || activeActor.status !== "active") {
       await tgSendHtmlSafe({
         chat_id: chatId,
