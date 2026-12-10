@@ -72,6 +72,26 @@ function lockOwnerOnlyDir(dirPath) {
   } catch {}
 }
 
+function lockOwnerOnlyTree(rootDir) {
+  if (!rootDir || !fs.existsSync(rootDir)) return;
+  try {
+    const stat = fs.lstatSync(rootDir);
+    if (stat.isSymbolicLink()) return;
+    if (stat.isDirectory()) {
+      try {
+        fs.chmodSync(rootDir, 0o700);
+      } catch {}
+      for (const entry of fs.readdirSync(rootDir)) {
+        lockOwnerOnlyTree(path.join(rootDir, entry));
+      }
+    } else if (stat.isFile()) {
+      try {
+        fs.chmodSync(rootDir, 0o600);
+      } catch {}
+    }
+  } catch {}
+}
+
 function writeFileAtomicSync(filePath, text, mode = 0o600) {
   const dir = path.dirname(filePath);
   lockOwnerOnlyDir(dir);
@@ -456,6 +476,10 @@ export class CompanyControlPlane {
     lockOwnerOnlyDir(this.promoteDir);
     lockOwnerOnlyDir(this.companyHomeDir);
     lockOwnerOnlyDir(this.companyFxDir);
+    // Repair Kubernetes fsGroup group-write/setgid bits on private key/authority trees after pod restarts.
+    lockOwnerOnlyTree(path.join(this.fxDir, "company-keys"));
+    lockOwnerOnlyTree(path.join(this.companyFxDir, "company-keys"));
+    lockOwnerOnlyTree(path.join(this.companyFxDir, "authority"));
     this._syncSettingsToCompanyHome();
 
     const bindingPath = path.join(this.companyFxDir, "omos-workspace.json");
@@ -732,7 +756,9 @@ export class CompanyControlPlane {
     return this._serialize(async () => {
       // Create or reuse actor Ed25519 key in the MAIN profile (~/.fx/company-keys)
       // so fossil_workspace(action: "promote_capability") inside ui-host can load it.
-      lockOwnerOnlyDir(path.join(this.fxDir, "company-keys"));
+      const mainKeysDir = path.join(this.fxDir, "company-keys");
+      lockOwnerOnlyDir(mainKeysDir);
+      lockOwnerOnlyTree(mainKeysDir);
       const keyInfo = await this._runOmosJson(
         ["fossil", "company-key", keyHandle, "--json"],
         { env: this._personalEnv() },

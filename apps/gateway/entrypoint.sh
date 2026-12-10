@@ -21,18 +21,44 @@ mkdir -p \
   "$HOME_DIR/.local/share" \
   "${OMOS_WORKSPACE:-/data/workspace}"
 
-# Clear Kubernetes fsGroup setgid bit and lock private state permissions so
-# omos never logs PrivateStatePermissionsUnsupported after pod restarts or
-# fresh PVC mounts.
+# Clear Kubernetes fsGroup setgid and group-permission bits across all private
+# state trees so omos never logs PrivateStatePermissionsUnsupported,
+# CompanyKeyPermissionsUnsafe, or CompanyIssuerPermissionsUnsafe after pod
+# restarts or fresh PVC mounts.
 lock_private_state_perms() {
-  chmod g-s "$FX_DIR" 2>/dev/null || true
-  chmod 0700 "$FX_DIR" 2>/dev/null || true
-  [ -d "$FX_DIR/company-keys" ] && chmod g-s "$FX_DIR/company-keys" 2>/dev/null || true
-  [ -d "$FX_DIR/company-keys" ] && chmod 0700 "$FX_DIR/company-keys" 2>/dev/null || true
-  [ -d "$FX_DIR/company-promote" ] && chmod g-s "$FX_DIR/company-promote" 2>/dev/null || true
-  [ -d "$FX_DIR/company-promote" ] && chmod 0700 "$FX_DIR/company-promote" 2>/dev/null || true
-  [ -f "$FX_DIR/settings.json" ] && chmod 0600 "$FX_DIR/settings.json" 2>/dev/null || true
-  [ -f "$FX_DIR/settings.lock" ] && chmod 0600 "$FX_DIR/settings.lock" 2>/dev/null || true
+  for d in \
+    "$FX_DIR" \
+    "$FX_DIR/sessions" \
+    "$FX_DIR/backups" \
+    "$FX_DIR/fossil" \
+    "$FX_DIR/company-keys" \
+    "$FX_DIR/company-promote" \
+    "$FX_DIR/company-control-plane-home" \
+    "$FX_DIR/company-control-plane-home/.fx"; do
+    if [[ -d "$d" ]]; then
+      chmod g-s "$d" 2>/dev/null || true
+      chmod 0700 "$d" 2>/dev/null || true
+    fi
+  done
+  for tree in \
+    "$FX_DIR/sessions" \
+    "$FX_DIR/backups" \
+    "$FX_DIR/company-keys" \
+    "$FX_DIR/company-promote" \
+    "$FX_DIR/company-control-plane-home/.fx"; do
+    if [[ -d "$tree" ]]; then
+      find "$tree" -type d -exec chmod 0700 {} + 2>/dev/null || true
+      find "$tree" -type f -exec chmod 0600 {} + 2>/dev/null || true
+    fi
+  done
+  for f in \
+    "$FX_DIR/settings.json" \
+    "$FX_DIR/settings.lock" \
+    "$FX_DIR/omos-workspace.json" \
+    "$FX_DIR/credentials.json" \
+    "$FX_DIR/auth.json"; do
+    [ -f "$f" ] && chmod 0600 "$f" 2>/dev/null || true
+  done
 }
 lock_private_state_perms
 
