@@ -7,25 +7,151 @@ import path from "node:path";
 import { tailUtf8 } from "./strings.mjs";
 import { normalizeTrustTier } from "./thread-repo.mjs";
 
+export const CONTROL_PLANE_SECRET_ENV_KEYS = Object.freeze([
+  "OMOS_GATEWAY_TOKEN",
+  "VAULT_BROKER_TOKEN",
+  "VAULT_MASTER_KEY",
+  "VAULT_SMS_WEBHOOK_SECRET",
+  "OPENBAO_TOKEN",
+  "ANDROID_BRIDGE_TOKEN",
+  "TELEGRAM_BOT_TOKEN",
+  "OPENCODE_PASSWORD",
+  "NEO_AUTH_SECRET",
+  "VONAGE_API_SECRET",
+  "VONAGE_PRIVATE_KEY",
+  "VONAGE_SIGNATURE_SECRET",
+  "META_WHATSAPP_TOKEN",
+  "META_APP_SECRET",
+  "META_VERIFY_TOKEN",
+  "TWILIO_AUTH_TOKEN",
+  "LITESTREAM_ACCESS_KEY_ID",
+  "LITESTREAM_SECRET_ACCESS_KEY",
+  "OMOS_INVITE_SECRET",
+  "OMOS_UI_SESSION_SECRET",
+  "OMOS_APP_TICKET_SECRET",
+  "OMOS_WORKSPACE_TOKEN",
+  "OMOS_COMPANY_SERVE_TOKEN",
+]);
+
+const CONTROL_PLANE_SECRET_SET = new Set(CONTROL_PLANE_SECRET_ENV_KEYS);
+
+export const NATIVE_RUNTIME_ALLOWED_ENV_KEYS = Object.freeze([
+  // Standard POSIX & TLS runtime environment
+  "HOME",
+  "PATH",
+  "USER",
+  "LOGNAME",
+  "SHELL",
+  "LANG",
+  "TZ",
+  "TMPDIR",
+  "TEMP",
+  "TMP",
+  "TERM",
+  "COLORTERM",
+  "NO_COLOR",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR",
+  "NODE_EXTRA_CA_CERTS",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  // Model provider keys and AI gateway proxy URLs needed by the native host
+  "GEMINI_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GOOGLE_API_KEY",
+  "OPENAI_API_KEY",
+  "OPENAI_BASE_URL",
+  "ANTHROPIC_API_KEY",
+  "ANTHROPIC_BASE_URL",
+  "OPENROUTER_API_KEY",
+  "AI_GATEWAY_API_KEY",
+  "AI_GATEWAY_URL",
+  "AI_GATEWAY_BASE_URL",
+  "VERCEL_AI_GATEWAY_URL",
+  "OLLAYA_URL",
+  "OLLAMA_HOST",
+  // Native omos / fx runtime configuration
+  "OMOS_PROVIDER",
+  "FX_PROVIDER",
+  "OMOS_MODEL",
+  "FX_MODEL",
+  "OMOS_REVIEW_MODEL",
+  "FX_REVIEW_MODEL",
+  "OMOS_CONTRACT_REVIEW",
+  "FX_CONTRACT_REVIEW",
+  "OMOS_CONTRACT_REVIEW_MODEL",
+  "FX_CONTRACT_REVIEW_MODEL",
+  "OMOS_TRUNK_CONTRACT_REVIEW",
+  "OMOS_COORDINATOR",
+  "OMOS_PERMISSION_MODE",
+  "FX_PERMISSION_MODE",
+  "OMOS_CLASSIFIER_MODEL",
+  "OMOS_CLASSIFIER_URL",
+  "OMOS_CONTRACT_SELECT",
+  "OMOS_TOOL_SELECT",
+  "OMOS_WORKSPACE",
+  "OMOS_WORKSPACE_DIR",
+  "OMOS_PROFILE_DIR",
+  "OMOS_COMPANY_PROMOTE_CONFIG",
+  "OMOS_COMPANY_ENDPOINT",
+  "OMOS_MAX_AGENT_STEPS",
+  "OMOS_MAX_ACTOR_STEPS",
+  "FX_MAX_AGENT_STEPS",
+  "OMOS_SHOW_TOOL_TRACES",
+  "OMOS_ASSISTANT_NAME",
+  "OMOS_COMPANY_NAME",
+  "OMOS_TRUST_TIER",
+  "NEO_MCP_URL",
+  "VAULT_BROKER_URL",
+  "ANDROID_BRIDGE_URL",
+  "FX_DISABLE_KEYCHAIN",
+  "FX_MCP_ENGINE",
+  "FX_AUTO_UPGRADE",
+  "FX_SOUND",
+  "FX_DEBUG_TRACE",
+  "FX_RECORD",
+  "FX_DEBUG_RECORD",
+  "FX_E2E_FOSSIL_FAULT",
+]);
+
+const NATIVE_RUNTIME_ALLOWED_SET = new Set(NATIVE_RUNTIME_ALLOWED_ENV_KEYS);
+
+function isAllowedNativeEnvKey(key) {
+  if (CONTROL_PLANE_SECRET_SET.has(key)) return false;
+  if (NATIVE_RUNTIME_ALLOWED_SET.has(key)) return true;
+  if (key.startsWith("LC_") || key.startsWith("XDG_")) return true;
+  return false;
+}
+
 export function buildNativeEnv(env = process.env) {
+  const filtered = {};
+  for (const [key, value] of Object.entries(env || {})) {
+    if (value === undefined) continue;
+    if (!isAllowedNativeEnvKey(key)) continue;
+    filtered[key] = value;
+  }
+  const contractReview =
+    env?.OMOS_TRUNK_CONTRACT_REVIEW === "0" ? "0" : "1";
   return {
-    ...env,
+    ...filtered,
     // Plain chat stays conversational in direct foreground mode
     // (`prompt`, OMOS_COORDINATOR=0) while contract governance
     // (OMOS_CONTRACT_REVIEW=1) and winnow capability selection map real
-    // specialist work to durable Fossil contracts.
-    OMOS_COORDINATOR: env.OMOS_COORDINATOR ?? "0",
+    // specialist work to durable Fossil contracts and expose fossil_workspace.
+    OMOS_COORDINATOR: env?.OMOS_COORDINATOR ?? "0",
     OMOS_PERMISSION_MODE:
-      env.OMOS_PERMISSION_MODE || env.FX_PERMISSION_MODE || "auto",
+      env?.OMOS_PERMISSION_MODE || env?.FX_PERMISSION_MODE || "auto",
     FX_PERMISSION_MODE:
-      env.FX_PERMISSION_MODE || env.OMOS_PERMISSION_MODE || "auto",
-    FX_CONTRACT_REVIEW:
-      env.FX_CONTRACT_REVIEW ?? env.OMOS_CONTRACT_REVIEW ?? "1",
-    OMOS_CONTRACT_REVIEW:
-      env.OMOS_CONTRACT_REVIEW ?? env.FX_CONTRACT_REVIEW ?? "1",
-    OMOS_CLASSIFIER_MODEL: env.OMOS_CLASSIFIER_MODEL || "winnow:e4b",
-    OMOS_CONTRACT_SELECT: env.OMOS_CONTRACT_SELECT || "ollaya",
-    OMOS_TOOL_SELECT: env.OMOS_TOOL_SELECT ?? "1",
+      env?.FX_PERMISSION_MODE || env?.OMOS_PERMISSION_MODE || "auto",
+    FX_CONTRACT_REVIEW: contractReview,
+    OMOS_CONTRACT_REVIEW: contractReview,
+    OMOS_CLASSIFIER_MODEL: env?.OMOS_CLASSIFIER_MODEL || "winnow:e4b",
+    OMOS_CONTRACT_SELECT: env?.OMOS_CONTRACT_SELECT || "ollaya",
+    OMOS_TOOL_SELECT: env?.OMOS_TOOL_SELECT ?? "1",
     FX_AUTO_UPGRADE: "0",
     FX_SOUND: "0",
   };
@@ -150,6 +276,8 @@ export class NativePool extends EventEmitter {
       Number.isFinite(idleTimeoutMs) && idleTimeoutMs >= 0
         ? idleTimeoutMs
         : Number(env.OMOS_BRANCH_RUNNER_IDLE_MS || 5 * 60 * 1000);
+    const trunkContractReview =
+      env.OMOS_TRUNK_CONTRACT_REVIEW === "0" ? "0" : "1";
     this.createClient =
       createClient ||
       (({ lane = "branch" } = {}) =>
@@ -160,8 +288,8 @@ export class NativePool extends EventEmitter {
             lane === "primary"
               ? {
                   ...env,
-                  OMOS_CONTRACT_REVIEW: env.OMOS_TRUNK_CONTRACT_REVIEW ?? "0",
-                  FX_CONTRACT_REVIEW: env.OMOS_TRUNK_CONTRACT_REVIEW ?? "0",
+                  OMOS_CONTRACT_REVIEW: trunkContractReview,
+                  FX_CONTRACT_REVIEW: trunkContractReview,
                 }
               : env,
         }));

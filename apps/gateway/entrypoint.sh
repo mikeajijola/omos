@@ -12,6 +12,9 @@ mkdir -p \
   "$FX_DIR" \
   "$FX_DIR/skills" \
   "$FX_DIR/thread-repos" \
+  "$FX_DIR/instances" \
+  "$FX_DIR/company-keys" \
+  "$FX_DIR/company-promote" \
   "$HOME_DIR/.agents/skills/browseros-neo" \
   "$HOME_DIR/.agents/skills/vault-login" \
   "$HOME_DIR/.local/bin" \
@@ -19,11 +22,19 @@ mkdir -p \
   "${OMOS_WORKSPACE:-/data/workspace}"
 
 # Clear Kubernetes fsGroup setgid bit and lock private state permissions so
-# omos never logs private_state_permissions_unsupported after pod restarts or
+# omos never logs PrivateStatePermissionsUnsupported after pod restarts or
 # fresh PVC mounts.
-chmod g-s "$FX_DIR" 2>/dev/null || true
-chmod 0700 "$FX_DIR" 2>/dev/null || true
-[ -f "$FX_DIR/settings.json" ] && chmod 0600 "$FX_DIR/settings.json" 2>/dev/null || true
+lock_private_state_perms() {
+  chmod g-s "$FX_DIR" 2>/dev/null || true
+  chmod 0700 "$FX_DIR" 2>/dev/null || true
+  [ -d "$FX_DIR/company-keys" ] && chmod g-s "$FX_DIR/company-keys" 2>/dev/null || true
+  [ -d "$FX_DIR/company-keys" ] && chmod 0700 "$FX_DIR/company-keys" 2>/dev/null || true
+  [ -d "$FX_DIR/company-promote" ] && chmod g-s "$FX_DIR/company-promote" 2>/dev/null || true
+  [ -d "$FX_DIR/company-promote" ] && chmod 0700 "$FX_DIR/company-promote" 2>/dev/null || true
+  [ -f "$FX_DIR/settings.json" ] && chmod 0600 "$FX_DIR/settings.json" 2>/dev/null || true
+  [ -f "$FX_DIR/settings.lock" ] && chmod 0600 "$FX_DIR/settings.lock" 2>/dev/null || true
+}
+lock_private_state_perms
 
 mkdir -p /data/tool-output /data/downloads 2>/dev/null || true
 
@@ -99,13 +110,25 @@ if [[ -d "$WS_DIR/.fx-skills/custom-cv-builder" ]] && [[ ! -e "$FX_DIR/skills/cu
   ln -s "$WS_DIR/.fx-skills/custom-cv-builder" "$FX_DIR/skills/custom-cv-builder"
 fi
 
-# Bind the Gemini provider non-interactively on first boot so foreground turns
-# can reach a model. Environment keys take precedence over stored keys.
-if [[ -n "${GEMINI_API_KEY:-}" ]] && [[ ! -f "$FX_DIR/settings.json" ]]; then
-  if /opt/fx setup gemini >/dev/null 2>&1; then
-    echo "Configured Gemini provider (gemini-2.5-flash) in $FX_DIR/settings.json"
+# Bind the Gemini provider non-interactively whenever a Gemini API key is set
+# and settings.json does not already configure providers.gemini. Always enforce
+# strict owner-only permissions on $FX_DIR, settings.json, and settings.lock first.
+GEMINI_KEY_VALUE="${GEMINI_API_KEY:-${GOOGLE_GENERATIVE_AI_API_KEY:-}}"
+HAS_GEMINI_PROVIDER="$(node -e '
+const fs = require("fs");
+try {
+  const d = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  process.stdout.write(d && d.providers && d.providers.gemini ? "1" : "0");
+} catch {
+  process.stdout.write("0");
+}
+' "$FX_DIR/settings.json" 2>/dev/null || echo 0)"
+if [[ -n "$GEMINI_KEY_VALUE" ]] && [[ "$HAS_GEMINI_PROVIDER" != "1" ]]; then
+  lock_private_state_perms
+  if GEMINI_API_KEY="$GEMINI_KEY_VALUE" /opt/fx setup gemini; then
+    echo "[entrypoint] Configured Gemini provider in $FX_DIR/settings.json"
   else
-    echo "Warning: fx setup gemini did not complete; set AI_GATEWAY_API_KEY if needed"
+    echo "[entrypoint] warn: fx setup gemini failed; check GEMINI_API_KEY and $FX_DIR permissions" >&2
   fi
 fi
 
@@ -168,9 +191,7 @@ d.workspaces[ws] = wsCfg;
 fs.writeFileSync(p, JSON.stringify(d), { mode: 0o600 });
 ' || echo "Warning: could not update settings.json defaults"
 
-chmod g-s "$FX_DIR" 2>/dev/null || true
-chmod 0700 "$FX_DIR" 2>/dev/null || true
-[ -f "$FX_DIR/settings.json" ] && chmod 0600 "$FX_DIR/settings.json" 2>/dev/null || true
+lock_private_state_perms
 
 # Install the browseros-neo MCP config on first boot. The neo MCP endpoint
 # rejects the default "neo:9010" Host header, so a tiny local proxy rewrites

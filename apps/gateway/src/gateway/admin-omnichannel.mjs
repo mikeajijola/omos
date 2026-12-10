@@ -133,10 +133,23 @@ function buildWelcomeInviteUrl(token, deps = {}) {
     : `/welcome?invite=${encoded}`;
 }
 
-function collectPendingProposals(sessions) {
-  if (!sessions || typeof sessions.listProposals !== "function") return [];
+async function collectPendingProposals(sessions, companyControlPlane = null) {
   const seen = new Set();
   const pending = [];
+  if (
+    companyControlPlane &&
+    typeof companyControlPlane.listPendingProposals === "function"
+  ) {
+    try {
+      const companyPending = await companyControlPlane.listPendingProposals();
+      for (const item of companyPending || []) {
+        if (!item?.id || seen.has(item.id)) continue;
+        seen.add(item.id);
+        pending.push(item);
+      }
+    } catch {}
+  }
+  if (!sessions || typeof sessions.listProposals !== "function") return pending;
   const repoIds = new Set(["default"]);
   if (sessions.repos?.repos instanceof Map) {
     for (const id of sessions.repos.repos.keys()) {
@@ -163,8 +176,8 @@ function collectPendingProposals(sessions) {
   return pending;
 }
 
-function findProposalRepoId(sessions, proposalId) {
-  const all = collectPendingProposals(sessions);
+async function findProposalRepoId(sessions, proposalId) {
+  const all = await collectPendingProposals(sessions, null);
   const found = all.find((p) => p.id === proposalId);
   if (found?.repoId) return found.repoId;
   if (sessions?.repos?.repos instanceof Map) {
@@ -329,6 +342,7 @@ export async function executeAdminCommand({
     sessions = null,
     checkins = null,
     branding = null,
+    companyControlPlane = null,
     revokeActorFlow = null,
   } = deps;
 
@@ -543,7 +557,10 @@ export async function executeAdminCommand({
       (s) => s.awake === true || s.status === "awake",
     );
     const usage = aiGateway ? aiGateway.getUsageSummary() : { totalUsd: 0, requests: 0, totalTokens: 0 };
-    const pendingProposals = collectPendingProposals(sessions);
+    const pendingProposals = await collectPendingProposals(
+      sessions,
+      companyControlPlane,
+    );
     const brand = branding ? branding.getBranding() : { companyName: "OmniSeed", assistantName: "OmniSeed" };
 
     const summary = {
@@ -1033,7 +1050,10 @@ export async function executeAdminCommand({
   }
 
   if (sub === "approvals") {
-    const pending = collectPendingProposals(sessions);
+    const pending = await collectPendingProposals(
+      sessions,
+      companyControlPlane,
+    );
     if (pending.length === 0) {
       return {
         ok: true,
@@ -1045,9 +1065,10 @@ export async function executeAdminCommand({
     }
     const lines = [
       `Pending Approvals (${pending.length}):`,
-      ...pending.map(
-        (p) =>
-          `- ${p.id} | ${p.fromTier || "shared"} -> ${p.targetTier || "private"} | ${p.summary || p.action || "Escalation request"}`,
+      ...pending.map((p) =>
+        p.kind === "capability_promotion"
+          ? `- ${p.id} | capability:${p.capabilityId || "unknown"} | by ${p.actorId || "employee"} | ${Array.isArray(p.files) ? p.files.length : 0} file(s) | ${p.summary || "Capability promotion"}`
+          : `- ${p.id} | ${p.fromTier || "shared"} -> ${p.targetTier || "private"} | ${p.summary || p.action || "Escalation request"}`,
       ),
     ];
     return {
@@ -1060,16 +1081,6 @@ export async function executeAdminCommand({
   }
 
   if (sub === "approve" || sub === "reject") {
-    if (!sessions || typeof sessions.decideProposal !== "function") {
-      return {
-        ok: false,
-        status: 503,
-        error: "Proposals service is not configured.",
-        text: "Proposals service is not configured.",
-        data: null,
-        brandingChanged: false,
-      };
-    }
     const proposalId = fleetTokens[1]?.trim();
     if (!proposalId) {
       return {
@@ -1082,11 +1093,64 @@ export async function executeAdminCommand({
       };
     }
     const decision = sub === "approve" ? "approved" : "rejected";
-    const repoId = findProposalRepoId(sessions, proposalId);
+    const decidedBy = `admin:${auth.channel}:${auth.actorId}`;
+    if (proposalId.startsWith("company:")) {
+      if (
+        !companyControlPlane ||
+        typeof companyControlPlane.decideProposal !== "function"
+      ) {
+        return {
+          ok: false,
+          status: 503,
+          error: "Company control plane is not configured.",
+          text: "Company control plane is not configured.",
+          data: null,
+          brandingChanged: false,
+        };
+      }
+      try {
+        const proposal = await companyControlPlane.decideProposal(
+          proposalId,
+          decision,
+          { decidedBy },
+        );
+        const revNote = proposal.trunkRevision
+          ? ` (published trunk ${proposal.trunkRevision.slice(0, 12)})`
+          : "";
+        return {
+          ok: true,
+          status: 200,
+          text: `Capability promotion ${proposal.id} (${proposal.capabilityId || "capability"}) marked ${decision}${revNote}.`,
+          data: { proposal },
+          brandingChanged: false,
+        };
+      } catch (err) {
+        const status = Number.isInteger(err?.status) ? err.status : 400;
+        return {
+          ok: false,
+          status,
+          error: err?.message || `Failed to ${sub} company proposal.`,
+          text: `Could not ${sub} proposal "${proposalId}": ${err?.message || "Error."}`,
+          data: null,
+          brandingChanged: false,
+        };
+      }
+    }
+    if (!sessions || typeof sessions.decideProposal !== "function") {
+      return {
+        ok: false,
+        status: 503,
+        error: "Proposals service is not configured.",
+        text: "Proposals service is not configured.",
+        data: null,
+        brandingChanged: false,
+      };
+    }
+    const repoId = await findProposalRepoId(sessions, proposalId);
     try {
       const proposal = sessions.decideProposal(repoId, proposalId, {
         decision,
-        decidedBy: `admin:${auth.channel}:${auth.actorId}`,
+        decidedBy,
       });
       return {
         ok: true,

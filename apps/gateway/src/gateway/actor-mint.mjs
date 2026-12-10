@@ -696,6 +696,7 @@ export class ActorMintService {
     sandboxDispatcher = null,
     env = process.env,
     now = () => Date.now(),
+    onMint = null,
     onRevoke = null,
     offboardWebhookUrl = null,
     fetchImpl = globalThis.fetch,
@@ -703,6 +704,7 @@ export class ActorMintService {
   } = {}) {
     this.env = env;
     this.now = now;
+    this.onMint = typeof onMint === "function" ? onMint : null;
     this.onRevoke = typeof onRevoke === "function" ? onRevoke : null;
     this.offboardWebhookUrl =
       offboardWebhookUrl || env?.OMOS_OFFBOARD_WEBHOOK_URL || null;
@@ -1231,12 +1233,27 @@ export class ActorMintService {
     this._reindexActorChannels(record);
     this._persistActors();
 
+    let promotionConfig = null;
+    if (this.onMint) {
+      try {
+        promotionConfig = await this.onMint({
+          actorId,
+          name: grant.name,
+          role: grant.role,
+          fleetRole: normalizedFleetRole,
+        });
+      } catch {
+        // Best-effort company promotion provisioning never blocks actor minting.
+      }
+    }
+
     return {
       actor: sanitizeActorRecord(record),
       grant,
       signature,
       bundle,
       sandbox,
+      ...(promotionConfig ? { promotionConfig } : {}),
       publicKeyPem: this.publicKeyPem(),
       publicKeyFingerprint: this._publicKeyFingerprint,
     };

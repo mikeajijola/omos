@@ -292,6 +292,7 @@ export function createGatewayHandler({
   checkins = null,
   personalDocuments = null,
   branding = null,
+  companyControlPlane = null,
   publicOrigin = null,
   env = process.env,
 }) {
@@ -590,7 +591,20 @@ export function createGatewayHandler({
             owner ||
             "default";
           const status = url.searchParams.get("status") || null;
-          const proposals = sessions.listProposals(repoId, { status });
+          const threadProposals = sessions.listProposals(repoId, { status }) || [];
+          let companyProposals = [];
+          if (
+            companyControlPlane &&
+            typeof companyControlPlane.listAllProposals === "function"
+          ) {
+            try {
+              companyProposals =
+                (await companyControlPlane.listAllProposals({ status })) || [];
+            } catch {}
+          }
+          const proposals = [...companyProposals, ...threadProposals].sort(
+            (a, b) => Date.parse(b?.createdAt || 0) - Date.parse(a?.createdAt || 0),
+          );
           return reply(200, { repoId, proposals });
         }
         if (req.method === "POST") {
@@ -634,6 +648,28 @@ export function createGatewayHandler({
           typeof data.proposalId === "string" ? data.proposalId.trim() : "";
         if (!proposalId) {
           return reply(400, { error: "proposalId is required" });
+        }
+        if (
+          proposalId.startsWith("company:") ||
+          data.kind === "capability_promotion"
+        ) {
+          if (
+            !companyControlPlane ||
+            typeof companyControlPlane.decideProposal !== "function"
+          ) {
+            return reply(503, {
+              error: "Company control plane is not configured",
+            });
+          }
+          const decided = await companyControlPlane.decideProposal(
+            proposalId,
+            data.decision,
+            {
+              decidedBy: data.decidedBy || owner || null,
+              reason: typeof data.reason === "string" ? data.reason : null,
+            },
+          );
+          return reply(200, { ok: true, ...decided, proposal: decided });
         }
         const proposal = sessions.decideProposal(repoId, proposalId, {
           decision: data.decision,
@@ -1632,6 +1668,7 @@ export function createGatewayHandler({
             sessions,
             checkins,
             branding,
+            companyControlPlane,
             publicOrigin,
             env,
             revokeActorFlow,

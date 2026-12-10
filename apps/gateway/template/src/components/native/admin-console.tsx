@@ -228,6 +228,17 @@ interface UsageSummary {
 
 interface ProposalRecord {
   id: string;
+  kind?: string;
+  taskId?: string;
+  viewId?: string;
+  capabilityId?: string;
+  capabilities?: string[];
+  realisationId?: string;
+  candidateHash?: string;
+  graphHash?: string;
+  actorId?: string;
+  files?: string[];
+  trunkRevision?: string | null;
   repoId?: string;
   fromBranch?: string;
   fromTier?: string;
@@ -1204,23 +1215,38 @@ export function AdminConsole({
     setErrorBanner("");
     setNotice("");
     try {
-      const res = await adminRequest<{ proposal?: ProposalRecord }>(
-        "/api/host/proposals/decide",
-        {
-          method: "POST",
-          body: JSON.stringify({
-            proposalId: proposal.id,
-            repoId: proposal.repoId || proposalsRepoId || undefined,
-            decision,
-            decidedBy: session?.userId || session?.name || "admin",
-          }),
-        },
-      );
+      const res = await adminRequest<{
+        proposal?: ProposalRecord;
+        trunkRevision?: string | null;
+        capabilityId?: string;
+      }>("/api/host/proposals/decide", {
+        method: "POST",
+        body: JSON.stringify({
+          proposalId: proposal.id,
+          kind: proposal.kind || undefined,
+          repoId: proposal.repoId || proposalsRepoId || undefined,
+          decision,
+          decidedBy: session?.userId || session?.name || "admin",
+        }),
+      });
       if (!res.ok) {
         setErrorBanner(res.error || `Failed to mark proposal ${decision}.`);
         return;
       }
-      setNotice(`Proposal ${proposal.id} ${decision}.`);
+      if (proposal.kind === "capability_promotion" && decision === "approved") {
+        const rev =
+          res.data?.trunkRevision || res.data?.proposal?.trunkRevision || null;
+        const capId =
+          res.data?.capabilityId ||
+          res.data?.proposal?.capabilityId ||
+          proposal.capabilityId ||
+          proposal.id;
+        setNotice(
+          `Approved and published capability "${capId}" to company trunk${rev ? ` (${rev.slice(0, 12)})` : ""}.`,
+        );
+      } else {
+        setNotice(`Proposal ${proposal.id} ${decision}.`);
+      }
       setRefreshTick((t) => t + 1);
     } finally {
       setBusyActionId(null);
@@ -2848,62 +2874,145 @@ export function AdminConsole({
             </div>
           ) : (
             <div className="admin-console-proposals">
-              {pendingProposals.map((proposal) => (
-                <article
-                  key={proposal.id}
-                  className="admin-card admin-console-proposal-card"
-                >
-                  <div className="admin-card-top">
-                    <div className="admin-console-proposal-meta">
-                      <span className="admin-count">{proposal.id}</span>
-                      <span className="admin-tag">
-                        {proposal.fromTier || "shared"} →{" "}
-                        {proposal.targetTier || "private"}
-                      </span>
-                      {proposal.fromBranch && (
+              {pendingProposals.map((proposal) => {
+                const isPromotion = proposal.kind === "capability_promotion";
+                const promotedFiles = Array.isArray(proposal.files)
+                  ? proposal.files
+                  : [];
+                const isBusy = busyActionId === `proposal:${proposal.id}`;
+                return (
+                  <article
+                    key={proposal.id}
+                    className="admin-card admin-console-proposal-card"
+                    data-proposal-kind={proposal.kind || "cross_tier"}
+                  >
+                    <div className="admin-card-top">
+                      <div className="admin-console-proposal-meta">
+                        {isPromotion && (
+                          <span className="admin-tag connected">
+                            Capability Promotion
+                          </span>
+                        )}
+                        <span className="admin-count">{proposal.id}</span>
                         <span className="admin-tag">
-                          branch: {proposal.fromBranch}
+                          {proposal.fromTier || (isPromotion ? "personal" : "shared")}{" "}
+                          →{" "}
+                          {proposal.targetTier || (isPromotion ? "company" : "private")}
                         </span>
-                      )}
+                        {!isPromotion && proposal.fromBranch && (
+                          <span className="admin-tag">
+                            branch: {proposal.fromBranch}
+                          </span>
+                        )}
+                      </div>
+                      <small className="admin-muted">
+                        {formatTimestamp(proposal.createdAt)}
+                      </small>
                     </div>
-                    <small className="admin-muted">
-                      {formatTimestamp(proposal.createdAt)}
-                    </small>
-                  </div>
-                  <h3>{proposal.summary}</h3>
-                  {proposal.action && proposal.action !== proposal.summary && (
-                    <p>{proposal.action}</p>
-                  )}
-                  <div className="admin-card-footer">
-                    <span>
-                      Requested by{" "}
-                      <strong>{formatRequester(proposal.requestedBy)}</strong>
-                    </span>
-                    <div className="admin-console-row-actions">
-                      <button
-                        type="button"
-                        className="admin-console-danger-outline admin-console-btn-sm"
-                        disabled={busyActionId === `proposal:${proposal.id}`}
-                        onClick={() =>
-                          void handleProposalDecision(proposal, "rejected")
-                        }
-                      >
-                        <XCircle size={13} /> Reject
-                      </button>
-                      <button
-                        type="button"
-                        className="admin-primary admin-console-btn-sm"
-                        disabled={busyActionId === `proposal:${proposal.id}`}
-                        onClick={() =>
-                          void handleProposalDecision(proposal, "approved")
-                        }
-                      >
-                        <CheckCircle2 size={13} /> Approve
-                      </button>
+                    <h3>{proposal.summary}</h3>
+                    {isPromotion ? (
+                      <div className="admin-console-promo-details">
+                        <div className="admin-console-promo-grid">
+                          <div>
+                            <span className="admin-console-field-label">
+                              Capability ID
+                            </span>
+                            <code className="admin-console-mono">
+                              {proposal.capabilityId || "unknown"}
+                            </code>
+                          </div>
+                          {proposal.realisationId && (
+                            <div>
+                              <span className="admin-console-field-label">
+                                Realisation ID
+                              </span>
+                              <code className="admin-console-mono">
+                                {proposal.realisationId}
+                              </code>
+                            </div>
+                          )}
+                          {proposal.candidateHash && (
+                            <div>
+                              <span className="admin-console-field-label">
+                                Candidate Hash
+                              </span>
+                              <code
+                                className="admin-console-mono"
+                                title={proposal.candidateHash}
+                              >
+                                {proposal.candidateHash.slice(0, 12)}
+                              </code>
+                            </div>
+                          )}
+                        </div>
+                        <div className="admin-console-promo-files">
+                          <span className="admin-console-field-label">
+                            Promoted Files ({promotedFiles.length})
+                          </span>
+                          {promotedFiles.length > 0 ? (
+                            <ul>
+                              {promotedFiles.map((filePath) => (
+                                <li key={filePath}>
+                                  <code className="admin-console-mono">
+                                    {filePath}
+                                  </code>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <small className="admin-muted">
+                              Declaration update only
+                            </small>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      proposal.action &&
+                      proposal.action !== proposal.summary && (
+                        <p>{proposal.action}</p>
+                      )
+                    )}
+                    <div className="admin-card-footer">
+                      <span>
+                        {isPromotion ? "Submitted by " : "Requested by "}
+                        <strong>
+                          {proposal.actorId ||
+                            formatRequester(proposal.requestedBy)}
+                        </strong>
+                      </span>
+                      <div className="admin-console-row-actions">
+                        <button
+                          type="button"
+                          className="admin-console-danger-outline admin-console-btn-sm"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void handleProposalDecision(proposal, "rejected")
+                          }
+                        >
+                          <XCircle size={13} /> Reject
+                        </button>
+                        <button
+                          type="button"
+                          className="admin-primary admin-console-btn-sm"
+                          disabled={isBusy}
+                          onClick={() =>
+                            void handleProposalDecision(proposal, "approved")
+                          }
+                        >
+                          <CheckCircle2 size={13} />{" "}
+                          {isBusy
+                            ? isPromotion
+                              ? "Publishing..."
+                              : "Approving..."
+                            : isPromotion
+                              ? "Approve & Publish Contract"
+                              : "Approve"}
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                </article>
-              ))}
+                  </article>
+                );
+              })}
             </div>
           )}
 
@@ -2913,34 +3022,64 @@ export function AdminConsole({
                 <h2>Recent Decisions</h2>
                 <span className="admin-count">{decidedProposals.length}</span>
               </div>
-              {decidedProposals.map((proposal) => (
-                <div key={proposal.id} className="admin-health-row">
-                  <div>
-                    <strong>
-                      {proposal.summary}{" "}
-                      <span className="admin-console-mono">
-                        ({proposal.id})
+              {decidedProposals.map((proposal) => {
+                const isPromotion = proposal.kind === "capability_promotion";
+                return (
+                  <div key={proposal.id} className="admin-health-row">
+                    <div>
+                      <strong>
+                        {isPromotion && proposal.capabilityId ? (
+                          <>
+                            <code className="admin-console-mono">
+                              {proposal.capabilityId}
+                            </code>{" "}
+                            · {proposal.summary}{" "}
+                          </>
+                        ) : (
+                          <>{proposal.summary} </>
+                        )}
+                        <span className="admin-console-mono">
+                          ({proposal.id})
+                        </span>
+                      </strong>
+                      <small>
+                        {proposal.fromTier || (isPromotion ? "personal" : "shared")}{" "}
+                        →{" "}
+                        {proposal.targetTier || (isPromotion ? "company" : "private")}
+                        {isPromotion && proposal.realisationId
+                          ? ` · ${proposal.realisationId}`
+                          : ""}
+                        {isPromotion && proposal.actorId
+                          ? ` · Submitted by ${proposal.actorId}`
+                          : ""}
+                        {" · Decided "}
+                        {formatTimestamp(proposal.decidedAt)} by{" "}
+                        {formatRequester(proposal.decidedBy)}
+                      </small>
+                    </div>
+                    <div className="admin-console-proposal-meta">
+                      {proposal.trunkRevision && (
+                        <span
+                          className="admin-tag connected admin-console-mono"
+                          title={`Published to company.fossil trunk ${proposal.trunkRevision}`}
+                        >
+                          trunk: {proposal.trunkRevision.slice(0, 12)}
+                        </span>
+                      )}
+                      <span
+                        className={`admin-console-pill ${
+                          proposal.status === "approved"
+                            ? "is-active"
+                            : "is-revoked"
+                        }`}
+                      >
+                        <i />
+                        {proposal.status}
                       </span>
-                    </strong>
-                    <small>
-                      {proposal.fromTier || "shared"} →{" "}
-                      {proposal.targetTier || "private"} · Decided{" "}
-                      {formatTimestamp(proposal.decidedAt)} by{" "}
-                      {formatRequester(proposal.decidedBy)}
-                    </small>
+                    </div>
                   </div>
-                  <span
-                    className={`admin-console-pill ${
-                      proposal.status === "approved"
-                        ? "is-active"
-                        : "is-revoked"
-                    }`}
-                  >
-                    <i />
-                    {proposal.status}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </section>
           )}
         </div>

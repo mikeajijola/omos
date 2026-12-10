@@ -36,9 +36,9 @@ export function isWorkspaceBusyError(errOrText) {
 }
 
 const INTERNAL_XML_BLOCKS_RE =
-  /<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|personal_uploads|system-reminder|system-update)\b[^>]*>[\s\S]*?<\/(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|personal_uploads|system-reminder|system-update)>/gi;
+  /<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|system-reminder|system-update)\b[^>]*>[\s\S]*?<\/(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|system-reminder|system-update)>/gi;
 const LEADING_UNCLOSED_XML_RE =
-  /^\s*<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|personal_uploads|system-reminder|system-update)\b[^>]*>[\s\S]*$/i;
+  /^\s*<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|system-reminder|system-update)\b[^>]*>[\s\S]*$/i;
 const SPEAKER_PREFIX_RE = /^\s*\[(?:Speaker|Trust|Channel|From):[^\]]*\]\s*/i;
 const MICRO_ACK_RE =
   /^(?:ok|okay|k|kk|yes|yep|yeah|yup|no|nope|nah|sure|thanks|thank\s+you|thx|ty|go|go\s+ahead|continue|proceed|do\s+it|done|great|nice|cool|awesome|sounds\s+good|got\s+it|alright|right|fine|👍|👌|✅|\.+|!+|\?+)$/i;
@@ -49,7 +49,7 @@ export function stripInternalPromptWrappers(text) {
   // Handle truncated native preview strings where the opening tag was cut off before closing tag.
   if (LEADING_UNCLOSED_XML_RE.test(s)) {
     const afterCloseBracket = s.replace(
-      /^\s*<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|system-reminder|system-update)\b[^>]*>/i,
+      /^\s*<(?:thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|system-reminder|system-update)\b[^>]*>/i,
       "",
     );
     // If nothing looks like an actual user prompt after the truncated tag, drop it cleanly.
@@ -174,6 +174,9 @@ function inferProviderFromModel(model, fallback = "native") {
 const LOGIN_PROMPT_RE =
   /\b(?:log\s*in|login|sign\s*in|signin|password|2fa|two-factor|otp|authenticate)\b/i;
 
+const PROMOTION_PROMPT_RE =
+  /\b(?:distill|promot(?:e|ing|ion)|company\s+capabilit|company\s+contract|shared\s+capabilit|publish\s+to\s+company|fossil_workspace|capability_id|reusable\s+capabilit|reusable\s+contract|company\s+skill)\b/i;
+
 function buildVaultLoginHint(rawUserText, trustTier, env) {
   if (normalizeTrustTier(trustTier, "private") !== "private") return "";
   const vaultUrl = String(env?.VAULT_BROKER_URL || "").trim();
@@ -211,6 +214,7 @@ export class SessionService extends EventEmitter {
       busyRetryDelayMs = null,
       aiGateway = null,
       actors = null,
+      companyControlPlane = null,
       runnerMode = undefined,
     } = {},
   ) {
@@ -222,6 +226,7 @@ export class SessionService extends EventEmitter {
     this.fetchImpl = fetchImpl;
     this.aiGateway = aiGateway || null;
     this.actors = actors || null;
+    this.companyControlPlane = companyControlPlane || null;
     this.runnerMode = String(
       runnerMode ?? env?.OMOS_RUNNER_MODE ?? "local",
     )
@@ -428,6 +433,10 @@ export class SessionService extends EventEmitter {
     this.actors = actors || null;
   }
 
+  setCompanyControlPlane(companyControlPlane) {
+    this.companyControlPlane = companyControlPlane || null;
+  }
+
   setDefaultModel(model, provider = null) {
     if (typeof model === "string" && model.trim()) {
       this.defaultModel = model.trim();
@@ -593,6 +602,43 @@ export class SessionService extends EventEmitter {
     } catch {
       return "";
     }
+  }
+
+  async _buildCompanyPromotionHint(rawUserText, actorId, trustTier) {
+    if (!this.companyControlPlane?.enabled) return "";
+    if (normalizeTrustTier(trustTier, "private") !== "private") return "";
+    const targetActor = normalizeActorId(actorId) || "local-owner";
+    const actorRecord =
+      targetActor !== "local-owner" && this.actors?.getActor
+        ? this.actors.getActor(targetActor)
+        : null;
+    let configPath = null;
+    try {
+      const ensured =
+        await this.companyControlPlane.ensureActorPromotionConfig(targetActor, {
+          name: actorRecord?.name || null,
+          role: actorRecord?.role || null,
+          fleetRole: actorRecord?.fleetRole || null,
+        });
+      configPath = ensured?.configPath || null;
+    } catch {
+      configPath =
+        typeof this.companyControlPlane.getActorPromoteConfigPath === "function"
+          ? this.companyControlPlane.getActorPromoteConfigPath(targetActor)
+          : null;
+    }
+    if (!configPath) return "";
+    if (!PROMOTION_PROMPT_RE.test(String(rawUserText || ""))) return "";
+    return [
+      `<company_promotion_hint actor="${targetActor}">`,
+      `Your central company promotion CONFIG.json path is: ${configPath}`,
+      `To distill an accepted task into a portable capability and promote it to Company Capabilities for Fleet Admin approval:`,
+      `1. Call fossil_workspace(action: "status") if you need the accepted task_id.`,
+      `2. Call fossil_workspace(action: "distill_capability", task_id: "<task_id>", capability_id: "<snake_case_id>", apply: true, summary: "<short summary>").`,
+      `3. Call fossil_workspace(action: "promote_capability", path: "${configPath}", entity: "<snake_case_id>", content: "<short summary>").`,
+      `Never include private memory/ files in capability promotions.`,
+      `</company_promotion_hint>`,
+    ].join("\n");
   }
 
   supportsTrustTiers() {
@@ -1898,10 +1944,12 @@ export class SessionService extends EventEmitter {
           id: id + "-u-" + index,
           role: "user",
           text:
-            turn.user.text.replace(
-              /<personal_uploads\b[^>]*>[\s\S]*?<\/personal_uploads>\s*/gi,
-              "",
-            ) || turn.user.text,
+            turn.user.text
+              .replace(
+                /<(?:personal_uploads|company_promotion_hint)\b[^>]*>[\s\S]*?<\/(?:personal_uploads|company_promotion_hint)>\s*/gi,
+                "",
+              )
+              .trim() || turn.user.text,
           components: [],
           createdAt: new Date(result.created_at_ms).toISOString(),
         });
@@ -1954,6 +2002,7 @@ export class SessionService extends EventEmitter {
     rawUserText,
     forceStatusPreamble,
     uploadsHint = "",
+    promotionHint = "",
   ) {
     const speakerBody = formatPromptWithSpeaker(
       rawUserText,
@@ -1980,6 +2029,7 @@ export class SessionService extends EventEmitter {
       if (handoff) parts.push(handoff);
     }
     if (vaultHint) parts.push(vaultHint);
+    if (promotionHint) parts.push(promotionHint);
     if (uploadsHint) parts.push(uploadsHint);
     parts.push(speakerBody);
     return parts.join("\n\n");
@@ -2126,12 +2176,13 @@ export class SessionService extends EventEmitter {
         resolvedChatType,
       );
       const vaultHint = buildVaultLoginHint(text, effectiveTrustTier, this.env);
-      const uploadsHint = await this._buildPersonalUploadsHint(
-        cleanActorId,
-        effectiveTrustTier,
-      );
+      const [uploadsHint, promotionHint] = await Promise.all([
+        this._buildPersonalUploadsHint(cleanActorId, effectiveTrustTier),
+        this._buildCompanyPromotionHint(text, cleanActorId, effectiveTrustTier),
+      ]);
       const directParts = [];
       if (vaultHint) directParts.push(vaultHint);
+      if (promotionHint) directParts.push(promotionHint);
       if (uploadsHint) directParts.push(uploadsHint);
       directParts.push(speakerBody);
       const promptParams = {
@@ -2347,10 +2398,10 @@ export class SessionService extends EventEmitter {
           turn.session = latestSession;
         }
       }
-      const repoUploadsHint = await this._buildPersonalUploadsHint(
-        cleanActorId,
-        effectiveTrustTier,
-      );
+      const [repoUploadsHint, repoPromotionHint] = await Promise.all([
+        this._buildPersonalUploadsHint(cleanActorId, effectiveTrustTier),
+        this._buildCompanyPromotionHint(text, cleanActorId, effectiveTrustTier),
+      ]);
       const buildDispatchParams = () => {
         const effectivePrompt = this._buildRepoPromptPayload(
           repoStore,
@@ -2364,6 +2415,7 @@ export class SessionService extends EventEmitter {
           text,
           routed.forceStatusPreamble,
           repoUploadsHint,
+          repoPromotionHint,
         );
         const params = {
           text: effectivePrompt,

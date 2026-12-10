@@ -14,6 +14,10 @@ import { createAiGateway } from "./ai-gateway.mjs";
 import { createCheckinScheduler } from "./checkin-scheduler.mjs";
 import { createPersonalDocumentStore } from "./personal-documents.mjs";
 import { createBrandingStore } from "./branding-store.mjs";
+import {
+  CompanyControlPlane,
+  createCompanyControlPlane,
+} from "./company-control-plane.mjs";
 
 // The standalone, channel-agnostic layer in front of omos. It owns the native
 // host pool, durable thread-repository state, control-plane primitives
@@ -48,6 +52,7 @@ export async function createGateway({
   offboardWebhookUrl = null,
   k8sTransport = null,
   brandingStore = null,
+  companyControlPlane = undefined,
 }) {
   const native = new NativePool({
     binary,
@@ -99,6 +104,30 @@ export async function createGateway({
         stateDir: resolvedControlPlaneDir,
         env,
       });
+    const shouldAutoCompanyControlPlane =
+      companyControlPlane !== false &&
+      env?.OMOS_COMPANY_CONTROL_PLANE !== "0" &&
+      (Boolean(companyControlPlane) ||
+        !createClient ||
+        env?.OMOS_COMPANY_CONTROL_PLANE === "1");
+    const resolvedCompanyControlPlane =
+      companyControlPlane && typeof companyControlPlane === "object"
+        ? companyControlPlane
+        : shouldAutoCompanyControlPlane
+          ? createCompanyControlPlane({ binary, env })
+          : null;
+    if (
+      resolvedCompanyControlPlane?.enabled &&
+      typeof resolvedCompanyControlPlane.start === "function"
+    ) {
+      try {
+        await resolvedCompanyControlPlane.start();
+      } catch (err) {
+        console.warn(
+          `[gateway] CompanyControlPlane start warning: ${err?.message || err}`,
+        );
+      }
+    }
     const resolvedAuthRevokeUrl =
       typeof env?.AUTH_REVOKE_WEBHOOK_URL === "string" &&
       env.AUTH_REVOKE_WEBHOOK_URL.trim()
@@ -187,6 +216,20 @@ export async function createGateway({
         stateDir: resolvedControlPlaneDir,
         sandboxDispatcher: sandboxes,
         env,
+        onMint:
+          resolvedCompanyControlPlane?.enabled &&
+          typeof resolvedCompanyControlPlane.ensureActorPromotionConfig ===
+            "function"
+            ? (minted) =>
+                resolvedCompanyControlPlane.ensureActorPromotionConfig(
+                  minted.actorId,
+                  {
+                    name: minted.name,
+                    role: minted.role,
+                    fleetRole: minted.fleetRole,
+                  },
+                )
+            : null,
         onRevoke: combinedOnRevoke,
         offboardWebhookUrl,
         fetchImpl,
@@ -237,6 +280,42 @@ export async function createGateway({
     }
     if (typeof sessions.setActors === "function") {
       sessions.setActors(actors);
+    }
+    if (
+      typeof sessions.setCompanyControlPlane === "function" &&
+      resolvedCompanyControlPlane
+    ) {
+      sessions.setCompanyControlPlane(resolvedCompanyControlPlane);
+    }
+    if (
+      resolvedCompanyControlPlane?.enabled &&
+      resolvedCompanyControlPlane.started &&
+      typeof resolvedCompanyControlPlane.ensureActorPromotionConfig ===
+        "function"
+    ) {
+      void (async () => {
+        try {
+          await resolvedCompanyControlPlane.ensureActorPromotionConfig(
+            "local-owner",
+            { name: "Workspace owner", role: "Owner", fleetRole: "owner" },
+          );
+          for (const actor of actors.listActors()) {
+            if (actor?.status !== "active") continue;
+            await resolvedCompanyControlPlane.ensureActorPromotionConfig(
+              actor.actorId,
+              {
+                name: actor.name,
+                role: actor.role,
+                fleetRole: actor.fleetRole,
+              },
+            );
+          }
+        } catch (err) {
+          console.warn(
+            `[gateway] CompanyControlPlane actor promotion backfill warning: ${err?.message || err}`,
+          );
+        }
+      })();
     }
     if (typeof sessions.setRunnerMode === "function" && sandboxes?.runnerMode) {
       sessions.setRunnerMode(sandboxes.runnerMode);
@@ -461,11 +540,15 @@ export async function createGateway({
       checkins: resolvedCheckins,
       personalDocuments: resolvedPersonalDocuments,
       branding: resolvedBranding,
+      companyControlPlane: resolvedCompanyControlPlane,
       publicOrigin,
       env,
     });
     const close = async () => {
       resolvedCheckins.stop();
+      if (typeof resolvedCompanyControlPlane?.close === "function") {
+        await resolvedCompanyControlPlane.close().catch(() => {});
+      }
       if (typeof actors?.close === "function") actors.close();
       else if (typeof actors?.flushSync === "function") actors.flushSync();
       await native.close();
@@ -483,6 +566,7 @@ export async function createGateway({
       checkins: resolvedCheckins,
       personalDocuments: resolvedPersonalDocuments,
       branding: resolvedBranding,
+      companyControlPlane: resolvedCompanyControlPlane,
       auth,
       handle,
       close,
@@ -494,7 +578,20 @@ export async function createGateway({
   }
 }
 
-export { NativeClient, NativePool, buildNativeEnv } from "./native-client.mjs";
+export {
+  NativeClient,
+  NativePool,
+  buildNativeEnv,
+  CONTROL_PLANE_SECRET_ENV_KEYS,
+  NATIVE_RUNTIME_ALLOWED_ENV_KEYS,
+} from "./native-client.mjs";
+export {
+  CompanyControlPlane,
+  createCompanyControlPlane,
+  ACTOR_PROMOTION_ACTIONS,
+  ACTOR_PROMOTION_PATHS,
+  toCompanySafeIdentity,
+} from "./company-control-plane.mjs";
 export {
   ThreadRepoStore,
   TRUST_TIERS,

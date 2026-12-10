@@ -816,6 +816,7 @@ resource "kubernetes_stateful_set_v1" "gateway" {
             chmod g-s /data/omos-home/.fx 2>/dev/null || true
             chmod 0700 /data/omos-home/.fx 2>/dev/null || true
             [ -f /data/omos-home/.fx/settings.json ] && chmod 0600 /data/omos-home/.fx/settings.json 2>/dev/null || true
+            [ -f /data/omos-home/.fx/settings.lock ] && chmod 0600 /data/omos-home/.fx/settings.lock 2>/dev/null || true
             if [ -n "$${LITESTREAM_S3_BUCKET:-}" ]; then
               litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/workspace/omos/omos.fossil
               litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/omos-home/thread-repos/threads.sqlite
@@ -927,6 +928,18 @@ resource "kubernetes_stateful_set_v1" "gateway" {
           env {
             name  = "HOME"
             value = "/data/omos-home"
+          }
+          env {
+            name  = "OMOS_CONTRACT_REVIEW"
+            value = "1"
+          }
+          env {
+            name  = "FX_CONTRACT_REVIEW"
+            value = "1"
+          }
+          env {
+            name  = "OMOS_TRUNK_CONTRACT_REVIEW"
+            value = "1"
           }
           env {
             name  = "OMOS_BROWSER_ALLOW_LOCAL_FALLBACK"
