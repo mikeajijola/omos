@@ -941,7 +941,8 @@ test("/web enforces owner-only auth and mints signed /?t=<token> Web UI link val
     const webMsg = tgCalls.at(-1);
     const btn = webMsg.body.reply_markup.inline_keyboard[0][0];
     assert.equal(btn.text, "🌐 Open OmniSeed Workspace");
-    const parsedUrl = new URL(btn.url);
+    const parsedUrl = new URL(btn.web_app.url);
+    assert.equal(btn.url, undefined);
     assert.equal(parsedUrl.origin, "https://sandbox.example.sslip.io");
     assert.equal(parsedUrl.pathname, "/");
     const token = parsedUrl.searchParams.get("t");

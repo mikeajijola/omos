@@ -5223,13 +5223,30 @@ function getNeoSignedUrl(userId) {
   }
 }
 
-function getPublicBrowserUrl() {
+function getPublicWorkspaceOrigin() {
   const host = String(process.env.PUBLIC_HOST || "").trim();
   if (!host) return "";
-  const origin = /^https?:\/\//i.test(host)
+  return /^https?:\/\//i.test(host)
     ? host.replace(/\/+$/, "")
     : `https://${host}`;
-  return `${origin}/browser`;
+}
+
+function getPublicWorkspaceUrl() {
+  const origin = getPublicWorkspaceOrigin();
+  return origin ? `${origin}/` : "";
+}
+
+function getPublicBrowserUrl() {
+  const origin = getPublicWorkspaceOrigin();
+  return origin ? `${origin}/browser` : "";
+}
+
+function buildInlineWebButton(text, targetUrl, { isGroup = false } = {}) {
+  const cleanUrl = String(targetUrl || "").trim();
+  if (!isGroup && /^https:\/\//i.test(cleanUrl)) {
+    return { text, web_app: { url: cleanUrl } };
+  }
+  return { text, url: cleanUrl };
 }
 
 function buildNeoKeyboard(chatId, userId, includeUrlFallback = true) {
@@ -5252,7 +5269,8 @@ function buildNeoKeyboard(chatId, userId, includeUrlFallback = true) {
 function buildUiKeyboard(chatId, userId, branding = null) {
   const companyName = String(branding?.companyName || "").trim();
   const wsLabel = companyName ? `Open ${companyName} Workspace` : "Open Workspace";
-  const rows = [[{ text: `🌐 ${wsLabel}`, url: getOpenCodePublicUrl() }]];
+  const isGroup = Number(chatId) < 0;
+  const rows = [[buildInlineWebButton(`🌐 ${wsLabel}`, getOpenCodePublicUrl(), { isGroup })]];
   const neoKb = buildNeoKeyboard(chatId, userId, false);
   if (neoKb) {
     rows.push(...neoKb.inline_keyboard);
@@ -5289,7 +5307,7 @@ function buildOpenBrowserKeyboard(chatId, userId, isGroup = false) {
   const browserUrl = getPublicBrowserUrl();
   if (browserUrl) {
     return {
-      inline_keyboard: [[{ text: "🌐 Open Browser", url: browserUrl }]],
+      inline_keyboard: [[buildInlineWebButton("🌐 Open Browser", browserUrl, { isGroup: false })]],
     };
   }
   if (state.allowedUserIds.includes(userId)) {
@@ -6378,23 +6396,78 @@ function gatewayToolSteps(sessionID) {
   return steps;
 }
 
+const TG_RICH_MARKDOWN_RE =
+  /(?:\*\*[^*\n]+\*\*|__[^_\n]+__|(?:^|\n)[ \t]*[-*+][ \t]+\S|(?:^|\n)[ \t]*#{1,6}[ \t]+\S|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/;
+
+function telegramMarkdownRichnessScore(text) {
+  if (typeof text !== "string" || !text) return 0;
+  let score = 0;
+  const bolds = text.match(/\*\*[^*\n]+\*\*|__[^_\n]+__/g);
+  if (bolds) score += bolds.length * 3;
+  const bullets = text.match(/(?:^|\n)[ \t]*[-*+][ \t]+\S/g);
+  if (bullets) score += bullets.length * 2;
+  const headings = text.match(/(?:^|\n)[ \t]*#{1,6}[ \t]+\S/g);
+  if (headings) score += headings.length * 2;
+  const codes = text.match(/`[^`\n]+`/g);
+  if (codes) score += codes.length * 2;
+  const links = text.match(/\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/g);
+  if (links) score += links.length * 2;
+  return score;
+}
+
+function normalizePlainMarkdownForCompare(text) {
+  return String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/[*`]/g, "")
+    .replace(/(^|\n)[ \t]*#{1,6}[ \t]+/g, "$1")
+    .replace(/(^|\n)[ \t]*[-+•][ \t]+/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function preferRicherMarkdownText(incomingText, existingText) {
+  const incoming = typeof incomingText === "string" ? incomingText : "";
+  const existing = typeof existingText === "string" ? existingText : "";
+  if (!incoming.trim()) return existing;
+  if (!existing.trim()) return incoming;
+  if (
+    TG_RICH_MARKDOWN_RE.test(existing) &&
+    telegramMarkdownRichnessScore(existing) > telegramMarkdownRichnessScore(incoming) &&
+    normalizePlainMarkdownForCompare(existing) === normalizePlainMarkdownForCompare(incoming)
+  ) {
+    return existing;
+  }
+  return incoming;
+}
+
 // Fold text carried by a gateway envelope into both the durable transcript and
 // the live run accumulator. `full` marks an authoritative answer (session /
 // message.replace / complete) which replaces streamed deltas instead of being
-// appended to them. This mirrors the way session-service.mjs folds `accept`
-// events into `turn.text`, and guarantees a final reply even when the gateway
-// delivers the answer only in a terminal event with no preceding `text` delta.
+// appended to them. Never let terminal-stripped plain text downgrade richer
+// streamed Markdown covering the same text.
 function foldGatewayText(sessionID, text, run, { full = false } = {}) {
   if (typeof text !== "string" || !text.length) return;
-  let asst = null;
+  let asst = [...transcript(sessionID)].reverse().find((m) => m.role === "assistant" && m.open);
+  let nextText = text;
   if (full) {
-    // An authoritative answer supersedes partial deltas held in the open
-    // message. Never touch assistant messages from already completed turns.
-    asst = [...transcript(sessionID)].reverse().find((m) => m.role === "assistant" && m.open);
+    const existingTranscriptText = asst
+      ? (asst.content || [])
+          .filter((p) => p.type === "text" && typeof p.text === "string")
+          .map((p) => p.text)
+          .join("")
+      : "";
+    const existingRunText = run?.textByMsg
+      ? (run.textOrder.length
+          ? run.textOrder.map((id) => run.textByMsg.get(id))
+          : Array.from(run.textByMsg.values()))
+          .filter(Boolean)
+          .join("\n\n")
+      : "";
+    nextText = preferRicherMarkdownText(
+      text,
+      preferRicherMarkdownText(existingTranscriptText, existingRunText),
+    );
     if (asst) asst.content = (asst.content || []).filter((p) => p.type !== "text");
-  }
-  if (!asst) {
-    asst = [...transcript(sessionID)].reverse().find((m) => m.role === "assistant" && m.open);
   }
   if (!asst) {
     asst = { role: "assistant", createdAt: Date.now(), open: true, content: [] };
@@ -6405,7 +6478,7 @@ function foldGatewayText(sessionID, text, run, { full = false } = {}) {
     tp = { type: "text", text: "" };
     asst.content.push(tp);
   }
-  tp.text = full ? text : tp.text + text;
+  tp.text = full ? nextText : tp.text + nextText;
   if (run) {
     if (full) {
       run.textByMsg.clear();
@@ -6416,7 +6489,7 @@ function foldGatewayText(sessionID, text, run, { full = false } = {}) {
       run.textOrder.push(mid);
       run.textByMsg.set(mid, "");
     }
-    run.textByMsg.set(mid, full ? text : run.textByMsg.get(mid) + text);
+    run.textByMsg.set(mid, full ? nextText : run.textByMsg.get(mid) + nextText);
     if (!full) run.scheduleUpdate();
   }
   saveRegistry();
@@ -7103,7 +7176,7 @@ async function deliverTurnResult({
         .join("\n\n")
         .trim()
     : "";
-  const text = activity.text || streamedText;
+  const text = preferRicherMarkdownText(activity.text, streamedText);
   const { thinking, toolsUsed, toolSteps, images } = activity;
   const turnError = typeof runCtx?.turnError === "string" ? runCtx.turnError.trim() : "";
 
@@ -8185,27 +8258,32 @@ function formatBrandTitle(branding = null) {
   return companyName;
 }
 
-function buildStartMessagePayload(branding = null) {
+function buildStartMessagePayload(branding = null, { isGroup = false } = {}) {
   const brandTitle = formatBrandTitle(branding);
   const tagline = String(branding?.tagline || "").trim();
   const channelGreeting = String(branding?.channelGreeting || "").trim();
+  const bodyText =
+    channelGreeting ||
+    "Ask a question, share a file, or send a voice note to get started.";
   const lines = [`<b>${escapeHtml(brandTitle)}</b>`];
   if (tagline) {
     lines.push(`<i>${escapeHtml(tagline)}</i>`);
   }
-  lines.push(
-    escapeHtml(
-      channelGreeting ||
-        "Ask a question, share a file, or send a voice note to get started.",
-    ),
-  );
-  lines.push("Choose an option below or type /help anytime.");
+  lines.push("");
+  lines.push(escapeHtml(bodyText));
+  if (!/(?:^|\s)\/help\b/i.test(bodyText)) {
+    lines.push("Choose an option below or type /help anytime.");
+  }
+  const workspaceUrl = getPublicWorkspaceUrl();
+  const openWorkspaceBtn = workspaceUrl
+    ? buildInlineWebButton("🌐 Open Workspace", workspaceUrl, { isGroup })
+    : { text: "🌐 Open Workspace", callback_data: "open_web" };
   return {
     text: lines.join("\n"),
     reply_markup: {
       inline_keyboard: [
         [
-          { text: "🌐 Open Workspace", callback_data: "open_web" },
+          openWorkspaceBtn,
           { text: "📖 Commands & Help", callback_data: "show_help" },
         ],
       ],
@@ -8253,10 +8331,14 @@ function buildHelpMessagePayload({
         `/proposals · /traces [on|off] · /lock`
       : "";
 
+  const workspaceUrl = getPublicWorkspaceUrl();
+  const openWorkspaceBtn = workspaceUrl
+    ? buildInlineWebButton("🌐 Open Workspace", workspaceUrl, { isGroup })
+    : { text: "🌐 Open Workspace", callback_data: "open_web" };
   return {
     text: `<b>${escapeHtml(brandTitle)}</b>${greetingBlock}${personalSection}${adminSection}${ownerSection}`,
     reply_markup: {
-      inline_keyboard: [[{ text: "🌐 Open Workspace", callback_data: "open_web" }]],
+      inline_keyboard: [[openWorkspaceBtn]],
     },
   };
 }
@@ -8340,7 +8422,7 @@ async function sendWebSignInCard({
         `Owner-only single-use 5-minute sign-in link (use /lock anytime to revoke active sessions):`,
       reply_markup: {
         inline_keyboard: [
-          [{ text: `🌐 Open ${companyTitle} Workspace`, url: signedUrl }],
+          [buildInlineWebButton(`🌐 Open ${companyTitle} Workspace`, signedUrl, { isGroup })],
         ],
       },
     });
@@ -8437,7 +8519,7 @@ async function sendWebSignInCard({
         `Personal 1-tap sign-in link for <b>${escapeHtml(displayActorName)}</b> (single-use, expires in 15 minutes):`,
       reply_markup: {
         inline_keyboard: [
-          [{ text: `🌐 Open ${companyTitle} Workspace`, url: signInUrl }],
+          [buildInlineWebButton(`🌐 Open ${companyTitle} Workspace`, signInUrl, { isGroup })],
         ],
       },
     });
@@ -10563,7 +10645,7 @@ async function handleUpdate(update) {
 
   if (!imageAttachmentMeta && !audioAttachmentMeta && text === "/start") {
     const branding = await getLiveBranding();
-    const startPayload = buildStartMessagePayload(branding);
+    const startPayload = buildStartMessagePayload(branding, { isGroup });
     await tgSendHtmlSafe({
       chat_id: chatId,
       ...(threadId ? { message_thread_id: threadId } : {}),
@@ -11269,7 +11351,7 @@ async function handleUpdate(update) {
             `🌐 <b>${escapeHtml(companyTitle)} Private Browser</b>\n` +
             `Open your dedicated private browser:`,
           reply_markup: {
-            inline_keyboard: [[{ text: "🌐 Open Browser", url: browserUrl }]],
+            inline_keyboard: [[buildInlineWebButton("🌐 Open Browser", browserUrl, { isGroup: false })]],
           },
         });
         return;
@@ -11473,7 +11555,9 @@ if (require.main === module) {
     revokeAllNeoSessions,
     buildNeoKeyboard,
     buildUiKeyboard,
+    buildInlineWebButton,
     buildOpenBrowserKeyboard,
+    preferRicherMarkdownText,
     didTurnUseBrowserTools,
     sanitizeUserFacingReplyText,
     describeHumanProgressStatus,

@@ -444,7 +444,7 @@ export class WorkspaceBrowser {
         "content-type": "text/html; charset=utf-8",
         "cache-control": "no-store",
         "content-security-policy":
-          "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data: blob:; frame-ancestors 'self'; base-uri 'none'",
+          "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src data: blob:; frame-ancestors 'self' https://web.telegram.org; base-uri 'none'",
         "x-content-type-options": "nosniff",
       });
       res.end(

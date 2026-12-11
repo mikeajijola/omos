@@ -1550,6 +1550,9 @@ export async function createApplication({
         ) {
           return send(res, 404, { error: "Not found" });
         }
+        const frameAncestors = adminRequest
+          ? "frame-ancestors 'none'"
+          : "frame-ancestors 'self' https://web.telegram.org";
         if (url.pathname === "/welcome" || url.pathname === "/welcome/") {
           const { branding, cssVars } = brandingStore.getPublicPayload();
           const inviteToken =
@@ -1569,8 +1572,8 @@ export async function createApplication({
           res.writeHead(200, {
             "content-type": "text/html; charset=utf-8",
             "cache-control": "no-store",
-            "content-security-policy":
-              "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data: blob:; font-src data:; base-uri 'none'; form-action 'self'; frame-ancestors 'self'",
+            "content-security-policy": `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data: blob:; font-src data:; base-uri 'none'; form-action 'self'; ${frameAncestors}`,
+            ...(adminRequest ? { "x-frame-options": "DENY" } : {}),
             "x-content-type-options": "nosniff",
           });
           res.end(html);
@@ -1601,7 +1604,8 @@ export async function createApplication({
           "content-type": "text/html; charset=utf-8",
           "cache-control": "no-store",
           "set-cookie": `${cookieName(req)}=${cookie}; HttpOnly; SameSite=Strict; Path=/${secureCookie ? "; Secure" : ""}`,
-          "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; frame-src 'self' blob:; connect-src 'self' data: blob:; img-src 'self' https: data: blob:; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'`,
+          "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; frame-src 'self' blob:; connect-src 'self' data: blob:; img-src 'self' https: data: blob:; font-src data:; base-uri 'none'; form-action 'none'; ${frameAncestors}`,
+          ...(adminRequest ? { "x-frame-options": "DENY" } : {}),
           "x-content-type-options": "nosniff",
         });
         res.end(html);

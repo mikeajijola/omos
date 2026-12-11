@@ -170,6 +170,78 @@ function coerceEventText(value) {
   return "";
 }
 
+const RICH_MARKDOWN_RE =
+  /(?:\*\*[^*\n]+\*\*|__[^_\n]+__|(?:^|\n)[ \t]*[-*+][ \t]+\S|(?:^|\n)[ \t]*#{1,6}[ \t]+\S|`[^`\n]+`|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/;
+
+function markdownRichnessScore(text) {
+  if (typeof text !== "string" || !text) return 0;
+  let score = 0;
+  const bolds = text.match(/\*\*[^*\n]+\*\*|__[^_\n]+__/g);
+  if (bolds) score += bolds.length * 3;
+  const bullets = text.match(/(?:^|\n)[ \t]*[-*+][ \t]+\S/g);
+  if (bullets) score += bullets.length * 2;
+  const headings = text.match(/(?:^|\n)[ \t]*#{1,6}[ \t]+\S/g);
+  if (headings) score += headings.length * 2;
+  const codes = text.match(/`[^`\n]+`/g);
+  if (codes) score += codes.length * 2;
+  const links = text.match(/\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)/g);
+  if (links) score += links.length * 2;
+  return score;
+}
+
+function normalizePlainMarkdownComparison(text) {
+  return String(text || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/[*`]/g, "")
+    .replace(/(^|\n)[ \t]*#{1,6}[ \t]+/g, "$1")
+    .replace(/(^|\n)[ \t]*[-+•][ \t]+/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function selectResultMarkdownText({
+  finalSource = null,
+  finalOutput = null,
+  output = null,
+  streamedText = "",
+} = {}) {
+  const rawSource =
+    typeof finalSource === "string" && finalSource.trim() ? finalSource : null;
+  if (rawSource) return rawSource;
+
+  const finalOut =
+    typeof finalOutput === "string" && finalOutput.trim() ? finalOutput : null;
+  const streamed =
+    typeof streamedText === "string" && streamedText.trim()
+      ? streamedText
+      : null;
+  const rawOut = typeof output === "string" && output.trim() ? output : null;
+
+  if (finalOut) {
+    const finalNorm = normalizePlainMarkdownComparison(finalOut);
+    const finalScore = markdownRichnessScore(finalOut);
+    if (
+      streamed &&
+      RICH_MARKDOWN_RE.test(streamed) &&
+      markdownRichnessScore(streamed) > finalScore &&
+      normalizePlainMarkdownComparison(streamed) === finalNorm
+    ) {
+      return streamed;
+    }
+    if (
+      rawOut &&
+      RICH_MARKDOWN_RE.test(rawOut) &&
+      markdownRichnessScore(rawOut) > finalScore &&
+      normalizePlainMarkdownComparison(rawOut) === finalNorm
+    ) {
+      return rawOut;
+    }
+    return finalOut;
+  }
+
+  return rawOut || streamed || "";
+}
+
 const LOGIN_PROMPT_RE =
   /\b(?:log\s*in|login|sign\s*in|signin|password|2fa|two-factor|otp|authenticate)\b/i;
 
@@ -1328,7 +1400,12 @@ export class SessionService extends EventEmitter {
           ? data.data.final_source
           : null;
       const resultText = flattenUtf8(
-        rawSource || data.data.final_output || data.data.output || turn.text,
+        selectResultMarkdownText({
+          finalSource: rawSource,
+          finalOutput: data.data?.final_output,
+          output: data.data?.output,
+          streamedText: turn.text,
+        }),
       );
       turn.text = resultText;
       turn._textDeltas = 0;

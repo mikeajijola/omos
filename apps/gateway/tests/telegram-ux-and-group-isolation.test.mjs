@@ -8,10 +8,13 @@ import path from "node:path";
 import {
   SessionService,
   buildGroupSpeakerContextWrapper,
+  selectResultMarkdownText,
   stripInternalPromptWrappers,
 } from "../src/gateway/session-service.mjs";
 import { createGateway } from "../src/gateway/index.mjs";
+import { createApplication } from "../src/application.mjs";
 import { ensureActorNativeHome } from "../src/gateway/actor-workspace.mjs";
+import http from "node:http";
 
 class MockNativeClient extends EventEmitter {
   constructor() {
@@ -375,5 +378,180 @@ test("4. ensureActorNativeHome materializes host skills into both .fx/skills and
     );
   } finally {
     fs.rmSync(baseHome, { recursive: true, force: true });
+  }
+});
+
+test("5. Single-bubble turn_end with terminal-stripped final_output NEVER wipes streamed Markdown bold, bullets, or code", async () => {
+  const native = new MockNativeClient();
+  const sessions = new SessionService(native, { busyRetryDelayMs: 0 });
+  sessions.setNativeCapabilities(native.capabilities);
+
+  const streamedMarkdown = [
+    "* **Defined CoS:** Required for workers applying from outside the country (`out-of-country`).",
+    "* **Undefined CoS:** Required for workers switching inside the country.",
+  ].join("\n");
+  const strippedFinalOutput = [
+    " Defined CoS: Required for workers applying from outside the country (out-of-country).",
+    " Undefined CoS: Required for workers switching inside the country.",
+  ].join("\n");
+
+  const emittedSse = [];
+  native.onPrompt = (client, _params, opts) => {
+    client.emitNativeEvent(opts.id, { type: "session", id: "sess-single-bubble-md" }, "c1");
+    client.emitNativeEvent(opts.id, { type: "assistant_started" }, "c2");
+    client.emitNativeEvent(
+      opts.id,
+      { type: "text_delta", text: "* **Defined CoS:** Required for workers applying from outside the country (`out-of-country`).\n" },
+      "c3",
+    );
+    client.emitNativeEvent(
+      opts.id,
+      { type: "text_delta", text: "* **Undefined CoS:** Required for workers switching inside the country." },
+      "c4",
+    );
+    // Native result event omits final_source and carries terminal-stripped final_output
+    client.emitNativeEvent(
+      opts.id,
+      {
+        type: "result",
+        data: {
+          output: streamedMarkdown,
+          final_output: strippedFinalOutput,
+        },
+      },
+      "c5",
+    );
+    client.emitNativeEvent(opts.id, { type: "turn_end", exit_code: 0 }, "c6");
+  };
+
+  sessions.on("update", (turn, ev) => {
+    const projected = sessions.envelope(turn, ev);
+    if (projected) emittedSse.push(projected);
+  });
+
+  const turn = await sessions.prompt({
+    text: "In 2 short bold-titled bullets, explain Defined vs Undefined CoS",
+    requestId: "req-single-bubble-md-1",
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(turn.status, "completed");
+  assert.equal(turn.text, streamedMarkdown);
+  assert.match(turn.text, /\*\*Defined CoS:\*\*/);
+  assert.match(turn.text, /\*\*Undefined CoS:\*\*/);
+  assert.match(turn.text, /`out-of-country`/);
+
+  const completeEvt = emittedSse.find((e) => e.type === "complete");
+  assert.ok(completeEvt, "Expected complete SSE event");
+  assert.equal(completeEvt.data.message.text, streamedMarkdown);
+
+  // Direct helper edge checks:
+  // 1) No streamed deltas, but raw output has Markdown matching stripped final_output -> keeps raw output Markdown
+  assert.equal(
+    selectResultMarkdownText({
+      finalOutput: " Summary: Verified item.",
+      output: "- **Summary:** Verified item.",
+      streamedText: "",
+    }),
+    "- **Summary:** Verified item.",
+  );
+  // 2) Genuinely different authoritative final_output (not matching stale streamed text) -> prefers final_output
+  assert.equal(
+    selectResultMarkdownText({
+      finalOutput: "Final corrected answer.",
+      output: "Final corrected answer.",
+      streamedText: "**Earlier draft.**",
+    }),
+    "Final corrected answer.",
+  );
+});
+
+test("6. Employee origin CSP permits Telegram Web Mini App framing while Admin origin strictly enforces frame-ancestors none", async () => {
+  const tmp = await fsp.mkdtemp(path.join("/tmp/opencode", "gw-csp-origins-"));
+  const rawGet = (port, host, reqPath) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          method: "GET",
+          path: reqPath,
+          headers: { host, "x-forwarded-proto": "https" },
+        },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () =>
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              text: Buffer.concat(chunks).toString("utf8"),
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+
+  let app;
+  try {
+    app = await createApplication({
+      binary: "/nonexistent/fx",
+      project: path.join(tmp, "project"),
+      cacheRoot: path.join(tmp, "cache"),
+      repoDir: path.join(tmp, "repos"),
+      install: false,
+      token: "secret-csp-token",
+      publicOrigin: "https://workspace.example.test",
+      env: {
+        ...process.env,
+        HOME: tmp,
+        OMOS_ADMIN_HOST: "admin.workspace.example.test",
+      },
+      createClient: () => new MockNativeClient(),
+    });
+    const fakeBundle = {
+      script: "",
+      css: "",
+      projection: { records: [] },
+      sourceHash: "a".repeat(64),
+      bundleHash: "b".repeat(64),
+      workspace: "ws-csp",
+    };
+    app.artifacts.saved = fakeBundle;
+    app.artifacts.current = fakeBundle;
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const { port } = app.server.address();
+
+    const empRes = await rawGet(port, "workspace.example.test", "/");
+    assert.equal(empRes.status, 200);
+    assert.match(
+      String(empRes.headers["content-security-policy"] || ""),
+      /frame-ancestors 'self' https:\/\/web\.telegram\.org/,
+    );
+    assert.equal(empRes.headers["x-frame-options"], undefined);
+
+    const empWelcome = await rawGet(port, "workspace.example.test", "/welcome");
+    assert.equal(empWelcome.status, 200);
+    assert.match(
+      String(empWelcome.headers["content-security-policy"] || ""),
+      /frame-ancestors 'self' https:\/\/web\.telegram\.org/,
+    );
+
+    const adminRes = await rawGet(port, "admin.workspace.example.test", "/");
+    assert.equal(adminRes.status, 200);
+    assert.match(
+      String(adminRes.headers["content-security-policy"] || ""),
+      /frame-ancestors 'none'/,
+    );
+    assert.doesNotMatch(
+      String(adminRes.headers["content-security-policy"] || ""),
+      /web\.telegram\.org/,
+    );
+    assert.equal(adminRes.headers["x-frame-options"], "DENY");
+  } finally {
+    if (app) await app.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

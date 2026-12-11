@@ -897,9 +897,10 @@ test("5. One-tap /start pair_<CODE> pairs employee immediately and paired employ
     assert.match(steveWebReply.body.text, /Alex Chen/);
     assert.doesNotMatch(steveWebReply.body.text, /\u2014/);
     assert.equal(
-      steveWebReply.body.reply_markup.inline_keyboard[0][0].url,
+      steveWebReply.body.reply_markup.inline_keyboard[0][0].web_app?.url,
       `https://${EMPLOYEE_HOST}/auth/invite?token=inv_alex-chen_15m`,
     );
+    assert.equal(steveWebReply.body.reply_markup.inline_keyboard[0][0].url, undefined);
 
     // 3. Isabel sends /web in DM -> receives HER own personal /auth/invite link (invisible multi-actor routing!)
     await bot.handleUpdate({
@@ -916,7 +917,7 @@ test("5. One-tap /start pair_<CODE> pairs employee immediately and paired employ
     const isabelWebReply = tgCalls.filter((c) => c.method === "sendMessage").at(-1);
     assert.match(isabelWebReply.body.text, /Maya Patel/);
     assert.equal(
-      isabelWebReply.body.reply_markup.inline_keyboard[0][0].url,
+      isabelWebReply.body.reply_markup.inline_keyboard[0][0].web_app?.url,
       `https://${EMPLOYEE_HOST}/auth/invite?token=inv_maya-patel_15m`,
     );
 
@@ -1067,7 +1068,7 @@ test("6. Paired Owner (in allowedUserIds AND bound to active fleet owner actor) 
     assert.match(webReply.body.text, /Acme Legal Workspace/);
     assert.match(webReply.body.text, /Founder Owner/);
     assert.equal(
-      webReply.body.reply_markup.inline_keyboard[0][0].url,
+      webReply.body.reply_markup.inline_keyboard[0][0].web_app?.url,
       "https://acme.example.com/auth/invite?token=owner-actor-invite-tok",
     );
   } finally {
@@ -1190,20 +1191,50 @@ test("7. Executive Telegram UX polish: brand-pure 7-command menu, split /start v
       },
     });
     const startMsg = tgCalls.filter((c) => c.method === "sendMessage").at(-1);
-    assert.match(startMsg.body.text, /<b>Northstar · Lex<\/b>/);
-    assert.match(startMsg.body.text, /<i>Executive advisory workspace<\/i>/);
-    assert.match(startMsg.body.text, /Ready whenever you are\./);
+    assert.match(startMsg.body.text, /<b>Northstar · Lex<\/b>\n<i>Executive advisory workspace<\/i>\n\nReady whenever you are\./);
+    assert.match(startMsg.body.text, /Choose an option below or type \/help anytime\./);
     assert.doesNotMatch(startMsg.body.text, /Repo:|Mode:|Traces:|OpenCode|omos|BrowserOS|\u2014/i);
     const startBtns = startMsg.body.reply_markup.inline_keyboard.flat();
-    assert.deepEqual(
-      startBtns.map((b) => ({ text: b.text, data: b.callback_data })),
-      [
-        { text: "🌐 Open Workspace", data: "open_web" },
-        { text: "📖 Commands & Help", data: "show_help" },
-      ],
-    );
+    assert.deepEqual(startBtns, [
+      { text: "🌐 Open Workspace", web_app: { url: `https://${EMPLOYEE_HOST}/` } },
+      { text: "📖 Commands & Help", callback_data: "show_help" },
+    ]);
 
-    // 2. /help -> scannable Personal + DM Admin commands, zero duplicate /web, zero developer buttons
+    // 1b. /start omits duplicate /help when channelGreeting already mentions /help, and uses url fallback in group chats
+    const dedupStart = bot.buildStartMessagePayload(
+      {
+        companyName: "Northstar",
+        assistantName: "Lex",
+        tagline: "Executive advisory workspace",
+        channelGreeting: "Ask a question, upload a file, or type /help for commands.",
+      },
+      { isGroup: false },
+    );
+    assert.match(
+      dedupStart.text,
+      /<b>Northstar · Lex<\/b>\n<i>Executive advisory workspace<\/i>\n\nAsk a question, upload a file, or type \/help for commands\./,
+    );
+    assert.equal((dedupStart.text.match(/\/help\b/g) || []).length, 1, "Must omit redundant second /help");
+    assert.deepEqual(dedupStart.reply_markup.inline_keyboard[0][0], {
+      text: "🌐 Open Workspace",
+      web_app: { url: `https://${EMPLOYEE_HOST}/` },
+    });
+
+    const groupStart = bot.buildStartMessagePayload(
+      {
+        companyName: "Northstar",
+        assistantName: "Lex",
+        tagline: "Executive advisory workspace",
+        channelGreeting: "Ready in this group.",
+      },
+      { isGroup: true },
+    );
+    assert.deepEqual(groupStart.reply_markup.inline_keyboard[0][0], {
+      text: "🌐 Open Workspace",
+      url: `https://${EMPLOYEE_HOST}/`,
+    });
+
+    // 2. /help -> scannable Personal + DM Admin commands, zero duplicate /web, zero developer buttons, native web_app in DM vs url in group
     await bot.handleUpdate({
       update_id: 9402,
       message: {
@@ -1218,6 +1249,53 @@ test("7. Executive Telegram UX polish: brand-pure 7-command menu, split /start v
     assert.doesNotMatch(helpMsg.body.text, /Repo:|Mode:|OpenCode|omos|BrowserOS|🌿 Branches|\u2014/i);
     const helpBtns = helpMsg.body.reply_markup.inline_keyboard.flat();
     assert.equal(helpBtns.some((b) => /show_branches|show_sessions|new_session/.test(b.callback_data || "")), false);
+    assert.deepEqual(helpBtns, [
+      { text: "🌐 Open Workspace", web_app: { url: `https://${EMPLOYEE_HOST}/` } },
+    ]);
+    const groupHelp = bot.buildHelpMessagePayload({
+      branding: { companyName: "Northstar" },
+      isOwner: false,
+      isAdmin: false,
+      isGroup: true,
+    });
+    assert.deepEqual(groupHelp.reply_markup.inline_keyboard[0][0], {
+      text: "🌐 Open Workspace",
+      url: `https://${EMPLOYEE_HOST}/`,
+    });
+
+    // 2b. /browser in DM -> native web_app Mini App button
+    tgCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 9403,
+      message: {
+        message_id: 303,
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, first_name: "Founder" },
+        text: "/browser",
+      },
+    });
+    const browserCmdMsg = tgCalls.filter((c) => c.method === "sendMessage").at(-1);
+    assert.ok(browserCmdMsg);
+    assert.deepEqual(browserCmdMsg.body.reply_markup.inline_keyboard, [
+      [{ text: "🌐 Open Browser", web_app: { url: `https://${EMPLOYEE_HOST}/browser` } }],
+    ]);
+
+    // 2c. /admin ALWAYS stays external browser url (NEVER web_app!)
+    tgCalls.length = 0;
+    await bot.handleUpdate({
+      update_id: 9404,
+      message: {
+        message_id: 304,
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, first_name: "Founder" },
+        text: "/admin",
+      },
+    });
+    const adminCmdMsg = tgCalls.filter((c) => c.method === "sendMessage").at(-1);
+    assert.ok(adminCmdMsg);
+    const adminBtn = adminCmdMsg.body.reply_markup.inline_keyboard[0][0];
+    assert.ok(adminBtn.url && adminBtn.url.startsWith(`https://${ADMIN_HOST}/`), "Admin must use external url");
+    assert.equal(adminBtn.web_app, undefined, "Admin button must NEVER use web_app");
 
     // 3. Check-in poll sends HTML with disable_web_page_preview: true
     tgCalls.length = 0;
@@ -1264,8 +1342,44 @@ test("7. Executive Telegram UX polish: brand-pure 7-command menu, split /start v
     assert.match(browserEdit.body.text, /<b>Account:<\/b> Verified/);
     assert.match(browserEdit.body.text, /<a href="https:\/\/example\.com">Portal<\/a>/);
     assert.deepEqual(browserEdit.body.reply_markup.inline_keyboard, [
-      [{ text: "🌐 Open Browser", url: `https://${EMPLOYEE_HOST}/browser` }],
+      [{ text: "🌐 Open Browser", web_app: { url: `https://${EMPLOYEE_HOST}/browser` } }],
     ]);
+    assert.equal(browserEdit.body.parse_mode, "HTML");
+
+    // 4b. Single-bubble turn_end edit preserves <b> and • bullets even if complete envelope carries terminal-stripped plain text
+    tgCalls.length = 0;
+    const singleRunCtx = {
+      branch: "main",
+      chatType: "private",
+      trustTier: "private",
+      cachedToolSteps: [],
+      textByMsg: new Map(),
+      textOrder: [],
+      scheduleUpdate: () => {},
+    };
+    const streamedMd =
+      "* **Defined CoS:** Required for overseas visa applicants.\n* **Undefined CoS:** Used for in-country applicants.";
+    const strippedPlain =
+      " Defined CoS: Required for overseas visa applicants.\n Undefined CoS: Used for in-country applicants.";
+    bot.foldGatewayText("ses-single-bubble-edit", streamedMd, singleRunCtx, { full: false });
+    // Simulate terminal-stripped complete envelope arriving at turn_end
+    bot.foldGatewayText("ses-single-bubble-edit", strippedPlain, singleRunCtx, { full: true });
+    await bot.deliverTurnResult({
+      chatId: OWNER_ID,
+      threadId: undefined,
+      sessionID: "ses-single-bubble-edit",
+      userId: OWNER_ID,
+      statusMsg: { message_id: 779 },
+      startedAt: Date.now() - 1000,
+      anchorMessageId: null,
+      runCtx: singleRunCtx,
+      skipIfEmpty: false,
+    });
+    const singleBubbleEdit = tgCalls.find((c) => c.method === "editMessageText");
+    assert.ok(singleBubbleEdit, "Expected single-bubble editMessageText");
+    assert.equal(singleBubbleEdit.body.parse_mode, "HTML");
+    assert.match(singleBubbleEdit.body.text, /• <b>Defined CoS:<\/b> Required for overseas visa applicants\./);
+    assert.match(singleBubbleEdit.body.text, /• <b>Undefined CoS:<\/b> Used for in-country applicants\./);
 
     // 5. Same browser tool in a GROUP chat MUST NEVER attach a personal Open Browser button!
     tgCalls.length = 0;

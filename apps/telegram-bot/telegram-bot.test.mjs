@@ -1367,8 +1367,9 @@ test("REAL CAPTURE: What is going on? emits complete (no input/permission) and f
     "a working turn must not stall on a protected question or permission request");
   const deltas = frames.filter((f) => f.type === "text").map((f) => f.data.text).join("");
   assert.ok(deltas.length > 500, "streamed text deltas must be present");
-  // The native markdown-formats deltas but strips markdown in the terminal
-  // message, so the authoritative complete text must replace the deltas.
+  // Streamed deltas carry the rich Markdown formatting while legacy terminal
+  // `complete` frames strip bold/code markers; preserve the richer Markdown
+  // whenever both cover the exact same plain text.
   assert.ok(frames.some((f) => f.type === "component"), "tool activity frames must be present");
 
   const localId = "real-capture-what";
@@ -1383,8 +1384,8 @@ test("REAL CAPTURE: What is going on? emits complete (no input/permission) and f
     const folded = bot.transcript(localId)
       .filter((m) => m.role === "assistant")
       .flatMap((m) => m.content).filter((p) => p.type === "text").map((p) => p.text).join("");
-    assert.equal(folded, expected);
-    assert.equal(runCtx.textByMsg.get("default"), expected);
+    assert.equal(folded, deltas);
+    assert.equal(runCtx.textByMsg.get("default"), deltas);
   } finally { bot.activeRunsBySession.delete(localId); }
 });
 
