@@ -1317,6 +1317,7 @@ export function buildK8sFleetResources(
                   image: cfg.images.telegramBot,
                   ports: [{ name: "http", containerPort: 8090 }],
                   env: [
+                    { name: "NODE_OPTIONS", value: "--dns-result-order=ipv4first" },
                     { name: "OMOS_GATEWAY_URL", value: "http://gateway:3220" },
                     { name: "PUBLIC_HOST", value: cfg.publicHost },
                     { name: "ADMIN_HOST", value: cfg.adminHost },
@@ -1367,6 +1368,7 @@ export function buildK8sFleetResources(
                   image: cfg.images.whatsappBot,
                   ports: [{ name: "http", containerPort: 3250 }],
                   env: [
+                    { name: "NODE_OPTIONS", value: "--dns-result-order=ipv4first" },
                     { name: "OMOS_GATEWAY_URL", value: "http://gateway:3220" },
                     { name: "WHATSAPP_ENABLED", value: "1" },
                     { name: "WHATSAPP_PROVIDER", value: cfg.channels.whatsapp.provider },

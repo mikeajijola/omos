@@ -894,7 +894,7 @@ pub const lookup_checkpoint_schema: @import("../core/tooling/model_tool_schema.z
         .{ .name = "limitations", .json_type = .array, .description = "At most eight material limitations, each at most 512 UTF-8 bytes.", .bounds = &.{ .max_items = 8 }, .shape = &.{ .array_values = .{ .json_type = .string } } },
         .{ .name = "clarification", .json_type = .string, .description = "A necessary question for the user, at most 1024 UTF-8 bytes; otherwise empty.", .bounds = &.{ .max_length = 1024 } },
         .{ .name = "next_actions", .json_type = .array, .description = "At most four proposed reads that could materially change the answer; empty when no useful read remains.", .bounds = &.{ .max_items = 4 }, .shape = &.{ .array_objects = &.{ .properties = &.{
-            .{ .name = "tool", .json_type = .string, .shape = &.{ .enum_values = &.{ "workspace_content", "read_tool_result", "classify", "capability_search", "skill" } } },
+            .{ .name = "tool", .json_type = .string, .shape = &.{ .enum_values = &.{ "workspace_content", "read_file", "glob_files", "grep_files", "read_tool_result", "classify", "capability_search", "skill" } } },
             .{ .name = "arguments", .json_type = .string, .description = "JSON object encoded as a string, using the supplied tool schema. At most 8192 UTF-8 bytes." },
             .{ .name = "resolves", .json_type = .string, .description = "The material gap this action could resolve, at most 512 UTF-8 bytes.", .bounds = &.{ .max_length = 512 } },
         }, .required = &.{ "tool", "arguments", "resolves" }, .additional_properties = false } } },

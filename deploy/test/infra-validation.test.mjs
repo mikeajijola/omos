@@ -550,6 +550,12 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
       3,
       `Expected channels_config mounted via env_from on gateway, telegram-bot, and whatsapp-bot (found ${channelsMounts.length})`,
     );
+    const ipv4FirstMatches = mainTf.match(/value\s*=\s*"--dns-result-order=ipv4first"/g) || [];
+    assert.equal(
+      ipv4FirstMatches.length,
+      2,
+      `Expected NODE_OPTIONS=--dns-result-order=ipv4first on both telegram-bot and whatsapp-bot in omniseed-fleet-k8s (found ${ipv4FirstMatches.length})`,
+    );
     for (const secretKey of [
       "TELEGRAM_BOT_TOKEN",
       "TELEGRAM_ALLOWED_USER_ID",
@@ -714,6 +720,14 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
         (ef) => ef.configMapRef?.name === "omos-channels-config" && ef.configMapRef?.optional === true,
       );
       assert.equal(hasChannelsMount, true, `${name} must mount omos-channels-config via optional envFrom`);
+      if (name === "telegram-bot" || name === "whatsapp-bot") {
+        const botEnv = new Map((container.env || []).map((e) => [e.name, e.value]));
+        assert.equal(
+          botEnv.get("NODE_OPTIONS"),
+          "--dns-result-order=ipv4first",
+          `control-plane.yaml ${name} must set NODE_OPTIONS=--dns-result-order=ipv4first`,
+        );
+      }
     }
 
     // Gateway container in base control-plane.yaml exposes optional models & classifier env vars with safe defaults

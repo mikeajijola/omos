@@ -1,6 +1,10 @@
 #!/usr/bin/env node
 "use strict";
 
+try {
+  require("node:dns").setDefaultResultOrder("ipv4first");
+} catch {}
+
 const fs = require("node:fs");
 const path = require("node:path");
 const http = require("node:http");
@@ -746,7 +750,7 @@ async function callGatewayAdminCommand({ commandText, actorId, channel = "telegr
   const text =
     (typeof json.text === "string" && json.text.trim()) ||
     (typeof json.error === "string" && json.error.trim()) ||
-    (ok ? "Done." : `Admin command failed (HTTP ${res.status}).`);
+    (ok ? "Command completed." : `Admin command failed (HTTP ${res.status}).`);
   return {
     ok,
     status: json.status || res.status,
@@ -6061,7 +6065,27 @@ function extractAssistantReply(messagesDesc, sinceTime) {
   };
 }
 
-function describeHumanProgressStatus({ text = "", toolSteps = [], toolsUsed = [] } = {}) {
+const EMPTY_TURN_INTERRUPTED_NOTICE =
+  "That request was interrupted before a reply finished. Please send your message again and I will pick right back up.";
+
+const LONG_STEP_PROGRESS_PHASES = [
+  "Reviewing your workspace...",
+  "Analyzing records...",
+  "Preparing your reply...",
+];
+const LONG_STEP_ROTATE_AFTER_MS = 20_000;
+const LONG_STEP_ROTATE_INTERVAL_MS = 20_000;
+
+function describeHumanProgressStatus({
+  text = "",
+  toolSteps = [],
+  toolsUsed = [],
+  startedAt = 0,
+  lastToolEventAt = 0,
+  now = Date.now(),
+  rotateAfterMs = LONG_STEP_ROTATE_AFTER_MS,
+  rotateIntervalMs = LONG_STEP_ROTATE_INTERVAL_MS,
+} = {}) {
   const steps = Array.isArray(toolSteps) ? toolSteps : [];
   const runningStep = [...steps].reverse().find((s) => s && s.status === "running");
   const latestStep = runningStep || steps[steps.length - 1] || null;
@@ -6078,6 +6102,33 @@ function describeHumanProgressStatus({ text = "", toolSteps = [], toolsUsed = []
   if (text && !runningStep) {
     return "Drafting response...";
   }
+
+  const latestStepTime = steps.reduce(
+    (acc, s) => Math.max(acc, Number(s?.createdAt) || 0),
+    0,
+  );
+  const lastActivityAt = Math.max(
+    Number(lastToolEventAt) || 0,
+    latestStepTime,
+    Number(startedAt) || 0,
+  );
+  const thresholdMs =
+    Number.isFinite(rotateAfterMs) && rotateAfterMs > 0
+      ? rotateAfterMs
+      : LONG_STEP_ROTATE_AFTER_MS;
+  const stepIntervalMs =
+    Number.isFinite(rotateIntervalMs) && rotateIntervalMs > 0
+      ? rotateIntervalMs
+      : LONG_STEP_ROTATE_INTERVAL_MS;
+  const quietMs = lastActivityAt > 0 ? Math.max(0, now - lastActivityAt) : 0;
+
+  if (!text && quietMs >= thresholdMs) {
+    const phaseIdx =
+      Math.floor((quietMs - thresholdMs) / stepIntervalMs) %
+      LONG_STEP_PROGRESS_PHASES.length;
+    return LONG_STEP_PROGRESS_PHASES[phaseIdx];
+  }
+
   if (activeName) {
     if (BROWSER_TOOL_NAME_RE.test(activeName) || activeName.includes("browser")) {
       return "Checking your browser...";
@@ -6137,6 +6188,10 @@ function buildLivePreviewHtml(
     transcriptQuoteHtml,
     showToolTraces,
     startedAt,
+    lastToolEventAt,
+    now,
+    rotateAfterMs,
+    rotateIntervalMs,
   } = {}
 ) {
   const tracesEnabled =
@@ -6151,7 +6206,16 @@ function buildLivePreviewHtml(
   if (tracesEnabled) {
     statusLine = text ? "⏳ <b>Responding...</b>" : "⏳ <b>Working...</b>";
   } else {
-    const humanVerb = describeHumanProgressStatus({ text, toolSteps, toolsUsed });
+    const humanVerb = describeHumanProgressStatus({
+      text,
+      toolSteps,
+      toolsUsed,
+      startedAt,
+      lastToolEventAt,
+      ...(Number.isFinite(now) ? { now } : {}),
+      ...(Number.isFinite(rotateAfterMs) ? { rotateAfterMs } : {}),
+      ...(Number.isFinite(rotateIntervalMs) ? { rotateIntervalMs } : {}),
+    });
     statusLine = `<i>${escapeHtml(humanVerb)}</i>`;
   }
 
@@ -6529,6 +6593,16 @@ function gatewayEnvelopeText(data) {
   if (data.message && typeof data.message.text === "string" && data.message.text.length) {
     return data.message.text;
   }
+  if (typeof data.partial_text === "string" && data.partial_text.trim()) {
+    return data.partial_text;
+  }
+  if (
+    data.message &&
+    typeof data.message.partial_text === "string" &&
+    data.message.partial_text.trim()
+  ) {
+    return data.message.partial_text;
+  }
   return "";
 }
 
@@ -6651,6 +6725,7 @@ function handleGatewayEvent(sessionID, evt) {
     }
     saveRegistry();
     if (directRun) {
+      directRun.lastToolEventAt = Date.now();
       directRun.cachedToolSteps = gatewayToolSteps(sessionID);
       directRun.needsRefresh = true;
       directRun.scheduleUpdate();
@@ -6658,15 +6733,20 @@ function handleGatewayEvent(sessionID, evt) {
     return;
   }
 
-  if (type === "complete" || type === "error") {
+  if (
+    type === "complete" ||
+    type === "error" ||
+    type === "cancelled" ||
+    type === "interrupted"
+  ) {
     // Live capture:
     //   {"type":"complete","data":{"conversationId":"<native id>",
     //     "message":{"id":...,"role":"assistant","text":"<full answer>",
     //                "components":[],"createdAt":...}}}
     // `data.message.text` is the authoritative answer even if no `text` delta
     // ever arrived; `data.conversationId` is the durable native session id.
-    if (type === "complete") {
-      rememberRealSessionId(sessionID, data.conversationId);
+    if (type === "complete" || type === "cancelled" || type === "interrupted") {
+      if (data.conversationId) rememberRealSessionId(sessionID, data.conversationId);
       const fullText = gatewayEnvelopeText(data);
       if (fullText) foldGatewayText(sessionID, fullText, directRun, { full: true });
     } else if (type === "error") {
@@ -6780,7 +6860,12 @@ function startEventStream(options = {}) {
               // of the finished turn cannot start a duplicate background reply.
               // `input`/`input.resolved` are not terminal, so those keep the
               // stream alive for the resumed turn after an answer.
-              if (evt.type === "complete" || evt.type === "error") {
+              if (
+                evt.type === "complete" ||
+                evt.type === "error" ||
+                evt.type === "cancelled" ||
+                evt.type === "interrupted"
+              ) {
                 ctl.completed = true;
                 break;
               }
@@ -6930,6 +7015,7 @@ function handleSseFrame(rawFrame) {
     type === "session.tool.success" ||
     type === "session.tool.failed"
   ) {
+    parentRun.lastToolEventAt = Date.now();
     parentRun.needsRefresh = true;
     parentRun.scheduleUpdate();
   } else if (
@@ -7208,9 +7294,10 @@ async function deliverTurnResult({
       : null;
   const title = sessionInfo?.data?.title || sessionID;
 
-  // A normal conversational turn should never surface a raw internal status.
-  // Keep a short, conversational reply for genuinely empty turns only, while
-  // always surfacing a clear notice when a turn fails without assistant text.
+  // A normal conversational turn should never surface a raw internal status or
+  // a misleading bare "Done." fallback when no assistant text was produced.
+  // Surface an honest retry notice on empty/interrupted turns, while always
+  // preserving explicit failure notices when an error payload is present.
   const sanitizedText = sanitizeUserFacingReplyText(text);
   const rawBody = sanitizedText
     ? turnError
@@ -7220,7 +7307,7 @@ async function deliverTurnResult({
       ? `⚠️ **Request failed:** \`${turnError}\`\nNothing was completed for this turn; please send your message again.`
       : images.length > 0
         ? "🖼️ Image output:"
-        : "Done.";
+        : EMPTY_TURN_INTERRUPTED_NOTICE;
 
   // Build optional prefix (branch badge, transcript quote, thinking and/or collapsible CLI tool steps)
   let prefixHtml = "";
@@ -7463,6 +7550,7 @@ function startBackgroundTurnStream(sessionID, scope, evt = {}) {
     sessionID,
     isBackground: true,
     startedAt,
+    lastToolEventAt: startedAt,
     childSessions: new Map(),
     registerChildSession: (childId, meta = {}) => {
       if (!childId || childId === sessionID) return;
@@ -7534,6 +7622,7 @@ function startBackgroundTurnStream(sessionID, scope, evt = {}) {
             toolSteps: runCtx.cachedToolSteps,
             showToolTraces: isToolTracesEnabled(chatId),
             startedAt,
+            lastToolEventAt: runCtx.lastToolEventAt,
           });
           if (!statusMsg) {
             await ensureStatusMessage(nextPreview);
@@ -7545,6 +7634,13 @@ function startBackgroundTurnStream(sessionID, scope, evt = {}) {
               message_id: statusMsg.message_id,
               text: nextPreview,
             }).catch(() => {});
+            if (!finished) {
+              tgCall("sendChatAction", {
+                chat_id: chatId,
+                ...(threadId ? { message_thread_id: threadId } : {}),
+                action: "typing",
+              }).catch(() => {});
+            }
           }
         } catch {}
         editInFlight = false;
@@ -8635,6 +8731,27 @@ async function runPromptAndStream(
   let lastPreview = initialStatusHtml;
   let editInFlight = false;
   let pendingTimer = null;
+  let fallbackTimer = null;
+  const typingIntervalMs =
+    Number.isFinite(routeOptions.typingIntervalMs) && routeOptions.typingIntervalMs > 0
+      ? routeOptions.typingIntervalMs
+      : 4500;
+  const progressPollIntervalMs =
+    Number.isFinite(routeOptions.progressPollIntervalMs) && routeOptions.progressPollIntervalMs > 0
+      ? routeOptions.progressPollIntervalMs
+      : 5000;
+  const minEditGapMs =
+    Number.isFinite(routeOptions.minEditGapMs) && routeOptions.minEditGapMs >= 0
+      ? routeOptions.minEditGapMs
+      : 1100;
+  const rotateAfterMs =
+    Number.isFinite(routeOptions.rotateAfterMs) && routeOptions.rotateAfterMs > 0
+      ? routeOptions.rotateAfterMs
+      : LONG_STEP_ROTATE_AFTER_MS;
+  const rotateIntervalMs =
+    Number.isFinite(routeOptions.rotateIntervalMs) && routeOptions.rotateIntervalMs > 0
+      ? routeOptions.rotateIntervalMs
+      : LONG_STEP_ROTATE_INTERVAL_MS;
 
   const runCtx = {
     sessionID,
@@ -8647,6 +8764,7 @@ async function runPromptAndStream(
     branchTitle: null,
     transcriptQuoteHtml,
     startedAt,
+    lastToolEventAt: startedAt,
     childSessions: new Map(),
     registerChildSession: (childId, meta = {}) => {
       if (!childId || childId === sessionID) return;
@@ -8676,7 +8794,8 @@ async function runPromptAndStream(
     scheduleUpdate: () => {
       if (finished || pendingTimer) return;
       const elapsed = Date.now() - lastEditAt;
-      const delay = elapsed >= 1100 ? 80 : 1100 - elapsed;
+      const delay =
+        elapsed >= minEditGapMs ? (minEditGapMs === 0 ? 5 : 80) : minEditGapMs - elapsed;
       pendingTimer = setTimeout(async () => {
         pendingTimer = null;
         if (finished || editInFlight) return;
@@ -8712,6 +8831,9 @@ async function runPromptAndStream(
             transcriptQuoteHtml: runCtx.transcriptQuoteHtml,
             showToolTraces: isToolTracesEnabled(chatId),
             startedAt,
+            lastToolEventAt: runCtx.lastToolEventAt,
+            rotateAfterMs,
+            rotateIntervalMs,
           });
           if (nextPreview !== lastPreview) {
             lastPreview = nextPreview;
@@ -8721,10 +8843,18 @@ async function runPromptAndStream(
               message_id: statusMsg.message_id,
               text: nextPreview,
             }).catch(() => {});
+            if (!finished) {
+              tgCall("sendChatAction", {
+                chat_id: chatId,
+                ...(deliveryThreadId ? { message_thread_id: deliveryThreadId } : {}),
+                action: "typing",
+              }).catch(() => {});
+            }
           }
         } catch {}
         editInFlight = false;
       }, delay);
+      pendingTimer.unref?.();
     },
   };
 
@@ -8741,13 +8871,23 @@ async function runPromptAndStream(
         action: "typing",
       }).catch(() => {});
     }
-  }, 4500);
+  }, typingIntervalMs);
+  typingTimer.unref?.();
 
   tgCall("sendChatAction", {
     chat_id: chatId,
     ...(deliveryThreadId ? { message_thread_id: deliveryThreadId } : {}),
     action: "typing",
   }).catch(() => {});
+
+  // Periodically refresh progress so long steps (>20s without tool events) smoothly rotate status text.
+  fallbackTimer = setInterval(() => {
+    if (!finished) {
+      runCtx.needsRefresh = true;
+      runCtx.scheduleUpdate();
+    }
+  }, progressPollIntervalMs);
+  fallbackTimer.unref?.();
 
   try {
     const reply = await ocFetch(`/api/session/${encodeURIComponent(sessionID)}/prompt`, {
@@ -8856,16 +8996,7 @@ async function runPromptAndStream(
       .then(() => runCtx.markDone())
       .catch(() => runCtx.markDone());
 
-    // Fallback poll every 5s in case SSE misses an intermediate state
-    const fallbackTimer = setInterval(() => {
-      if (!finished) {
-        runCtx.needsRefresh = true;
-        runCtx.scheduleUpdate();
-      }
-    }, 5000);
-
     await Promise.race([waitPromise, sseDonePromise]);
-    clearInterval(fallbackTimer);
   } catch (promptErr) {
     if (!runCtx.turnError) {
       runCtx.turnError = promptErr?.message || String(promptErr);
@@ -8873,6 +9004,7 @@ async function runPromptAndStream(
   } finally {
     finished = true;
     clearInterval(typingTimer);
+    if (fallbackTimer) clearInterval(fallbackTimer);
     if (pendingTimer) clearTimeout(pendingTimer);
     if (activeRunsBySession.get(sessionID) === runCtx) {
       activeRunsBySession.delete(sessionID);
@@ -10201,7 +10333,7 @@ async function handleUpdate(update) {
       if (result.brandingChanged) {
         invalidateBrandingCache();
       }
-      const chunks = renderTelegramHtmlChunks(result.text || "Done.", {
+      const chunks = renderTelegramHtmlChunks(result.text || "Command completed.", {
         maxLen: TG_MAX_CHARS - 120,
       });
       for (let i = 0; i < chunks.length; i++) {
@@ -11578,6 +11710,10 @@ if (require.main === module) {
     preferRicherMarkdownText,
     didTurnUseBrowserTools,
     sanitizeUserFacingReplyText,
+    EMPTY_TURN_INTERRUPTED_NOTICE,
+    LONG_STEP_PROGRESS_PHASES,
+    LONG_STEP_ROTATE_AFTER_MS,
+    LONG_STEP_ROTATE_INTERVAL_MS,
     describeHumanProgressStatus,
     buildBotCommandsList,
     buildStartMessagePayload,

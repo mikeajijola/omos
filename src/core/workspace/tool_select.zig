@@ -289,15 +289,15 @@ test "tool_select prunes conversation to zero tools and retrieval to compact rea
     try std.testing.expectEqual(@as(usize, 0), conv.advertised_functions.len);
     try std.testing.expect(!shouldKeepDynamicTool(.conversation, null, "Hello!", &.{}, "mcp_browseros-neo_run"));
 
-    // 2. Retrieval route -> ONLY readTool() set (including capability_search and skill).
+    // 2. Retrieval route -> ONLY readTool() set (including local file, capability, and skill read tools).
     const ret = try pruneForRoute(alloc, .retrieval, null, "What capabilities are promoted?", &.{}, &all_names, &all_funcs);
     try std.testing.expect(ret.pruned);
-    try std.testing.expectEqual(@as(usize, 5), ret.advertised_names.len);
-    try std.testing.expectEqual(@as(usize, 5), ret.advertised_functions.len);
-    inline for (.{ "classify", "workspace_content", "read_tool_result", "capability_search", "skill" }) |kept| {
+    try std.testing.expectEqual(@as(usize, 8), ret.advertised_names.len);
+    try std.testing.expectEqual(@as(usize, 8), ret.advertised_functions.len);
+    inline for (.{ "classify", "workspace_content", "read_tool_result", "capability_search", "skill", "read_file", "glob_files", "grep_files" }) |kept| {
         try std.testing.expect(containsName(ret.advertised_names, kept));
     }
-    inline for (.{ "shell", "write_file", "edit_file", "subagent", "fossil_workspace", "web_fetch", "mcp_select_tool" }) |dropped| {
+    inline for (.{ "shell", "write_file", "edit_file", "subagent", "fossil_workspace", "web_fetch", "web_search", "mcp_select_tool", "mcp_features", "install_skill", "vision" }) |dropped| {
         try std.testing.expect(!containsName(ret.advertised_names, dropped));
     }
     try std.testing.expect(!shouldKeepDynamicTool(.retrieval, null, "What capabilities are promoted?", &.{}, "mcp_browseros-neo_run"));

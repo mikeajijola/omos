@@ -8048,7 +8048,7 @@ fn processQueuedPromptLoop(
             return;
         }
         if (managed) |*turn| {
-            try turn.progress(arena, within_turn_suffix.items);
+            try turn.progressStep(arena, within_turn_suffix.items);
             const revised_plan = planManagedTask(deps, arena, &summary_accumulator, .{ .config = &config, .job = &job, .candidate = "", .messages = within_turn_suffix.items, .api_key = active_api_key, .model = job.model, .root_user_context = root_user_intent_context, .usage_owner = agent, .conversation = history_messages.items, .turn_id = turn_id, .step = step, .managed = turn }) catch |err| {
                 if (err != error.TaskGovernancePending and err != error.TaskGovernanceUnavailable) return err;
                 try finishFailedTurnWithNotice(deps, finalization, arena, job, within_turn_suffix.items, &summary_accumulator, stop_state, &finish_trace, governance_pause_notice, "workspace_governance_pending");
@@ -11312,7 +11312,12 @@ fn processQueuedPromptLoop(
             const Intent = struct { id: []const u8, name: []const u8, arguments: []const u8, execution_id: ?[]const u8 };
             const intents = try s_alloc.alloc(Intent, effective_tool_calls.len);
             for (effective_tool_calls, intents) |call, *intent| intent.* = .{ .id = call.id, .name = call.name, .arguments = call.arguments_json, .execution_id = if (turn.invocation_id) |invocation| try managed_task.Turn.actionIdentity(s_alloc, invocation, within_turn_suffix.items.len - 1, call.id) else null };
-            try turn.manager.record(turn.task, "action_intent", .{ .calls = intents });
+            if (managed_task.stepMayMutateWorkspace(effective_tool_calls)) {
+                try turn.manager.record(turn.task, "action_intent", .{ .calls = intents });
+                turn.workspace_dirty = true;
+            } else {
+                try turn.manager.recordDeferred(turn.task, "action_intent", .{ .calls = intents });
+            }
         }
         try appendRunningToolCalls(deps, finalization, job, within_turn_suffix.items, effective_tool_calls);
 

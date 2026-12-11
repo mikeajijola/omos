@@ -3328,7 +3328,20 @@ pub const Manager = struct {
         var writer = self;
         writer.alloc = scratch.allocator();
         const raw = try std.json.Stringify.valueAlloc(writer.alloc, value, .{});
-        _ = try writer.recordJson(task, kind, raw);
+        _ = try writer.recordJsonWithDrain(task, kind, raw, true);
+    }
+
+    /// Record a validated journal entry on disk without draining into Fossil
+    /// immediately. Used for strictly read-only `action_intent` batches so
+    /// pure-read steps avoid full-tree Fossil scans while still preserving full
+    /// durability when drained before any mutating step, review, or retention.
+    pub fn recordDeferred(self: Manager, task: Task, kind: []const u8, value: anytype) !void {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        var writer = self;
+        writer.alloc = scratch.allocator();
+        const raw = try std.json.Stringify.valueAlloc(writer.alloc, value, .{});
+        _ = try writer.recordJsonWithDrain(task, kind, raw, false);
     }
 
     /// A hash-bound companion may be retained only when the ordinary portable
@@ -3340,7 +3353,7 @@ pub const Manager = struct {
         writer.alloc = scratch.allocator();
         const raw = try std.json.Stringify.valueAlloc(writer.alloc, value, .{});
         try requirePortableExact(writer.alloc, raw);
-        _ = try writer.recordJson(task, kind, raw);
+        _ = try writer.recordJsonWithDrain(task, kind, raw, true);
     }
 
     pub fn recordReceipt(self: Manager, task: Task, kind: []const u8, value: anytype) ![]const u8 {
@@ -3348,21 +3361,21 @@ pub const Manager = struct {
         defer scratch.deinit();
         var writer = self;
         writer.alloc = scratch.allocator();
-        const id = try writer.recordJson(task, kind, try std.json.Stringify.valueAlloc(writer.alloc, value, .{}));
+        const id = try writer.recordJsonWithDrain(task, kind, try std.json.Stringify.valueAlloc(writer.alloc, value, .{}), true);
         return self.alloc.dupe(u8, id);
     }
 
     // The durable journal path is independent of the caller's payload type.
-    noinline fn recordJson(self: Manager, task: Task, kind: []const u8, raw: []const u8) ![]const u8 {
+    noinline fn recordJsonWithDrain(self: Manager, task: Task, kind: []const u8, raw: []const u8, drain_action_intent: bool) ![]const u8 {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         var writer = self;
         writer.alloc = scratch.allocator();
-        const id = try writer.recordJsonInner(task, kind, raw);
+        const id = try writer.recordJsonInner(task, kind, raw, drain_action_intent);
         return self.alloc.dupe(u8, id);
     }
 
-    noinline fn recordJsonInner(self: Manager, task: Task, kind: []const u8, raw: []const u8) ![]const u8 {
+    noinline fn recordJsonInner(self: Manager, task: Task, kind: []const u8, raw: []const u8, drain_action_intent: bool) ![]const u8 {
         const lease = try self.writerLease();
         defer lease.release();
         try self.checkExpectedRevision(task.branch);
@@ -3415,7 +3428,7 @@ pub const Manager = struct {
         const bytes = try portableValue(self.alloc, .{ .object = envelope });
         const id = try hash(self.alloc, bytes);
         try atomicWrite(self.alloc, try join(self.alloc, try self.journalDir(task), id), bytes);
-        if (std.mem.eql(u8, kind, "action_intent")) {
+        if (drain_action_intent and std.mem.eql(u8, kind, "action_intent")) {
             // No actor effect may start with its only intent in a local cache.
             try self.drain(current);
             try fault("action-recorded");
@@ -3517,9 +3530,13 @@ pub const Manager = struct {
     }
 
     fn retainTaskState(self: Manager, task: Task) !void {
-        const tree = try self.checkout(task.branch);
-        const path = try join(self.alloc, tree, try self.taskPath(task.id));
+        const task_path = try self.taskPath(task.id);
         const bytes = try json(self.alloc, task);
+        if (self.readAtRevision(task_path, task.branch)) |existing| {
+            if (std.mem.eql(u8, bytes, existing)) return;
+        } else |_| {}
+        const tree = try self.checkout(task.branch);
+        const path = try join(self.alloc, tree, task_path);
         if (!std.mem.eql(u8, bytes, try read(self.alloc, path))) {
             try atomicWrite(self.alloc, path, bytes);
             _ = try self.commit(tree, "Retain task state");

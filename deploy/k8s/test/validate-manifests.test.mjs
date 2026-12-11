@@ -721,6 +721,7 @@ describe("Control Plane & Litestream configuration", () => {
     assert.equal(tg.spec.template.spec.containers[0].resources.limits.cpu, "1500m");
     assert.equal(tg.spec.template.spec.containers[0].resources.limits.memory, "1Gi");
     const tgEnv = envToMap(tg.spec.template.spec.containers[0].env);
+    assert.equal(tgEnv.get("NODE_OPTIONS"), "--dns-result-order=ipv4first");
     assert.equal(tgEnv.get("OMOS_GATEWAY_URL"), "http://gateway:3220");
     assert.equal(tgEnv.get("VAULT_BROKER_URL"), "http://vault-broker:3230");
     assert.equal(tgEnv.get("ANDROID_BRIDGE_URL"), "http://android-bridge:3240");
@@ -734,6 +735,7 @@ describe("Control Plane & Litestream configuration", () => {
     assert.equal(wa.spec.template.spec.priorityClassName, "omos-control-plane-critical");
     assert.equal(wa.spec.template.spec.securityContext.runAsUser, 1000);
     const waEnv = envToMap(wa.spec.template.spec.containers[0].env);
+    assert.equal(waEnv.get("NODE_OPTIONS"), "--dns-result-order=ipv4first");
     assert.equal(waEnv.get("OMOS_GATEWAY_URL"), "http://gateway:3220");
     assert.equal(waEnv.get("WHATSAPP_ENABLED"), "1");
     assert.equal(waEnv.get("WHATSAPP_PROVIDER"), "vonage");

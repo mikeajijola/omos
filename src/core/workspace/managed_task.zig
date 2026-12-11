@@ -23,6 +23,68 @@ fn journalTimestamp(value: std.json.Value) i64 {
     return if (value == .integer) @max(0, value.integer) else 0;
 }
 
+/// Returns true when a `fossil_workspace` invocation may mutate the workspace
+/// or Fossil state. Unknown actions or malformed JSON conservatively return true.
+fn fossilWorkspaceArgsMayMutate(arguments_json: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), arguments_json, .{}) catch return true;
+    if (parsed != .object) return true;
+    const action_val = parsed.object.get("action") orelse return true;
+    if (action_val != .string) return true;
+    const action = action_val.string;
+    if (std.mem.eql(u8, action, "status") or
+        std.mem.eql(u8, action, "read") or
+        std.mem.eql(u8, action, "definition") or
+        std.mem.eql(u8, action, "query") or
+        std.mem.eql(u8, action, "diff") or
+        std.mem.eql(u8, action, "history") or
+        std.mem.eql(u8, action, "workers") or
+        std.mem.eql(u8, action, "verify_manifest"))
+    {
+        return false;
+    }
+    if (std.mem.eql(u8, action, "distill_capability")) {
+        const apply_val = parsed.object.get("apply") orelse return false;
+        return switch (apply_val) {
+            .bool => |b| b,
+            .null => false,
+            else => true,
+        };
+    }
+    return true;
+}
+
+/// Returns true if a tool call may mutate the workspace, Fossil state, or
+/// external systems. Returns false only for strictly read-only local
+/// workspace inspection tools so pure-read steps can skip redundant full-tree
+/// Fossil scans while keeping full durability for mutating, shell, and unknown calls.
+pub fn toolCallMayMutateWorkspace(tool_name: []const u8, arguments_json: []const u8) bool {
+    if (std.mem.eql(u8, tool_name, "read_file") or
+        std.mem.eql(u8, tool_name, "glob_files") or
+        std.mem.eql(u8, tool_name, "grep_files") or
+        std.mem.eql(u8, tool_name, "workspace_content") or
+        std.mem.eql(u8, tool_name, "read_tool_result") or
+        std.mem.eql(u8, tool_name, "capability_search") or
+        std.mem.eql(u8, tool_name, "skill") or
+        std.mem.eql(u8, tool_name, "classify"))
+    {
+        return false;
+    }
+    if (std.mem.eql(u8, tool_name, "fossil_workspace")) {
+        return fossilWorkspaceArgsMayMutate(arguments_json);
+    }
+    return true;
+}
+
+/// Returns true if any tool call in a step batch may mutate workspace state.
+pub fn stepMayMutateWorkspace(tool_calls: []const types.ToolCall) bool {
+    for (tool_calls) |call| {
+        if (toolCallMayMutateWorkspace(call.name, call.arguments_json)) return true;
+    }
+    return false;
+}
+
 pub const AssignedStart = struct {
     task: workspace.Task,
     recycled: bool = false,
@@ -95,6 +157,7 @@ pub const Turn = struct {
     invocation_id: ?[]const u8 = null,
     assessment_record: ?[]const u8 = null,
     filesystem_view: bool = false,
+    workspace_dirty: bool = false,
     execution_lease: ?workspace.ExecutionLease = null,
     maintenance: ?@import("projection_maintenance.zig").Handle = null,
     projection_pin: ?@import("../shared/resource_pin.zig").Pin = null,
@@ -274,16 +337,35 @@ pub const Turn = struct {
 
     // Checkpoints and reviews share these retained-evidence traversal paths.
     pub noinline fn progress(self: *Turn, alloc: std.mem.Allocator, messages: []const types.ChatMessage) !void {
+        try self.progressWithOptions(alloc, messages, true);
+    }
+
+    /// Lightweight per-step progress update for active work turns. Skips
+    /// redundant full-tree projection and Fossil checkpoint scans when the
+    /// prior step ran only strictly read-only inspection tools and no contract
+    /// version change or user amendment occurred, while still recording tool
+    /// evidence into the durable local journal for the next full checkpoint.
+    pub noinline fn progressStep(self: *Turn, alloc: std.mem.Allocator, messages: []const types.ChatMessage) !void {
+        try self.progressWithOptions(alloc, messages, false);
+    }
+
+    fn progressWithOptions(self: *Turn, alloc: std.mem.Allocator, messages: []const types.ChatMessage, force_full_checkpoint: bool) !void {
+        var needs_full_checkpoint = force_full_checkpoint or self.workspace_dirty;
         const latest = try self.manager.loadTask(self.task.id);
-        if (latest.definition.version != self.task.definition.version) self.invalidateAssessment();
+        if (latest.definition.version != self.task.definition.version) {
+            self.invalidateAssessment();
+            needs_full_checkpoint = true;
+        }
         self.task = latest;
-        if (self.filesystem_view) {
+        var projection_synced = false;
+        if (self.filesystem_view and needs_full_checkpoint) {
             var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer scratch.deinit();
             var projection_manager = self.manager;
             projection_manager.alloc = scratch.allocator();
             if (try @import("filesystem_projection.zig").checkpoint(projection_manager, self.task)) self.invalidateAssessment();
             try @import("filesystem_projection.zig").prepare(projection_manager, self.task);
+            projection_synced = true;
         }
         {
             var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -294,7 +376,9 @@ pub const Turn = struct {
             const evidence = try review.collectToolEvidence(s_alloc, messages);
             const coding = if (self.task.model_basis) |basis| if (basis.capability) |id| std.mem.eql(u8, id, "coding_task") else false else false;
             const scratch_source = if (coding)
-                if (self.task.authority != null)
+                if (!needs_full_checkpoint and self.source_basis != null)
+                    self.source_basis
+                else if (self.task.authority != null)
                     try @import("company_validation.zig").fingerprint(scratch_manager, self.task)
                 else
                     try @import("source_state.zig").fingerprint(s_alloc, self.task.project_root, self.manager.repository)
@@ -331,15 +415,29 @@ pub const Turn = struct {
                 if (message.content) |content| {
                     const previous_version = self.task.definition.version;
                     self.task = try self.manager.amend(self.task, content);
-                    if (self.task.definition.version != previous_version) self.invalidateAssessment();
+                    if (self.task.definition.version != previous_version) {
+                        self.invalidateAssessment();
+                        needs_full_checkpoint = true;
+                    }
                 }
             }
         }
-        var cp_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer cp_scratch.deinit();
-        var cp_manager = self.manager;
-        cp_manager.alloc = cp_scratch.allocator();
-        _ = try cp_manager.checkpoint(self.task);
+        if (self.filesystem_view and needs_full_checkpoint and !projection_synced) {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            var projection_manager = self.manager;
+            projection_manager.alloc = scratch.allocator();
+            if (try @import("filesystem_projection.zig").checkpoint(projection_manager, self.task)) self.invalidateAssessment();
+            try @import("filesystem_projection.zig").prepare(projection_manager, self.task);
+        }
+        if (needs_full_checkpoint) {
+            var cp_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer cp_scratch.deinit();
+            var cp_manager = self.manager;
+            cp_manager.alloc = cp_scratch.allocator();
+            _ = try cp_manager.checkpoint(self.task);
+            self.workspace_dirty = false;
+        }
     }
 
     fn invalidateAssessment(self: *Turn) void {
@@ -1065,4 +1163,207 @@ test "managed_task and fossil tools release per-call scratch memory across repea
     // 15 steps of tool results + small retained IDs must stay well under 2 MiB in the turn arena.
     try std.testing.expect(cap_after_begin < 512 * 1024);
     try std.testing.expect(final_cap < 2 * 1024 * 1024);
+}
+
+test "checkpoint skip predicate distinguishes pure read-only tools from mutating, shell, and unknown tools" {
+    for ([_][]const u8{
+        "read_file",
+        "glob_files",
+        "grep_files",
+        "workspace_content",
+        "read_tool_result",
+        "capability_search",
+        "skill",
+        "classify",
+    }) |name| {
+        try std.testing.expect(!toolCallMayMutateWorkspace(name, "{}"));
+    }
+
+    for ([_][]const u8{
+        "{\"action\":\"status\"}",
+        "{\"action\":\"read\",\"path\":\"memory/notes.md\"}",
+        "{\"action\":\"definition\"}",
+        "{\"action\":\"query\",\"entity\":\"task\"}",
+        "{\"action\":\"diff\"}",
+        "{\"action\":\"history\"}",
+        "{\"action\":\"workers\"}",
+        "{\"action\":\"verify_manifest\",\"path\":\"artifacts/manifest.json\"}",
+        "{\"action\":\"distill_capability\",\"task_id\":\"t1\",\"capability_id\":\"audit\"}",
+        "{\"action\":\"distill_capability\",\"task_id\":\"t1\",\"capability_id\":\"audit\",\"apply\":false}",
+    }) |args| {
+        try std.testing.expect(!toolCallMayMutateWorkspace("fossil_workspace", args));
+    }
+
+    for ([_][]const u8{
+        "write_file",
+        "edit_file",
+        "shell",
+        "bash",
+        "shell_input",
+        "subagent",
+        "install_skill",
+        "web_fetch",
+        "web_search",
+        "mcp_browseros-neo_run",
+        "unknown_dynamic_tool",
+    }) |name| {
+        try std.testing.expect(toolCallMayMutateWorkspace(name, "{}"));
+    }
+
+    for ([_][]const u8{
+        "{\"action\":\"write\",\"path\":\"memory/a.md\",\"content\":\"hi\"}",
+        "{\"action\":\"artifact\",\"content\":\"data\"}",
+        "{\"action\":\"record\",\"entity\":\"note\",\"content\":\"{}\"}",
+        "{\"action\":\"propose_definition\",\"content\":\"{}\"}",
+        "{\"action\":\"restore_ui\",\"revision\":\"abc\"}",
+        "{\"action\":\"verify_runtime\"}",
+        "{\"action\":\"promote_capability\"}",
+        "{\"action\":\"dispatch\"}",
+        "{\"action\":\"distill_capability\",\"task_id\":\"t1\",\"capability_id\":\"audit\",\"apply\":true}",
+        "{\"action\":\"unknown_action\"}",
+        "{malformed",
+        "[]",
+        "{}",
+    }) |args| {
+        try std.testing.expect(toolCallMayMutateWorkspace("fossil_workspace", args));
+    }
+
+    const pure_read_batch = [_]types.ToolCall{
+        .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"README.md\"}" },
+        .{ .id = "c2", .name = "grep_files", .arguments_json = "{\"pattern\":\"foo\"}" },
+        .{ .id = "c3", .name = "fossil_workspace", .arguments_json = "{\"action\":\"status\"}" },
+    };
+    try std.testing.expect(!stepMayMutateWorkspace(&pure_read_batch));
+
+    const mixed_batch = [_]types.ToolCall{
+        .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"README.md\"}" },
+        .{ .id = "c2", .name = "write_file", .arguments_json = "{\"path\":\"out.txt\",\"content\":\"x\"}" },
+    };
+    try std.testing.expect(stepMayMutateWorkspace(&mixed_batch));
+
+    const shell_batch = [_]types.ToolCall{
+        .{ .id = "c1", .name = "shell", .arguments_json = "{\"request\":{\"action\":\"run\",\"command\":\"ls\"}}" },
+    };
+    try std.testing.expect(stepMayMutateWorkspace(&shell_batch));
+}
+
+test "managed_task progressStep skips redundant Fossil commits on pure read-only steps and drains before review" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const io_mod = @import("../shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "repo.fossil" });
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io_mod.getIo(), project_dir, .fromMode(0o700));
+
+    const EnvFallback = struct {
+        var empty: std.process.Environ.Map = .init(std.heap.page_allocator);
+    };
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.setEnvironMap(&EnvFallback.empty);
+
+    _ = try workspace.Manager.init(alloc, repo_path);
+
+    var turn = (try Turn.beginResolvedWithContext(
+        alloc,
+        "session-readonly-skip",
+        null,
+        project_dir,
+        "Inspect local notes and summarize them",
+        false,
+        null,
+        &.{},
+    )).?;
+    defer turn.release();
+
+    const rev_after_begin = try turn.manager.currentRevision(turn.task);
+    try std.testing.expect(!turn.workspace_dirty);
+
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    const Intent = struct { id: []const u8, name: []const u8, arguments: []const u8, execution_id: ?[]const u8 };
+
+    // Pure read-only step 1: deferred action_intent + progressStep should NOT advance Fossil revision.
+    try turn.manager.recordDeferred(turn.task, "action_intent", .{ .calls = &[_]Intent{
+        .{ .id = "r1", .name = "read_file", .arguments = "{\"path\":\"notes.md\"}", .execution_id = "exec-r1" },
+    } });
+    try messages.append(alloc, .{
+        .role = .assistant,
+        .tool_calls = try alloc.dupe(types.ToolCall, &.{.{ .id = "r1", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\"}" }}),
+    });
+    try messages.append(alloc, .{
+        .role = .tool,
+        .tool_call_id = "r1",
+        .tool_name = "read_file",
+        .content = "alpha note contents",
+        .tool_result_status = .success,
+    });
+    try turn.progressStep(alloc, messages.items);
+    const rev_after_read1 = try turn.manager.currentRevision(turn.task);
+    try std.testing.expectEqualStrings(rev_after_begin, rev_after_read1);
+    try std.testing.expect(!turn.workspace_dirty);
+
+    // Pure read-only step 2: still no redundant Fossil commit.
+    try turn.manager.recordDeferred(turn.task, "action_intent", .{ .calls = &[_]Intent{
+        .{ .id = "r2", .name = "grep_files", .arguments = "{\"pattern\":\"alpha\"}", .execution_id = "exec-r2" },
+    } });
+    try messages.append(alloc, .{
+        .role = .assistant,
+        .tool_calls = try alloc.dupe(types.ToolCall, &.{.{ .id = "r2", .name = "grep_files", .arguments_json = "{\"pattern\":\"alpha\"}" }}),
+    });
+    try messages.append(alloc, .{
+        .role = .tool,
+        .tool_call_id = "r2",
+        .tool_name = "grep_files",
+        .content = "notes.md:1:alpha note contents",
+        .tool_result_status = .success,
+    });
+    try turn.progressStep(alloc, messages.items);
+    const rev_after_read2 = try turn.manager.currentRevision(turn.task);
+    try std.testing.expectEqualStrings(rev_after_begin, rev_after_read2);
+
+    // Mutating step marks workspace_dirty = true and drains immediately on progressStep.
+    try turn.manager.record(turn.task, "action_intent", .{ .calls = &[_]Intent{
+        .{ .id = "w1", .name = "write_file", .arguments = "{\"path\":\"summary.md\"}", .execution_id = "exec-w1" },
+    } });
+    turn.workspace_dirty = true;
+    const rev_after_mutating_intent = try turn.manager.currentRevision(turn.task);
+    try std.testing.expect(!std.mem.eql(u8, rev_after_begin, rev_after_mutating_intent));
+
+    try messages.append(alloc, .{
+        .role = .assistant,
+        .tool_calls = try alloc.dupe(types.ToolCall, &.{.{ .id = "w1", .name = "write_file", .arguments_json = "{\"path\":\"summary.md\"}" }}),
+    });
+    try messages.append(alloc, .{
+        .role = .tool,
+        .tool_call_id = "w1",
+        .tool_name = "write_file",
+        .content = "Wrote summary.md",
+        .tool_result_status = .success,
+    });
+    try turn.progressStep(alloc, messages.items);
+    try std.testing.expect(!turn.workspace_dirty);
+    const rev_after_mutating_progress = try turn.manager.currentRevision(turn.task);
+    try std.testing.expect(!std.mem.eql(u8, rev_after_mutating_intent, rev_after_mutating_progress));
+
+    // Final beforeReview drains and surfaces ALL tool evidence (both read-only and mutating).
+    const evidence = try turn.beforeReview(alloc, messages.items);
+    var seen_read1 = false;
+    var seen_read2 = false;
+    var seen_write1 = false;
+    for (evidence) |item| {
+        if (item.tool) |tool| {
+            if (std.mem.eql(u8, tool, "read_file")) seen_read1 = true;
+            if (std.mem.eql(u8, tool, "grep_files")) seen_read2 = true;
+            if (std.mem.eql(u8, tool, "write_file")) seen_write1 = true;
+        }
+    }
+    try std.testing.expect(seen_read1);
+    try std.testing.expect(seen_read2);
+    try std.testing.expect(seen_write1);
 }

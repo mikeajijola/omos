@@ -1561,6 +1561,10 @@ resource "kubernetes_deployment_v1" "telegram_bot" {
           }
 
           env {
+            name  = "NODE_OPTIONS"
+            value = "--dns-result-order=ipv4first"
+          }
+          env {
             name  = "OMOS_GATEWAY_URL"
             value = "http://gateway:3220"
           }
@@ -1796,6 +1800,10 @@ resource "kubernetes_deployment_v1" "whatsapp_bot" {
             protocol       = "TCP"
           }
 
+          env {
+            name  = "NODE_OPTIONS"
+            value = "--dns-result-order=ipv4first"
+          }
           env {
             name  = "WHATSAPP_BOT_PORT"
             value = "3250"

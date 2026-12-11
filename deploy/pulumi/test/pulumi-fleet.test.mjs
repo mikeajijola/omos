@@ -434,6 +434,16 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
       ["Deployment", "telegram-bot"],
       ["Deployment", "whatsapp-bot"],
     ]);
+    for (const botName of ["telegram-bot", "whatsapp-bot"]) {
+      const botDeploy = findK8s(vonageFleet.resources, "Deployment", botName);
+      assert.ok(botDeploy, `Missing Deployment/${botName}`);
+      const botContainer = botDeploy.properties.spec.template.spec.containers.find((c) => c.name === botName);
+      assert.equal(
+        envMap(botContainer).get("NODE_OPTIONS"),
+        "--dns-result-order=ipv4first",
+        `Pulumi ${botName} must set NODE_OPTIONS=--dns-result-order=ipv4first`,
+      );
+    }
     assert.deepEqual(vonageCm.properties.data, {
       OMOS_TELEGRAM_ENABLED: "1",
       OMOS_TELEGRAM_BOT_USERNAME: "AcmeAssistantBot",

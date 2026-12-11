@@ -2323,3 +2323,364 @@ test("omos voice notes: auth guard, stream/... branch fork + swipe-reply replyTo
   }
 });
 
+test("empty, interrupted, and cancelled turns with no assistant text emit honest retry notice instead of bare Done.", async () => {
+  const expectedNotice =
+    "That request was interrupted before a reply finished. Please send your message again and I will pick right back up.";
+  assert.equal(bot.EMPTY_TURN_INTERRUPTED_NOTICE, expectedNotice);
+
+  const origFetch = globalThis.fetch;
+  const tgCalls = [];
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("api.telegram.org")) {
+      tgCalls.push({
+        method: u.split("/").pop(),
+        body: opts.body ? JSON.parse(opts.body) : {},
+      });
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 9700 + tgCalls.length } }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    return new Response(JSON.stringify({ data: [], cursor: { next: null } }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const chatId = 6107551901;
+  const cases = [
+    {
+      label: "complete with empty text",
+      localId: "empty-complete-turn",
+      dispatch: (id) =>
+        bot.handleGatewayEvent(id, {
+          type: "complete",
+          data: {
+            conversationId: "conv-empty-1",
+            message: { role: "assistant", text: "" },
+          },
+        }),
+    },
+    {
+      label: "interrupted with partial_text: null",
+      localId: "interrupted-null-partial-turn",
+      dispatch: (id) =>
+        bot.handleGatewayEvent(id, {
+          type: "interrupted",
+          data: {
+            conversationId: "conv-int-1",
+            partial_text: null,
+          },
+        }),
+    },
+    {
+      label: "cancelled with partial_text: null",
+      localId: "cancelled-null-partial-turn",
+      dispatch: (id) =>
+        bot.handleGatewayEvent(id, {
+          type: "cancelled",
+          data: {
+            conversationId: "conv-cancel-1",
+            partial_text: null,
+          },
+        }),
+    },
+    {
+      label: "SSE session.execution.interrupted with no text",
+      localId: "sse-interrupted-turn",
+      dispatch: (id) =>
+        bot.handleSseFrame(
+          `data: ${JSON.stringify({ type: "session.execution.interrupted", data: { sessionID: id } })}`
+        ),
+    },
+  ];
+
+  try {
+    for (const tc of cases) {
+      let markedDone = false;
+      const runCtx = {
+        sessionID: tc.localId,
+        textByMsg: new Map(),
+        textOrder: [],
+        thinkingByMsg: new Map(),
+        thinkingOrder: [],
+        cachedToolSteps: [],
+        turnError: "",
+        needsRefresh: false,
+        scheduleUpdate: () => {},
+        markDone: () => {
+          markedDone = true;
+        },
+      };
+      bot.activeRunsBySession.set(tc.localId, runCtx);
+      bot.scopeBySession.set(tc.localId, { chatId, threadId: undefined, userId: chatId });
+
+      tgCalls.length = 0;
+      tc.dispatch(tc.localId);
+      assert.equal(markedDone, true, `${tc.label}: run must terminate cleanly`);
+
+      await bot.deliverTurnResult({
+        chatId,
+        threadId: undefined,
+        sessionID: tc.localId,
+        userId: chatId,
+        statusMsg: { message_id: 5501 },
+        startedAt: Date.now() - 1000,
+        anchorMessageId: null,
+        runCtx,
+        skipIfEmpty: false,
+      });
+
+      const edits = tgCalls.filter((c) => c.method === "editMessageText");
+      assert.equal(edits.length, 1, `${tc.label}: expected 1 edit`);
+      assert.equal(edits[0].body.text, expectedNotice, `${tc.label}: expected honest retry notice`);
+      assert.doesNotMatch(edits[0].body.text, /^Done\.$/);
+
+      bot.activeRunsBySession.delete(tc.localId);
+      bot.scopeBySession.delete(tc.localId);
+    }
+
+    // Normal non-empty reply remains completely untouched
+    const normalId = "normal-non-empty-turn";
+    const normalRun = {
+      sessionID: normalId,
+      textByMsg: new Map(),
+      textOrder: [],
+      thinkingByMsg: new Map(),
+      thinkingOrder: [],
+      cachedToolSteps: [],
+      turnError: "",
+      needsRefresh: false,
+      scheduleUpdate: () => {},
+      markDone: () => {},
+    };
+    bot.activeRunsBySession.set(normalId, normalRun);
+    bot.scopeBySession.set(normalId, { chatId, threadId: undefined, userId: chatId });
+    tgCalls.length = 0;
+    bot.handleGatewayEvent(normalId, {
+      type: "complete",
+      data: {
+        conversationId: "conv-ok-1",
+        message: { role: "assistant", text: "All three filings are up to date." },
+      },
+    });
+    await bot.deliverTurnResult({
+      chatId,
+      threadId: undefined,
+      sessionID: normalId,
+      userId: chatId,
+      statusMsg: { message_id: 5502 },
+      startedAt: Date.now() - 1000,
+      anchorMessageId: null,
+      runCtx: normalRun,
+      skipIfEmpty: false,
+    });
+    const okEdit = tgCalls.find((c) => c.method === "editMessageText");
+    assert.equal(okEdit?.body?.text, "All three filings are up to date.");
+    bot.activeRunsBySession.delete(normalId);
+    bot.scopeBySession.delete(normalId);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("long-step progress smoothly rotates calm human-readable status after 20s quiet and refreshes typing action", async () => {
+  const t0 = 1_700_000_000_000;
+
+  // Deterministic phase progression for a quiet thinking step
+  assert.equal(
+    bot.describeHumanProgressStatus({ startedAt: t0, lastToolEventAt: t0, now: t0 }),
+    "Thinking..."
+  );
+  assert.equal(
+    bot.describeHumanProgressStatus({ startedAt: t0, lastToolEventAt: t0, now: t0 + 19_900 }),
+    "Thinking..."
+  );
+  assert.equal(
+    bot.describeHumanProgressStatus({ startedAt: t0, lastToolEventAt: t0, now: t0 + 20_000 }),
+    "Reviewing your workspace..."
+  );
+  assert.equal(
+    bot.describeHumanProgressStatus({ startedAt: t0, lastToolEventAt: t0, now: t0 + 40_000 }),
+    "Analyzing records..."
+  );
+  assert.equal(
+    bot.describeHumanProgressStatus({ startedAt: t0, lastToolEventAt: t0, now: t0 + 60_000 }),
+    "Preparing your reply..."
+  );
+  assert.equal(
+    bot.describeHumanProgressStatus({ startedAt: t0, lastToolEventAt: t0, now: t0 + 80_000 }),
+    "Reviewing your workspace..."
+  );
+
+  // Heavy Fossil tool step stays specific for first 20s, then smoothly rotates if quiet >20s
+  const fossilSteps = [{ id: "f1", name: "fossil_workspace", status: "running", createdAt: t0 + 1000 }];
+  assert.equal(
+    bot.describeHumanProgressStatus({
+      toolSteps: fossilSteps,
+      startedAt: t0,
+      lastToolEventAt: t0 + 1000,
+      now: t0 + 15_000,
+    }),
+    "Reviewing company contracts..."
+  );
+  assert.equal(
+    bot.describeHumanProgressStatus({
+      toolSteps: fossilSteps,
+      startedAt: t0,
+      lastToolEventAt: t0 + 1000,
+      now: t0 + 22_000,
+    }),
+    "Reviewing your workspace..."
+  );
+  // New tool event resets quiet clock back to specific tool label
+  assert.equal(
+    bot.describeHumanProgressStatus({
+      toolSteps: [
+        ...fossilSteps,
+        { id: "r1", name: "read_file", status: "running", createdAt: t0 + 25_000 },
+      ],
+      startedAt: t0,
+      lastToolEventAt: t0 + 25_000,
+      now: t0 + 28_000,
+    }),
+    "Reading workspace documents..."
+  );
+
+  // Live preview HTML renders italicized rotating labels in clean mode
+  const preview1 = bot.buildLivePreviewHtml("ses_long_step", {
+    text: "",
+    toolSteps: [],
+    showToolTraces: false,
+    startedAt: t0,
+    lastToolEventAt: t0,
+    now: t0 + 21_000,
+  });
+  assert.equal(preview1, "<i>Reviewing your workspace...</i>");
+
+  // End-to-end runPromptAndStream rotates live status bubble and keeps typing action active
+  const origFetch = globalThis.fetch;
+  const tgCalls = [];
+  let nextMsgId = 7100;
+  let sseController = null;
+
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("api.telegram.org")) {
+      const method = u.split("/").pop();
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      const message_id = ++nextMsgId;
+      tgCalls.push({ method, body, message_id });
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id } }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    if (u.includes("/api/host/agent") && (opts.method || "GET") === "POST") {
+      return new Response(
+        JSON.stringify({
+          turn: "turn-long-step-1",
+          session: "sess-long-step-1",
+          repoId: "dm:6107551902",
+          branch: "main",
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }
+    if (u.includes("/api/host/events")) {
+      const stream = new ReadableStream({
+        start(controller) {
+          sseController = {
+            push(evt) {
+              controller.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(evt)}\n\n`));
+            },
+            close() {
+              controller.close();
+            },
+          };
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    return new Response(JSON.stringify({ data: [], cursor: { next: null } }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const stopStream = bot.startEventStream({ baseRetryMs: 20, maxRetryMs: 50 });
+  const chatId = 6107551902;
+  const localSess = (await bot.ocFetch("/api/session", { method: "POST", body: "{}" })).data.id;
+  try {
+    const runPromise = bot.runPromptAndStream(
+      chatId,
+      undefined,
+      801,
+      localSess,
+      "Analyze all quarterly files",
+      chatId,
+      [],
+      {
+        typingIntervalMs: 35,
+        progressPollIntervalMs: 25,
+        minEditGapMs: 0,
+        rotateAfterMs: 45,
+        rotateIntervalMs: 45,
+      }
+    );
+
+    // Wait long enough to pass all 3 rotation phases (45ms, 90ms, 135ms)
+    await new Promise((r) => setTimeout(r, 240));
+    assert.ok(sseController, "SSE stream must be open during long step");
+    sseController.push({
+      type: "complete",
+      data: {
+        conversationId: "sess-long-step-1",
+        message: { role: "assistant", text: "Quarterly analysis ready." },
+      },
+    });
+    sseController.close();
+    await runPromise;
+
+    const typingCalls = tgCalls.filter(
+      (c) => c.method === "sendChatAction" && c.body.action === "typing"
+    );
+    assert.ok(
+      typingCalls.length >= 3,
+      `Expected repeated sendChatAction typing refreshes during long step (got ${typingCalls.length})`
+    );
+
+    const editTexts = tgCalls
+      .filter((c) => c.method === "editMessageText")
+      .map((c) => c.body.text);
+    assert.ok(
+      editTexts.includes("<i>Reviewing your workspace...</i>"),
+      `Expected Reviewing your workspace... in edits: ${JSON.stringify(editTexts)}`
+    );
+    assert.ok(
+      editTexts.includes("<i>Analyzing records...</i>"),
+      `Expected Analyzing records... in edits: ${JSON.stringify(editTexts)}`
+    );
+    assert.ok(
+      editTexts.includes("<i>Preparing your reply...</i>"),
+      `Expected Preparing your reply... in edits: ${JSON.stringify(editTexts)}`
+    );
+    assert.equal(editTexts.at(-1), "Quarterly analysis ready.");
+  } finally {
+    stopStream();
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("telegram-bot configures Node DNS result order to ipv4first on startup", async () => {
+  const dns = await import("node:dns");
+  if (typeof dns.getDefaultResultOrder === "function") {
+    assert.equal(dns.getDefaultResultOrder(), "ipv4first");
+  }
+});
+
+
