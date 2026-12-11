@@ -15,6 +15,19 @@ locals {
     support_email    = trimspace(var.branding.support_email)
   }
 
+  models = {
+    default_model           = trimspace(var.models.default_model)
+    review_model            = trimspace(var.models.review_model)
+    contract_review_model   = trimspace(var.models.contract_review_model)
+    contract_review_enabled = var.models.contract_review_enabled
+  }
+
+  models_env = concat(
+    local.models.default_model != "" ? [{ name = "OMOS_MODEL", value = local.models.default_model }] : [],
+    local.models.review_model != "" ? [{ name = "OMOS_REVIEW_MODEL", value = local.models.review_model }] : [],
+    local.models.contract_review_model != "" ? [{ name = "OMOS_CONTRACT_REVIEW_MODEL", value = local.models.contract_review_model }] : [],
+  )
+
   classifier = {
     url             = trimspace(var.classifier.url)
     api             = trimspace(var.classifier.api)
@@ -959,19 +972,26 @@ resource "kubernetes_stateful_set_v1" "gateway" {
           }
           env {
             name  = "OMOS_CONTRACT_REVIEW"
-            value = "1"
+            value = local.models.contract_review_enabled ? "1" : "0"
           }
           env {
             name  = "FX_CONTRACT_REVIEW"
-            value = "1"
+            value = local.models.contract_review_enabled ? "1" : "0"
           }
           env {
             name  = "OMOS_TRUNK_CONTRACT_REVIEW"
-            value = "1"
+            value = local.models.contract_review_enabled ? "1" : "0"
           }
           env {
             name  = "OMOS_MAX_BRANCH_RUNNERS"
             value = "12"
+          }
+          dynamic "env" {
+            for_each = local.models_env
+            content {
+              name  = env.value.name
+              value = env.value.value
+            }
           }
           dynamic "env" {
             for_each = local.classifier_env

@@ -14,7 +14,7 @@ variable "admin_host" {
   default     = null
 
   validation {
-    condition     = var.admin_host == null || trimspace(var.admin_host) == "" ? true : (can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.admin_host)) && var.admin_host != var.public_host)
+    condition     = var.admin_host == null ? true : (trimspace(var.admin_host) == "" ? true : (can(regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$", var.admin_host)) && var.admin_host != var.public_host))
     error_message = "admin_host must be empty, null, or a valid DNS hostname distinct from public_host."
   }
 }
@@ -478,6 +478,17 @@ variable "hetzner_autoscaler_cloud_init_b64" {
   type        = string
   default     = ""
   sensitive   = true
+}
+
+variable "models" {
+  description = "Default LLM and independent contract/security review models for the fleet."
+  type = object({
+    default_model           = optional(string, "")
+    review_model            = optional(string, "")
+    contract_review_model   = optional(string, "")
+    contract_review_enabled = optional(bool, true)
+  })
+  default = {}
 }
 
 variable "classifier" {

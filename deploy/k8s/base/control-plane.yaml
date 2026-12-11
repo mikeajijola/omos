@@ -214,6 +214,14 @@ spec:
               value: "1"
             - name: OMOS_TRUNK_CONTRACT_REVIEW
               value: "1"
+            # Optional default LLM and independent contract/security review models.
+            # Override via Kustomize patch, Terraform, or Pulumi when pinning models.
+            - name: OMOS_MODEL
+              value: ""
+            - name: OMOS_REVIEW_MODEL
+              value: ""
+            - name: OMOS_CONTRACT_REVIEW_MODEL
+              value: ""
             - name: OMOS_MAX_BRANCH_RUNNERS
               value: "12"
             # Optional self-hosted decision/classifier model for capability-map routing,

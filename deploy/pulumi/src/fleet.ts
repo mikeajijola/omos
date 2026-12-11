@@ -8,6 +8,7 @@ import {
   type ResolvedChannelsOutput,
   type ResolvedClassifierConfig,
   type ResolvedFleetConfig,
+  type ResolvedModelsConfig,
   type SynthesizedResource,
 } from "./k8s.ts";
 
@@ -67,6 +68,7 @@ export interface FleetPlan {
     autoscalerProvider: "gcp" | "hetzner" | "none";
     branding: ResolvedBrandingConfig;
     channels: ResolvedChannelsOutput;
+    models: ResolvedModelsConfig;
     classifier: ResolvedClassifierConfig;
   };
   resources: SynthesizedResource[];
@@ -90,6 +92,7 @@ export class OmniSeedFleet {
   readonly autoscalerProvider: "gcp" | "hetzner" | "none";
   readonly branding: ResolvedBrandingConfig;
   readonly channels: ResolvedChannelsOutput;
+  readonly models: ResolvedModelsConfig;
   readonly classifier: ResolvedClassifierConfig;
 
   constructor(name: string, args: OmniSeedFleetArgs, opts: OmniSeedFleetOptions = {}) {
@@ -133,6 +136,7 @@ export class OmniSeedFleet {
         proactiveCheckins: this.config.channels.whatsapp.proactiveCheckins,
       },
     };
+    this.models = { ...this.config.models };
     this.classifier = { ...this.config.classifier };
 
     engine.registerOutputs(this.urn, {
@@ -145,6 +149,7 @@ export class OmniSeedFleet {
       autoscalerProvider: this.autoscalerProvider,
       branding: this.branding,
       channels: this.channels,
+      models: this.models,
       classifier: this.classifier,
     });
   }
@@ -165,6 +170,7 @@ export class OmniSeedFleet {
         autoscalerProvider: this.autoscalerProvider,
         branding: this.branding,
         channels: this.channels,
+        models: this.models,
         classifier: this.classifier,
       },
       resources: this.resources,

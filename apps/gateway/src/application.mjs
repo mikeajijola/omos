@@ -1,9 +1,12 @@
 import http from "node:http";
+import { execFile } from "node:child_process";
 import { hostDocument, welcomeDocument } from "./host-document.mjs";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
+import { promisify } from "node:util";
 import { Artifacts } from "./artifacts.mjs";
 import { changingUi } from "./ui-activity.mjs";
 import { createGateway } from "./gateway/index.mjs";
@@ -14,7 +17,7 @@ import {
 } from "./gateway/routes.mjs";
 import { WorkspaceBrowser } from "./workspace-browser.mjs";
 import { parseWildcardAppHost } from "./gateway/identity-router.mjs";
-import { sha } from "./compiler.mjs";
+import { compileSource, sha, templateFiles } from "./compiler.mjs";
 import { scheduleBridge } from "./schedule-bridge.mjs";
 import { WorkspaceProfile } from "./local-profile.mjs";
 import {
@@ -27,8 +30,428 @@ import {
 import { handlePersonalDocumentsRequest } from "./gateway/personal-documents.mjs";
 import { handleWorkspaceExportRequest } from "./gateway/workspace-export.mjs";
 import { buildActorContractsPayload } from "./gateway/contracts-catalog.mjs";
+const execFileAsync = promisify(execFile);
 const root = path.resolve(import.meta.dirname, "..");
 const TRUSTED_ACTOR_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const HOST_UI_TEMPLATE_COMMIT_RE =
+  /^(Install verified workspace UI source|Auto-upgrade workspace UI template|Upgrade (UI template|Fleet Admin Console))/i;
+
+export function computeUiInventoryHash(files) {
+  const inventory = (files || [])
+    .map((file) => ({
+      path: file.path,
+      sha256: file.sha256,
+      bytes:
+        typeof file.bytes === "number"
+          ? file.bytes
+          : Buffer.from(file.content || "", "base64").length,
+    }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return sha(JSON.stringify(inventory));
+}
+
+function resolveFossilBin(env = process.env, explicit = null) {
+  const candidates = [
+    explicit,
+    env?.FOSSIL_BIN,
+    "/usr/local/bin/fossil",
+    "/usr/bin/fossil",
+    "fossil",
+  ].filter((c) => typeof c === "string" && c.trim());
+  for (const candidate of candidates) {
+    if (candidate === "fossil") return candidate;
+    try {
+      if (fsSync.existsSync(candidate)) return candidate;
+    } catch {}
+  }
+  return "fossil";
+}
+
+function resolveBoundFossilRepoPath(status, env = process.env) {
+  const direct =
+    typeof status?.repository === "string" ? status.repository.trim() : "";
+  if (direct && fsSync.existsSync(direct)) {
+    return direct;
+  }
+  const homeDir = env?.HOME || os.homedir();
+  const bindingCandidates = [
+    path.join(homeDir, ".omos", "omos-workspace.json"),
+    path.join(homeDir, ".fx", "omos-workspace.json"),
+  ];
+  for (const bindingPath of bindingCandidates) {
+    try {
+      if (!fsSync.existsSync(bindingPath)) continue;
+      const parsed = JSON.parse(fsSync.readFileSync(bindingPath, "utf8"));
+      const repo =
+        typeof parsed?.repository === "string" ? parsed.repository.trim() : "";
+      if (repo && fsSync.existsSync(repo)) {
+        return repo;
+      }
+    } catch {}
+  }
+  const defaultPersonal = path.join(
+    homeDir,
+    ".fx",
+    "instances",
+    "personal.fossil",
+  );
+  if (fsSync.existsSync(defaultPersonal)) {
+    return defaultPersonal;
+  }
+  return null;
+}
+
+async function readUiTemplateVersion(stateDir) {
+  const versionPath = path.join(stateDir, "ui-template-version.json");
+  try {
+    const raw = await fs.readFile(versionPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === "object" &&
+      typeof parsed.templateHash === "string" &&
+      parsed.templateHash.trim()
+    ) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+async function recordUiTemplateVersion(stateDir, record) {
+  await fs.mkdir(stateDir, { recursive: true, mode: 0o700 });
+  const versionPath = path.join(stateDir, "ui-template-version.json");
+  const tmpPath = `${versionPath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmpPath, JSON.stringify(record, null, 2) + "\n", {
+    mode: 0o600,
+  });
+  await fs.rename(tmpPath, versionPath);
+}
+
+async function runFossilCli(fossilBin, args, { cwd, env }) {
+  const { stdout } = await execFileAsync(fossilBin, args, {
+    cwd,
+    env,
+    timeout: 60_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return String(stdout || "");
+}
+
+async function getFossilTrunkRevision(fossilBin, repoPath, env) {
+  const tl = await runFossilCli(
+    fossilBin,
+    [
+      "timeline",
+      "ancestors",
+      "trunk",
+      "--type",
+      "ci",
+      "--limit",
+      "1",
+      "--format",
+      "%H",
+      "-R",
+      repoPath,
+    ],
+    { cwd: path.dirname(repoPath), env },
+  );
+  const line = tl
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => /^[0-9a-f]{40,64}$/i.test(l));
+  if (line) return line.toLowerCase();
+  const out = await runFossilCli(
+    fossilBin,
+    ["info", "trunk", "-R", repoPath],
+    { cwd: path.dirname(repoPath), env },
+  );
+  const match = out.match(/^(?:hash|uuid|checkout):\s+([0-9a-f]{40,64})/im);
+  return match ? match[1].toLowerCase() : "";
+}
+
+async function hasOnlyHostUiCommits(fossilBin, repoPath, env) {
+  const out = await runFossilCli(
+    fossilBin,
+    [
+      "timeline",
+      "ancestors",
+      "trunk",
+      "--path",
+      "ui",
+      "--type",
+      "ci",
+      "--limit",
+      "32",
+      "--format",
+      "%H|%c",
+      "-R",
+      repoPath,
+    ],
+    { cwd: path.dirname(repoPath), env },
+  );
+  const entries = out
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => /^[0-9a-f]{40,64}\|/i.test(line));
+  if (entries.length === 0) return false;
+  for (const entry of entries) {
+    const sep = entry.indexOf("|");
+    const comment = sep >= 0 ? entry.slice(sep + 1).trim() : "";
+    if (!HOST_UI_TEMPLATE_COMMIT_RE.test(comment)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function maybeAutoUpgradeUiTemplate({
+  native,
+  stateDir,
+  env = process.env,
+  loadTemplateFiles = templateFiles,
+  validateTemplate = compileSource,
+  fossilBin = null,
+  logger = console,
+} = {}) {
+  if (String(env?.OMOS_UI_AUTO_UPGRADE ?? "1").trim() === "0") {
+    return { status: "disabled" };
+  }
+  const status = await native.request("snapshot", { action: "fossil.status" });
+  const trunkRevision =
+    typeof status?.trunk_revision === "string"
+      ? status.trunk_revision.trim()
+      : "";
+  if (!trunkRevision) {
+    return { status: "skipped-no-trunk" };
+  }
+  let currentSource;
+  try {
+    currentSource = await native.request("ui.inspect", {
+      revision: trunkRevision,
+    });
+  } catch (error) {
+    if (error?.code === "UiNotInstalled") {
+      return { status: "not-installed", trunkRevision };
+    }
+    throw error;
+  }
+
+  const currentFiles = Array.isArray(currentSource?.files)
+    ? currentSource.files
+    : [];
+  const currentUiHash = computeUiInventoryHash(currentFiles);
+  const files = await loadTemplateFiles();
+  const templateHash = computeUiInventoryHash(files);
+  const recorded = await readUiTemplateVersion(stateDir);
+
+  if (currentUiHash === templateHash) {
+    if (
+      !recorded ||
+      recorded.templateHash !== templateHash ||
+      recorded.fossilRevision !== trunkRevision
+    ) {
+      await recordUiTemplateVersion(stateDir, {
+        templateHash,
+        fossilRevision: trunkRevision,
+        upgradedAt: new Date().toISOString(),
+      });
+    }
+    return {
+      status: "up-to-date",
+      templateHash,
+      fossilRevision: trunkRevision,
+    };
+  }
+
+  if (recorded && recorded.templateHash === templateHash) {
+    logger?.log?.(
+      JSON.stringify({
+        service: "omos.ui-auto-upgrade/v1",
+        action: "skipped-customized",
+        reason: "trunk ui differs from recorded template hash",
+        templateHash,
+        currentUiHash,
+        fossilRevision: trunkRevision,
+      }),
+    );
+    return {
+      status: "skipped-customized",
+      templateHash,
+      currentUiHash,
+      fossilRevision: trunkRevision,
+    };
+  }
+
+  const repoPath = resolveBoundFossilRepoPath(status, env);
+  if (!repoPath) {
+    return {
+      status: "skipped-no-repo",
+      templateHash,
+      currentUiHash,
+      fossilRevision: trunkRevision,
+    };
+  }
+
+  const resolvedFossilBin = resolveFossilBin(env, fossilBin);
+  const fossilBaseEnv = {
+    PATH: env?.PATH || process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    USER: "omos",
+  };
+
+  if (recorded) {
+    if (currentUiHash !== recorded.templateHash) {
+      logger?.log?.(
+        JSON.stringify({
+          service: "omos.ui-auto-upgrade/v1",
+          action: "skipped-customized",
+          reason:
+            "trunk ui has custom edits relative to previous recorded template",
+          templateHash,
+          recordedTemplateHash: recorded.templateHash,
+          currentUiHash,
+          fossilRevision: trunkRevision,
+        }),
+      );
+      return {
+        status: "skipped-customized",
+        templateHash,
+        recordedTemplateHash: recorded.templateHash,
+        currentUiHash,
+        fossilRevision: trunkRevision,
+      };
+    }
+  } else {
+    const cleanHostHistory = await hasOnlyHostUiCommits(
+      resolvedFossilBin,
+      repoPath,
+      { ...fossilBaseEnv, HOME: os.tmpdir() },
+    );
+    if (!cleanHostHistory) {
+      logger?.log?.(
+        JSON.stringify({
+          service: "omos.ui-auto-upgrade/v1",
+          action: "skipped-customized",
+          reason:
+            "existing ui history includes non-template commits; preserving user edits",
+          templateHash,
+          currentUiHash,
+          fossilRevision: trunkRevision,
+        }),
+      );
+      return {
+        status: "skipped-customized",
+        templateHash,
+        currentUiHash,
+        fossilRevision: trunkRevision,
+      };
+    }
+  }
+
+  if (typeof validateTemplate === "function") {
+    await validateTemplate(files);
+  }
+
+  const checkoutDir = await fs.mkdtemp(
+    path.join(os.tmpdir(), "omos-ui-auto-upgrade-"),
+  );
+  const checkoutEnv = { ...fossilBaseEnv, HOME: checkoutDir };
+  try {
+    await runFossilCli(
+      resolvedFossilBin,
+      ["open", repoPath, "trunk", "--force"],
+      { cwd: checkoutDir, env: checkoutEnv },
+    );
+
+    const nextPaths = new Set(files.map((file) => file.path));
+    const currentPaths = new Set(currentFiles.map((file) => file.path));
+    const removedPaths = [...currentPaths].filter((p) => !nextPaths.has(p));
+    const addedPaths = [...nextPaths].filter((p) => !currentPaths.has(p));
+
+    for (const relPath of removedPaths) {
+      await runFossilCli(resolvedFossilBin, ["rm", relPath], {
+        cwd: checkoutDir,
+        env: checkoutEnv,
+      });
+      await fs.rm(path.join(checkoutDir, relPath), { force: true });
+    }
+
+    for (const file of files) {
+      const targetPath = path.join(checkoutDir, file.path);
+      await fs.mkdir(path.dirname(targetPath), { recursive: true });
+      await fs.writeFile(targetPath, Buffer.from(file.content, "base64"));
+    }
+
+    for (let i = 0; i < addedPaths.length; i += 32) {
+      const batch = addedPaths.slice(i, i + 32);
+      await runFossilCli(resolvedFossilBin, ["add", "--", ...batch], {
+        cwd: checkoutDir,
+        env: checkoutEnv,
+      });
+    }
+
+    const changes = (
+      await runFossilCli(resolvedFossilBin, ["changes", "--hash", "--differ"], {
+        cwd: checkoutDir,
+        env: checkoutEnv,
+      })
+    ).trim();
+
+    let newRevision = trunkRevision;
+    if (changes) {
+      const commitOut = await runFossilCli(
+        resolvedFossilBin,
+        [
+          "commit",
+          "-m",
+          `Auto-upgrade workspace UI template (${templateHash.slice(0, 12)})`,
+          "--user",
+          "omos",
+          "--no-warnings",
+        ],
+        { cwd: checkoutDir, env: checkoutEnv },
+      );
+      const revMatch = commitOut.match(/New_Version:\s+([0-9a-f]{40,64})/i);
+      newRevision = revMatch
+        ? revMatch[1].toLowerCase()
+        : (await getFossilTrunkRevision(
+            resolvedFossilBin,
+            repoPath,
+            checkoutEnv,
+          )) || trunkRevision;
+    }
+
+    await recordUiTemplateVersion(stateDir, {
+      templateHash,
+      fossilRevision: newRevision,
+      upgradedAt: new Date().toISOString(),
+    });
+
+    logger?.log?.(
+      JSON.stringify({
+        service: "omos.ui-auto-upgrade/v1",
+        action: "upgraded",
+        repository: repoPath,
+        previousRevision: trunkRevision,
+        fossilRevision: newRevision,
+        templateHash,
+        files: files.length,
+        added: addedPaths.length,
+        removed: removedPaths.length,
+      }),
+    );
+
+    return {
+      status: "upgraded",
+      templateHash,
+      previousRevision: trunkRevision,
+      fossilRevision: newRevision,
+      files: files.length,
+    };
+  } finally {
+    await fs.rm(checkoutDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
 export function extractRequestActor(req) {
   const rawId = req?.headers?.["x-omos-actor-id"];
   const actorId = typeof rawId === "string" ? rawId.trim() : "";
@@ -374,10 +797,47 @@ export async function createApplication({
       return promise;
     },
   };
+  const uiStateDir =
+    env?.OMOS_CONTROL_PLANE_DIR ||
+    (cacheRoot
+      ? path.join(cacheRoot, "control-plane")
+      : repoDir
+        ? path.join(path.dirname(repoDir), "control-plane")
+        : path.join(env?.HOME || os.homedir(), ".fx", "control-plane"));
   let startupError = "",
     initialRetry = null;
   try {
+    let autoUpgradeResult = null;
+    if (install && String(env?.OMOS_UI_AUTO_UPGRADE ?? "1").trim() !== "0") {
+      try {
+        autoUpgradeResult = await maybeAutoUpgradeUiTemplate({
+          native,
+          stateDir: uiStateDir,
+          env,
+        });
+      } catch (upgradeError) {
+        console.warn(
+          JSON.stringify({
+            service: "omos.ui-auto-upgrade/v1",
+            action: "error",
+            error: upgradeError?.message || String(upgradeError),
+          }),
+        );
+      }
+    }
     await artifacts.start({ install });
+    if (
+      install &&
+      autoUpgradeResult?.status === "not-installed" &&
+      artifacts.saved?.sourceHash &&
+      artifacts.saved?.revision
+    ) {
+      await recordUiTemplateVersion(uiStateDir, {
+        templateHash: artifacts.saved.sourceHash,
+        fossilRevision: artifacts.saved.revision,
+        upgradedAt: new Date().toISOString(),
+      }).catch(() => {});
+    }
   } catch (e) {
     startupError = e.message;
   }

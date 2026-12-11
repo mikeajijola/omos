@@ -774,4 +774,73 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
       /classifier\.contractSelect/,
     );
   });
+
+  it("supports declarative models config across all 3 clouds, emits OMOS_* model env vars cleanly, and exposes fleet.models", () => {
+    // 1. Default (unconfigured) enables trunk contract review ("1") and omits empty model names
+    const defaultFleet = new OmniSeedFleet("models-default", {
+      cloud: "kubernetes",
+      publicHost: "app.example.com",
+    });
+    assert.deepEqual(defaultFleet.models, {
+      defaultModel: "",
+      reviewModel: "",
+      contractReviewModel: "",
+      contractReviewEnabled: true,
+    });
+    assert.deepEqual(defaultFleet.toPlan().outputs.models, defaultFleet.models);
+    const defaultGw = findK8s(defaultFleet.resources, "StatefulSet", "gateway");
+    const defaultEnv = envMap(defaultGw.properties.spec.template.spec.containers[0]);
+    assert.equal(defaultEnv.get("OMOS_TRUNK_CONTRACT_REVIEW"), "1");
+    assert.equal(defaultEnv.has("OMOS_MODEL"), false);
+    assert.equal(defaultEnv.has("OMOS_REVIEW_MODEL"), false);
+    assert.equal(defaultEnv.has("OMOS_CONTRACT_REVIEW_MODEL"), false);
+
+    // 2. Configured models emit all 4 env vars on gateway across gcp, hetzner, and kubernetes
+    const modelsCfg = {
+      defaultModel: "gemini-2.5-pro",
+      reviewModel: "gemini-2.5-pro",
+      contractReviewModel: "gemini-2.5-pro",
+      contractReviewEnabled: true,
+    };
+    for (const cloud of ["gcp", "hetzner", "kubernetes"]) {
+      const fleet = new OmniSeedFleet(`models-${cloud}`, {
+        cloud,
+        publicHost: "app.acme.example.com",
+        models: modelsCfg,
+      });
+      assert.deepEqual(fleet.models, modelsCfg);
+      assert.deepEqual(fleet.toPlan().outputs.models, modelsCfg);
+
+      const gw = findK8s(fleet.resources, "StatefulSet", "gateway");
+      assert.ok(gw, `Missing gateway StatefulSet for ${cloud}`);
+      const gwEnv = envMap(gw.properties.spec.template.spec.containers[0]);
+      assert.equal(gwEnv.get("OMOS_MODEL"), "gemini-2.5-pro");
+      assert.equal(gwEnv.get("OMOS_REVIEW_MODEL"), "gemini-2.5-pro");
+      assert.equal(gwEnv.get("OMOS_CONTRACT_REVIEW_MODEL"), "gemini-2.5-pro");
+      assert.equal(gwEnv.get("OMOS_TRUNK_CONTRACT_REVIEW"), "1");
+    }
+
+    // 3. Disabling contractReviewEnabled sets OMOS_TRUNK_CONTRACT_REVIEW="0" and trims whitespace
+    const disabledFleet = new OmniSeedFleet("models-disabled", {
+      cloud: "kubernetes",
+      publicHost: "app.example.com",
+      models: {
+        defaultModel: "  claude-sonnet-4-5  ",
+        reviewModel: "   ",
+        contractReviewEnabled: false,
+      },
+    });
+    assert.deepEqual(disabledFleet.models, {
+      defaultModel: "claude-sonnet-4-5",
+      reviewModel: "",
+      contractReviewModel: "",
+      contractReviewEnabled: false,
+    });
+    const disabledGw = findK8s(disabledFleet.resources, "StatefulSet", "gateway");
+    const disabledEnv = envMap(disabledGw.properties.spec.template.spec.containers[0]);
+    assert.equal(disabledEnv.get("OMOS_MODEL"), "claude-sonnet-4-5");
+    assert.equal(disabledEnv.has("OMOS_REVIEW_MODEL"), false);
+    assert.equal(disabledEnv.has("OMOS_CONTRACT_REVIEW_MODEL"), false);
+    assert.equal(disabledEnv.get("OMOS_TRUNK_CONTRACT_REVIEW"), "0");
+  });
 });

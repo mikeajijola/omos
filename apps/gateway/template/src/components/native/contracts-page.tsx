@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   CheckCircle2,
   Eye,
@@ -620,110 +621,116 @@ export function ContractsPage({
         )}
       </section>
 
-      {inspected && (
-        <div
-          className="contracts-modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="contract-inspect-title"
-          onClick={(event) => {
-            if (event.target === event.currentTarget) setInspected(null);
-          }}
-        >
-          <div className="contracts-drawer">
-            <header className="contracts-drawer-header">
-              <div className="contracts-drawer-heading">
-                <div className="contracts-drawer-badges">
-                  {inspected.scope === "company" ? (
-                    <span className="contracts-pill contracts-pill-approved">
-                      <CheckCircle2 size={11} aria-hidden="true" />
-                      Approved Company Contract
+      {inspected &&
+        (() => {
+          const drawerModal = (
+            <div
+              className="contracts-modal-backdrop contracts-drawer-backdrop"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="contract-inspect-title"
+              onClick={(event) => {
+                if (event.target === event.currentTarget) setInspected(null);
+              }}
+            >
+              <div className="contracts-drawer">
+                <header className="contracts-drawer-header">
+                  <div className="contracts-drawer-heading">
+                    <div className="contracts-drawer-badges">
+                      {inspected.scope === "company" ? (
+                        <span className="contracts-pill contracts-pill-approved">
+                          <CheckCircle2 size={11} aria-hidden="true" />
+                          Approved Company Contract
+                        </span>
+                      ) : (
+                        <span className="contracts-pill contracts-pill-private">
+                          <Lock size={11} aria-hidden="true" />
+                          Private Local Draft
+                        </span>
+                      )}
+                      <span className="contracts-rev-tag">{inspected.id}</span>
+                    </div>
+                    <h2 id="contract-inspect-title">{inspected.title}</h2>
+                    {inspected.description && (
+                      <p className="contracts-drawer-subtitle">
+                        {inspected.description}
+                      </p>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="contracts-drawer-close"
+                    aria-label="Close contract details"
+                    onClick={() => setInspected(null)}
+                  >
+                    <X size={18} />
+                  </button>
+                </header>
+
+                {inspected.scope === "company" && (
+                  <div className="contracts-drawer-meta">
+                    <span>
+                      Contributed by {inspected.contributedBy || "Company"}
                     </span>
-                  ) : (
-                    <span className="contracts-pill contracts-pill-private">
-                      <Lock size={11} aria-hidden="true" />
-                      Private Local Draft
-                    </span>
-                  )}
-                  <span className="contracts-rev-tag">{inspected.id}</span>
+                    {inspected.realisationId && (
+                      <span>Specialist: {inspected.realisationId}</span>
+                    )}
+                    {inspected.trunkRevision && (
+                      <span>Trunk: {inspected.trunkRevision.slice(0, 12)}</span>
+                    )}
+                    {inspected.approvedAt && (
+                      <span>Approved {formatShortDate(inspected.approvedAt)}</span>
+                    )}
+                  </div>
+                )}
+
+                <div className="contracts-drawer-content">
+                  <PlaybookMarkdownView markdown={inspected.rubricMarkdown || ""} />
                 </div>
-                <h2 id="contract-inspect-title">{inspected.title}</h2>
-                {inspected.description && (
-                  <p className="contracts-drawer-subtitle">
-                    {inspected.description}
-                  </p>
-                )}
-              </div>
-              <button
-                type="button"
-                className="contracts-drawer-close"
-                aria-label="Close contract details"
-                onClick={() => setInspected(null)}
-              >
-                <X size={18} />
-              </button>
-            </header>
 
-            {inspected.scope === "company" && (
-              <div className="contracts-drawer-meta">
-                <span>
-                  Contributed by {inspected.contributedBy || "Company"}
-                </span>
-                {inspected.realisationId && (
-                  <span>Specialist: {inspected.realisationId}</span>
-                )}
-                {inspected.trunkRevision && (
-                  <span>Trunk: {inspected.trunkRevision.slice(0, 12)}</span>
-                )}
-                {inspected.approvedAt && (
-                  <span>Approved {formatShortDate(inspected.approvedAt)}</span>
-                )}
+                <footer className="contracts-drawer-footer">
+                  <button
+                    type="button"
+                    className="contracts-btn contracts-btn-secondary"
+                    onClick={() => setInspected(null)}
+                  >
+                    Close
+                  </button>
+                  {inspected.scope === "company" ? (
+                    <button
+                      type="button"
+                      className="contracts-btn contracts-btn-primary"
+                      onClick={() => {
+                        const prompt = buildRunContractPrompt(inspected);
+                        setInspected(null);
+                        dispatchPrefillToChat(prompt);
+                      }}
+                    >
+                      <Play size={14} aria-hidden="true" />
+                      Run in Chat
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="contracts-btn contracts-btn-primary"
+                      onClick={() => {
+                        const prompt = buildSubmitDraftPrompt(inspected);
+                        setInspected(null);
+                        dispatchPrefillToChat(prompt);
+                      }}
+                    >
+                      <Send size={14} aria-hidden="true" />
+                      Submit to Company
+                    </button>
+                  )}
+                </footer>
               </div>
-            )}
-
-            <div className="contracts-drawer-content">
-              <PlaybookMarkdownView markdown={inspected.rubricMarkdown || ""} />
             </div>
-
-            <footer className="contracts-drawer-footer">
-              <button
-                type="button"
-                className="contracts-btn contracts-btn-secondary"
-                onClick={() => setInspected(null)}
-              >
-                Close
-              </button>
-              {inspected.scope === "company" ? (
-                <button
-                  type="button"
-                  className="contracts-btn contracts-btn-primary"
-                  onClick={() => {
-                    const prompt = buildRunContractPrompt(inspected);
-                    setInspected(null);
-                    dispatchPrefillToChat(prompt);
-                  }}
-                >
-                  <Play size={14} aria-hidden="true" />
-                  Run in Chat
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="contracts-btn contracts-btn-primary"
-                  onClick={() => {
-                    const prompt = buildSubmitDraftPrompt(inspected);
-                    setInspected(null);
-                    dispatchPrefillToChat(prompt);
-                  }}
-                >
-                  <Send size={14} aria-hidden="true" />
-                  Submit to Company
-                </button>
-              )}
-            </footer>
-          </div>
-        </div>
-      )}
+          );
+          return typeof document !== "undefined"
+            ? createPortal(drawerModal, document.body)
+            : drawerModal;
+        })()}
     </div>
   );
 }

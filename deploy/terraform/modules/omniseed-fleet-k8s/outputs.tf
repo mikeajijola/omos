@@ -43,6 +43,11 @@ output "channels" {
   value       = local.channels_output
 }
 
+output "models" {
+  description = "Resolved default LLM and independent contract/security review model configuration for the fleet."
+  value       = local.models
+}
+
 output "classifier" {
   description = "Resolved optional decision/classifier model configuration for capability-map routing, contract selection, and tool selection."
   value       = local.classifier

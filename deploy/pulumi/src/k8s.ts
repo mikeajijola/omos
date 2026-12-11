@@ -122,6 +122,15 @@ export interface BrandingConfig {
 
 export type ResolvedBrandingConfig = Required<BrandingConfig>;
 
+export interface ModelsConfig {
+  defaultModel?: string;
+  reviewModel?: string;
+  contractReviewModel?: string;
+  contractReviewEnabled?: boolean;
+}
+
+export type ResolvedModelsConfig = Required<ModelsConfig>;
+
 export type ClassifierApi = "" | "systemone" | "openai";
 
 export interface ClassifierConfig {
@@ -169,6 +178,7 @@ export interface OmniSeedFleetArgs {
   storage?: StorageConfig;
   warmPools?: WarmPoolConfig;
   litestream?: LitestreamConfig;
+  models?: ModelsConfig;
   classifier?: ClassifierConfig;
   images?: ImageConfig;
   k3sVersion?: string;
@@ -251,6 +261,7 @@ export interface ResolvedFleetConfig {
     region: string;
     retentionDays: number;
   };
+  models: ResolvedModelsConfig;
   classifier: ResolvedClassifierConfig;
   images: Required<ImageConfig>;
   k3sVersion: string;
@@ -377,6 +388,16 @@ function validateClassifierUrl(raw: string): string {
     );
   }
   return value;
+}
+
+function resolveModelsConfig(args: OmniSeedFleetArgs): ResolvedModelsConfig {
+  const m = args.models ?? {};
+  return {
+    defaultModel: String(m.defaultModel ?? "").trim(),
+    reviewModel: String(m.reviewModel ?? "").trim(),
+    contractReviewModel: String(m.contractReviewModel ?? "").trim(),
+    contractReviewEnabled: m.contractReviewEnabled ?? true,
+  };
 }
 
 function resolveClassifierConfig(args: OmniSeedFleetArgs): ResolvedClassifierConfig {
@@ -524,6 +545,7 @@ export function resolveFleetConfig(name: string, args: OmniSeedFleetArgs): Resol
   const location = args.location || "fsn1";
   const projectId = args.projectId || `${fleetName}-project`;
   const branding = resolveBrandingConfig(args);
+  const models = resolveModelsConfig(args);
   const classifier = resolveClassifierConfig(args);
 
   return {
@@ -591,6 +613,7 @@ export function resolveFleetConfig(name: string, args: OmniSeedFleetArgs): Resol
       region: args.litestream?.region || region,
       retentionDays: args.litestream?.retentionDays ?? 30,
     },
+    models,
     classifier,
     images: {
       ...DEFAULT_IMAGES,
@@ -1144,6 +1167,22 @@ export function buildK8sFleetResources(
   );
 
   // 7. Control Plane workloads
+  const modelsEnv: Array<{ name: string; value: string }> = [
+    {
+      name: "OMOS_TRUNK_CONTRACT_REVIEW",
+      value: cfg.models.contractReviewEnabled ? "1" : "0",
+    },
+  ];
+  if (cfg.models.defaultModel) {
+    modelsEnv.push({ name: "OMOS_MODEL", value: cfg.models.defaultModel });
+  }
+  if (cfg.models.reviewModel) {
+    modelsEnv.push({ name: "OMOS_REVIEW_MODEL", value: cfg.models.reviewModel });
+  }
+  if (cfg.models.contractReviewModel) {
+    modelsEnv.push({ name: "OMOS_CONTRACT_REVIEW_MODEL", value: cfg.models.contractReviewModel });
+  }
+
   const classifierEnv: Array<{ name: string; value: string }> = [];
   if (cfg.classifier.url) {
     classifierEnv.push({ name: "OMOS_CLASSIFIER_URL", value: cfg.classifier.url });
@@ -1193,6 +1232,7 @@ export function buildK8sFleetResources(
                   { name: "OMOS_DISABLE_OWNER_WORKSPACE_ACCESS", value: "1" },
                   { name: "OMOS_MAX_ACTOR_STEPS", value: "0" },
                   { name: "OMOS_MAX_AGENT_STEPS", value: "0" },
+                  ...modelsEnv,
                   ...classifierEnv,
                   { name: "OMOS_ADMIN_HOST", value: cfg.adminHost },
                   { name: "OMOS_GATEWAY_PUBLIC_ORIGIN", value: `https://${cfg.publicHost}` },

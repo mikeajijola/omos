@@ -663,6 +663,10 @@ describe("Control Plane & Litestream configuration", () => {
     assert.equal(env.get("OMOS_MAX_CLIENT_VIEWS"), "10000");
     assert.equal(env.get("OMOS_EAGER_SANDBOX_MINT"), "0");
     assert.equal(env.get("OMOS_DISABLE_OWNER_WORKSPACE_ACCESS"), "1");
+    assert.equal(env.get("OMOS_TRUNK_CONTRACT_REVIEW"), "1");
+    assert.equal(env.get("OMOS_MODEL"), "");
+    assert.equal(env.get("OMOS_REVIEW_MODEL"), "");
+    assert.equal(env.get("OMOS_CONTRACT_REVIEW_MODEL"), "");
     assert.equal(env.get("OMOS_CLASSIFIER_API"), "");
     assert.equal(
       env.get("NODE_EXTRA_CA_CERTS"),

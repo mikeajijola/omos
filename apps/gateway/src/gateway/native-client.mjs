@@ -171,6 +171,10 @@ export function buildNativeEnv(env = process.env) {
     typeof env?.OMOS_TOOL_SELECT === "string" && env.OMOS_TOOL_SELECT.trim()
       ? env.OMOS_TOOL_SELECT.trim()
       : "1";
+  const defaultModel =
+    typeof env?.OMOS_MODEL === "string" && env.OMOS_MODEL.trim()
+      ? env.OMOS_MODEL.trim()
+      : "";
   const reviewModel =
     typeof env?.OMOS_REVIEW_MODEL === "string" && env.OMOS_REVIEW_MODEL.trim()
       ? env.OMOS_REVIEW_MODEL.trim()
@@ -180,6 +184,7 @@ export function buildNativeEnv(env = process.env) {
     env.OMOS_CONTRACT_REVIEW_MODEL.trim()
       ? env.OMOS_CONTRACT_REVIEW_MODEL.trim()
       : "";
+  if (!defaultModel) delete filtered.OMOS_MODEL;
   if (!reviewModel) delete filtered.OMOS_REVIEW_MODEL;
   if (!contractReviewModel) delete filtered.OMOS_CONTRACT_REVIEW_MODEL;
   return {
@@ -195,6 +200,7 @@ export function buildNativeEnv(env = process.env) {
       env?.FX_PERMISSION_MODE || env?.OMOS_PERMISSION_MODE || "auto",
     FX_CONTRACT_REVIEW: contractReview,
     OMOS_CONTRACT_REVIEW: contractReview,
+    ...(defaultModel ? { OMOS_MODEL: defaultModel } : {}),
     ...(reviewModel ? { OMOS_REVIEW_MODEL: reviewModel } : {}),
     ...(contractReviewModel
       ? { OMOS_CONTRACT_REVIEW_MODEL: contractReviewModel }

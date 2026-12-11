@@ -441,9 +441,23 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
       "namespace_sandboxes",
       "branding",
       "channels",
+      "models",
       "classifier",
     ]) {
       assert.ok(outsTf.includes(`output "${outName}"`), `omniseed-fleet-k8s missing output "${outName}"`);
+    }
+
+    // Declarative models config variable, gateway env wiring, and non-sensitive output
+    assert.ok(varsTf.includes('variable "models"'), "omniseed-fleet-k8s missing models variable");
+    assert.ok(mainTf.includes("models_env = concat("), "omniseed-fleet-k8s missing local.models_env");
+    assert.ok(mainTf.includes("for_each = local.models_env"), "omniseed-fleet-k8s gateway missing dynamic env for models");
+    for (const envKey of [
+      "OMOS_MODEL",
+      "OMOS_REVIEW_MODEL",
+      "OMOS_CONTRACT_REVIEW_MODEL",
+      "OMOS_TRUNK_CONTRACT_REVIEW",
+    ]) {
+      assert.ok(mainTf.includes(envKey), `omniseed-fleet-k8s missing models env ${envKey}`);
     }
 
     // Optional classifier/decision model config variable, validation, gateway env wiring, and output
@@ -702,18 +716,22 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
       assert.equal(hasChannelsMount, true, `${name} must mount omos-channels-config via optional envFrom`);
     }
 
-    // Gateway container in base control-plane.yaml exposes optional classifier env vars with safe empty defaults
+    // Gateway container in base control-plane.yaml exposes optional models & classifier env vars with safe defaults
     const gwWorkload = docs.find((d) => d.kind === "StatefulSet" && d.metadata?.name === "gateway");
     const gwContainer = gwWorkload.spec.template.spec.containers.find((c) => c.name === "gateway");
     const gwEnv = new Map((gwContainer.env || []).map((e) => [e.name, e.value]));
+    assert.equal(gwEnv.get("OMOS_TRUNK_CONTRACT_REVIEW"), "1", "control-plane.yaml gateway OMOS_TRUNK_CONTRACT_REVIEW must default to 1");
     for (const key of [
+      "OMOS_MODEL",
+      "OMOS_REVIEW_MODEL",
+      "OMOS_CONTRACT_REVIEW_MODEL",
       "OMOS_CLASSIFIER_URL",
       "OMOS_CLASSIFIER_API",
       "OMOS_CLASSIFIER_MODEL",
       "OMOS_CONTRACT_SELECT",
       "OMOS_TOOL_SELECT",
     ]) {
-      assert.equal(gwEnv.has(key), true, `control-plane.yaml gateway missing optional classifier env ${key}`);
+      assert.equal(gwEnv.has(key), true, `control-plane.yaml gateway missing optional env ${key}`);
       assert.equal(gwEnv.get(key), "", `control-plane.yaml gateway ${key} should default to empty string`);
     }
     const gwTmpVol = (gwWorkload.spec.template.spec.volumes || []).find((v) => v.name === "tmp");
