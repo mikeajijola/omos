@@ -50,6 +50,14 @@ pub fn isConversationalGreeting(message: []const u8) bool {
     return false;
 }
 
+fn isBareContinue(message: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, message, " \t\r\n"), "continue");
+}
+
+fn isCompletedAndPublished(manager: workspace.Manager, task: workspace.Task) !bool {
+    return task.state == .accepted and !try manager.publicationPending(task);
+}
+
 fn sameRequest(a: []const u8, b: []const u8) bool {
     if (isConversationalGreeting(a)) return false;
     var left = std.mem.tokenizeAny(u8, a, " \t\r\n");
@@ -322,7 +330,17 @@ pub fn resolve(manager: workspace.Manager, session: []const u8, message: []const
         const state = try channels.status(manager, task);
         return .{ .response = try manager.alloc.print("This request already has contract {s}.\n{s}\nYou can continue this contract, ask for its status, change its requirements, or explicitly start separate work.", .{ task.id, model.text(state, "text") }) };
     }
-    const continuing = std.ascii.eqlIgnoreCase(std.mem.trim(u8, message, " \t\r\n"), "continue");
+    const continuing = isBareContinue(message);
+    const explicit_id_ref = std.mem.find(u8, message, task.id) != null;
+    if (try isCompletedAndPublished(manager, task)) {
+        // Completed contracts are immutable. Unless the user explicitly typed
+        // bare "continue" or referenced the completed contract ID, clear the
+        // stale focus so the conversation continues seamlessly in this thread.
+        if (!continuing and !explicit_id_ref) {
+            try saveFocus(manager, session, null, false);
+            return .{ .independent = true };
+        }
+    }
     const choice: Intent = if (continuing) .@"resume" else if (classification.configured()) try channels.interpretIntent(manager, task, message, cancel) else return .{};
     if (choice == .clarify) return .{ .unresolved_task = task.id };
     return apply(manager, session, message, task.id, choice);
@@ -331,12 +349,17 @@ pub fn resolve(manager: workspace.Manager, session: []const u8, message: []const
 pub fn apply(manager: workspace.Manager, session: []const u8, message: []const u8, id: []const u8, choice: Intent) !Admission {
     const task = try manager.loadTask(id);
     if (task.authority != null or task.parent_task_id != null) return error.CompanyExecutionIsolationRequired;
+    const completed = try isCompletedAndPublished(manager, task);
     switch (choice) {
         .unrelated => {
             try saveFocus(manager, session, null, false);
             return .{ .independent = true };
         },
         .clarify => {
+            if (completed and !isBareContinue(message) and std.mem.find(u8, message, task.id) == null) {
+                try saveFocus(manager, session, null, false);
+                return .{ .independent = true };
+            }
             // Do not turn an uncertain reference into a new execution contract.
             try saveFocus(manager, session, task.id, true);
             return .{ .response = try manager.alloc.print("For contract {s}, do you want its status, to continue it, to change its requirements, or to start separate work?", .{task.id}) };
@@ -359,8 +382,15 @@ pub fn apply(manager: workspace.Manager, session: []const u8, message: []const u
         },
         .@"resume", .amend => {},
     }
+    if (completed) {
+        if (choice == .amend or (!isBareContinue(message) and std.mem.find(u8, message, task.id) == null)) {
+            try saveFocus(manager, session, null, false);
+            return .{ .independent = true };
+        }
+        try saveFocus(manager, session, task.id, false);
+        return .{ .response = try manager.alloc.print("Contract {s} is already completed. Ask for its results or explicitly request a separate task.", .{task.id}) };
+    }
     try saveFocus(manager, session, task.id, false);
-    if (task.state == .accepted and !try manager.publicationPending(task)) return .{ .response = try manager.alloc.print("Contract {s} is already completed. Ask for its results or explicitly request a separate task.", .{task.id}) };
     if (try manager.backgroundRecord(task.id)) |worker| {
         if (choice == .@"resume" and (worker.state == .queued or worker.state == .starting or worker.state == .running)) return .{ .response = try manager.alloc.print("Contract {s} is already {s}; no duplicate worker was started. This state does not establish completed outcomes.", .{ task.id, @tagName(worker.state) }) };
         const request: @import("background_api.zig").Request = .{
@@ -529,4 +559,101 @@ test "chooseRecyclableContract recycles matching specialist realisation rejects 
             .{ .capability_id = "job_application", .realisation_id = "job_application_browser" },
         ).?,
     );
+}
+
+test "natural follow-up after an accepted published contract clears stale focus and continues seamlessly" {
+    const io = @import("../shared/io.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, project_dir);
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "omos.fossil" });
+
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io.environMap();
+    io.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io.setEnvironMap(prev);
+
+    var writer_queue: workspace.WriterQueue = .{};
+    defer writer_queue.deinit();
+
+    var manager = try workspace.Manager.init(alloc, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    const session = "session-follow-up-after-completed";
+    const task = try manager.start(session, project_dir, "Research UK Skilled Worker visa rules", null);
+    try manager.writeContent(task, "documents/visa-summary.md", "Summary of UK Skilled Worker sponsorship requirements.");
+    const assessment = try std.json.Stringify.valueAlloc(alloc, .{
+        .contractId = task.id,
+        .version = task.definition.version,
+        .obligations = &[_]struct {
+            id: []const u8,
+            status: []const u8,
+            evidence: []const []const u8,
+            note: []const u8,
+        }{.{
+            .id = "request_complete",
+            .status = "met",
+            .evidence = &.{"documents/visa-summary.md"},
+            .note = "Verified",
+        }},
+    }, .{});
+    _ = try manager.publish(task, .{
+        .task_id = task.id,
+        .revision = try manager.revision(task.branch),
+        .contract_version = task.definition.version,
+        .disposition = "fulfilled",
+        .candidate = "UK Skilled Worker sponsorship summary completed.",
+        .assessment = assessment,
+    });
+    try manager.acknowledge(task);
+
+    const completed_task = try manager.loadTask(task.id);
+    try std.testing.expectEqual(.accepted, completed_task.state);
+    try std.testing.expect(!(try manager.publicationPending(completed_task)));
+
+    // Pin stale focus to the already-completed contract, reproducing a post-contract chat turn.
+    try saveFocus(manager, session, task.id, false);
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // 1. resolve() with a natural follow-up clears stale focus and returns .independent = true.
+    const resolved = try resolve(manager, session, "I'm looking to sponsor an employee from Nigeria", &.{}, &cancel);
+    try std.testing.expect(resolved.independent);
+    try std.testing.expect(resolved.response == null);
+    try std.testing.expect(resolved.task == null);
+    try std.testing.expect(resolved.unresolved_task == null);
+
+    const cleared_raw = (try manager.communication(try focusKey(manager, session))).?;
+    const cleared_focus = try std.json.parseFromSliceLeaky(Focus, alloc, cleared_raw, .{});
+    try std.testing.expect(cleared_focus.task == null);
+    try std.testing.expect(!cleared_focus.pending);
+
+    // Completed contract remains immutable.
+    const still_accepted = try manager.loadTask(task.id);
+    try std.testing.expectEqual(.accepted, still_accepted.state);
+
+    // 2. apply() with .amend or non-bare-continue .resume on a completed contract also clears focus and continues seamlessly.
+    try saveFocus(manager, session, task.id, false);
+    const amended = try apply(manager, session, "I'm looking to sponsor an employee from Nigeria", task.id, .amend);
+    try std.testing.expect(amended.independent);
+    try std.testing.expect(amended.response == null);
+
+    try saveFocus(manager, session, task.id, false);
+    const resumed_followup = try apply(manager, session, "I'm looking to sponsor an employee from Nigeria", task.id, .@"resume");
+    try std.testing.expect(resumed_followup.independent);
+    try std.testing.expect(resumed_followup.response == null);
+
+    // 3. Explicit bare "continue" on a completed contract still returns a clear completed notice without mutating the contract.
+    try saveFocus(manager, session, task.id, false);
+    const bare_continue = try resolve(manager, session, "continue", &.{}, &cancel);
+    try std.testing.expect(!bare_continue.independent);
+    try std.testing.expect(bare_continue.response != null);
+    try std.testing.expect(std.mem.find(u8, bare_continue.response.?, "is already completed") != null);
 }

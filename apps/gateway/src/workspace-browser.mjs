@@ -103,6 +103,7 @@ export class WorkspaceBrowser {
     probeTimeoutMs = 1500,
     surfaces = null,
     runnerMode = undefined,
+    resolveOwnerActorId = null,
   } = {}) {
     this.origin = new URL(origin);
     const hostAllowed = allowInternal
@@ -129,6 +130,8 @@ export class WorkspaceBrowser {
     )
       .trim()
       .toLowerCase();
+    this.resolveOwnerActorId =
+      typeof resolveOwnerActorId === "function" ? resolveOwnerActorId : null;
     this.probeTimeoutMs =
       Number.isFinite(probeTimeoutMs) && probeTimeoutMs > 0
         ? probeTimeoutMs
@@ -137,6 +140,38 @@ export class WorkspaceBrowser {
     this.clientBundle = null;
     this._recentTargets = new Map();
     this._wakingActors = new Map();
+  }
+
+  _effectiveActorId(actorId = null, actorRole = null) {
+    const cleanActorId =
+      typeof actorId === "string" && actorId.trim() ? actorId.trim() : null;
+    const normalizedRole =
+      typeof actorRole === "string" ? actorRole.trim().toLowerCase() : null;
+    // Defense-in-depth: in k8s-sandbox mode with a dedicated actor template,
+    // route a legacy owner session (local-owner / null with role="owner") to
+    // the active fleet owner's dedicated BrowserOS neo surface instead of
+    // hitting dead loopback 127.0.0.1:6080. Non-owner employees never use this.
+    if (
+      normalizedRole === "owner" &&
+      (cleanActorId === null || cleanActorId === "local-owner") &&
+      this.runnerMode === "k8s-sandbox" &&
+      this._effectiveActorOriginTemplate() &&
+      this.resolveOwnerActorId
+    ) {
+      try {
+        const resolved = this.resolveOwnerActorId();
+        const trimmed = typeof resolved === "string" ? resolved.trim() : "";
+        if (
+          trimmed &&
+          trimmed !== "local-owner" &&
+          !trimmed.includes("..") &&
+          ACTOR_SLUG_RE.test(trimmed)
+        ) {
+          return trimmed;
+        }
+      } catch {}
+    }
+    return cleanActorId;
   }
 
   isLocalFallbackAllowed() {
@@ -169,20 +204,23 @@ export class WorkspaceBrowser {
     return null;
   }
 
-  resolveBrowserOrigin(actorId = null) {
-    return resolveBrowserOrigin(actorId, {
+  resolveBrowserOrigin(actorId = null, { actorRole = null } = {}) {
+    return resolveBrowserOrigin(this._effectiveActorId(actorId, actorRole), {
       template: this._effectiveActorOriginTemplate(),
       fallbackOrigin: this.origin,
     });
   }
 
-  resolveActorBrowserMcpUrl(actorId = null) {
-    return resolveActorBrowserMcpUrl(actorId, {
-      env: this.env,
-      template: this._effectiveActorOriginTemplate(),
-      runnerMode: this.runnerMode,
-      namespace: this.surfaces?.namespace,
-    });
+  resolveActorBrowserMcpUrl(actorId = null, { actorRole = null } = {}) {
+    return resolveActorBrowserMcpUrl(
+      this._effectiveActorId(actorId, actorRole),
+      {
+        env: this.env,
+        template: this._effectiveActorOriginTemplate(),
+        runnerMode: this.runnerMode,
+        namespace: this.surfaces?.namespace,
+      },
+    );
   }
 
   _triggerSurfaceWake(actorId) {
@@ -255,11 +293,16 @@ export class WorkspaceBrowser {
     }
   }
 
-  async resolveActiveBrowserTarget({ actorId = null, wake = false } = {}) {
-    const cleanActorId =
-      typeof actorId === "string" && actorId.trim() ? actorId.trim() : null;
+  async resolveActiveBrowserTarget({
+    actorId = null,
+    actorRole = null,
+    wake = false,
+  } = {}) {
+    const cleanActorId = this._effectiveActorId(actorId, actorRole);
     const defaultOrigin = this.origin.origin;
-    const candidateOrigin = this.resolveBrowserOrigin(cleanActorId);
+    const candidateOrigin = this.resolveBrowserOrigin(cleanActorId, {
+      actorRole,
+    });
     const hasDedicatedCandidate = Boolean(
       cleanActorId && candidateOrigin !== defaultOrigin,
     );
@@ -414,8 +457,12 @@ export class WorkspaceBrowser {
     return resolved;
   }
 
-  async status({ actorId = null, wake = false } = {}) {
-    const resolved = await this.resolveActiveBrowserTarget({ actorId, wake });
+  async status({ actorId = null, actorRole = null, wake = false } = {}) {
+    const resolved = await this.resolveActiveBrowserTarget({
+      actorId,
+      actorRole,
+      wake,
+    });
     return {
       name: "BrowserOS neo",
       available: resolved.available,
@@ -527,7 +574,7 @@ export class WorkspaceBrowser {
     res.end(await this.clientBundle);
   }
 
-  upgrade(req, socket, head, { actorId = null } = {}) {
+  upgrade(req, socket, head, { actorId = null, actorRole = null } = {}) {
     socket.setKeepAlive(true, 10000);
     this.sockets.add(socket);
     socket.once("close", () => {
@@ -535,8 +582,7 @@ export class WorkspaceBrowser {
     });
     socket.on("error", () => socket.destroy());
 
-    const cleanActorId =
-      typeof actorId === "string" && actorId.trim() ? actorId.trim() : null;
+    const cleanActorId = this._effectiveActorId(actorId, actorRole);
     const allowLocalFallback = this.isLocalFallbackAllowed();
     const cacheKey = cleanActorId || "__default__";
     const cached = this._recentTargets.get(cacheKey);
@@ -546,7 +592,9 @@ export class WorkspaceBrowser {
         cached.expiresAt > Date.now() &&
         (!cleanActorId || allowLocalFallback || cached.dedicated === true),
     );
-    const candidateOrigin = this.resolveBrowserOrigin(cleanActorId);
+    const candidateOrigin = this.resolveBrowserOrigin(cleanActorId, {
+      actorRole,
+    });
     const needsProbe =
       !hasFreshCache &&
       Boolean(
@@ -618,7 +666,7 @@ export class WorkspaceBrowser {
       connectUpstream(candidateOrigin);
       return;
     }
-    void this.resolveActiveBrowserTarget({ actorId: cleanActorId })
+    void this.resolveActiveBrowserTarget({ actorId: cleanActorId, actorRole })
       .then((resolved) => {
         if (socket.destroyed) return;
         if (

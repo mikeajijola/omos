@@ -789,6 +789,20 @@ export async function createApplication({
   );
   const effectiveRunnerMode =
     gateway?.sandboxes?.runnerMode || env.OMOS_RUNNER_MODE || "local";
+  const resolveFleetOwnerActorId = () => {
+    const actors = gateway?.actors?.listActors?.();
+    if (!Array.isArray(actors)) return null;
+    const owner = actors.find(
+      (a) =>
+        a &&
+        String(a.status || "").toLowerCase() === "active" &&
+        String(a.fleetRole || a.role || "").toLowerCase() === "owner" &&
+        typeof a.actorId === "string" &&
+        a.actorId.trim() &&
+        a.actorId.trim() !== "local-owner",
+    );
+    return owner ? owner.actorId.trim() : null;
+  };
   const workspaceBrowser = new WorkspaceBrowser({
     origin: env.OMOS_BROWSER_VIEWER_ORIGIN || "http://127.0.0.1:6080",
     allowInternal: Boolean(
@@ -799,6 +813,7 @@ export async function createApplication({
     actorOriginTemplate: env.OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE || undefined,
     surfaces: gateway?.surfaces || null,
     runnerMode: effectiveRunnerMode,
+    resolveOwnerActorId: resolveFleetOwnerActorId,
     env,
   });
   let backgroundTimer;
@@ -1681,6 +1696,7 @@ export async function createApplication({
           });
         return await workspaceBrowser.serve(req, res, url, {
           actorId: requestActor.actorId,
+          actorRole: requestActor.role,
         });
       }
       if (adminHost && !adminRequest && isFleetAdminApiPath(url.pathname)) {
@@ -2088,6 +2104,7 @@ export async function createApplication({
     const requestActor = extractRequestActor(req);
     workspaceBrowser.upgrade(req, socket, head, {
       actorId: requestActor.actorId,
+      actorRole: requestActor.role,
     });
   });
   backgroundTimer = setInterval(() => {
@@ -2407,6 +2424,7 @@ async function routeBridge({
       200,
       await workspaceBrowser.status({
         actorId: requestActor.actorId,
+        actorRole: requestActor.role,
         wake: url.searchParams.get("wake") === "1",
       }),
     );
@@ -2536,9 +2554,10 @@ async function routeBridge({
     if (typeof data.text !== "string" || !data.text.trim())
       return send(res, 400, { error: "Enter a message" });
     artifacts.previewEnabled = true;
-    const actorBrowserMcpUrl = requestActor.actorId
-      ? workspaceBrowser.resolveActorBrowserMcpUrl(requestActor.actorId)
-      : null;
+    const actorBrowserMcpUrl = workspaceBrowser.resolveActorBrowserMcpUrl(
+      requestActor.actorId,
+      { actorRole: requestActor.role },
+    );
     const turn = await sessions.prompt({
       ...data,
       owner: client,

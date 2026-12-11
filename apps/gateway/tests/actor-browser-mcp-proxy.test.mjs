@@ -451,3 +451,84 @@ test("ensureActorNativeHome and refreshProvisionedActorMcpConfigs rewrite browse
     await fsp.rm(tmpHome, { recursive: true, force: true });
   }
 });
+
+test("WorkspaceBrowser in k8s-sandbox resolves legacy local-owner role=owner to active fleet owner pod while strictly isolating non-owners", async () => {
+  const { WorkspaceBrowser } = await import("../src/workspace-browser.mjs");
+  const probedUrls = [];
+  const browser = new WorkspaceBrowser({
+    origin: "http://127.0.0.1:6080",
+    allowInternal: true,
+    runnerMode: "k8s-sandbox",
+    actorOriginTemplate:
+      "http://neo-{actorId}.omos-sandboxes.svc.cluster.local:6080",
+    resolveOwnerActorId: () => "founder-owner",
+    env: {
+      OMOS_RUNNER_MODE: "k8s-sandbox",
+      OMOS_BROWSER_ALLOW_LOCAL_FALLBACK: "0",
+      OMOS_ACTOR_BROWSER_ORIGIN_TEMPLATE:
+        "http://neo-{actorId}.omos-sandboxes.svc.cluster.local:6080",
+    },
+    fetchImpl: async (url) => {
+      const target = String(url);
+      probedUrls.push(target);
+      if (target.startsWith("http://neo-founder-owner.omos-sandboxes.svc.cluster.local:6080/")) {
+        return { ok: true, body: { cancel: async () => {} } };
+      }
+      throw new Error("ECONNREFUSED");
+    },
+  });
+
+  // 1. Legacy owner session (local-owner or null with actorRole="owner") resolves to active fleet owner's dedicated pod.
+  const ownerFromLocal = await browser.resolveActiveBrowserTarget({
+    actorId: "local-owner",
+    actorRole: "owner",
+  });
+  assert.equal(ownerFromLocal.available, true);
+  assert.equal(ownerFromLocal.dedicated, true);
+  assert.equal(
+    ownerFromLocal.targetOrigin,
+    "http://neo-founder-owner.omos-sandboxes.svc.cluster.local:6080",
+  );
+
+  const ownerFromNull = await browser.resolveActiveBrowserTarget({
+    actorId: null,
+    actorRole: "owner",
+  });
+  assert.equal(ownerFromNull.available, true);
+  assert.equal(ownerFromNull.dedicated, true);
+  assert.equal(
+    ownerFromNull.targetOrigin,
+    "http://neo-founder-owner.omos-sandboxes.svc.cluster.local:6080",
+  );
+  assert.equal(
+    browser.resolveActorBrowserMcpUrl("local-owner", { actorRole: "owner" }),
+    "http://neo-founder-owner.omos-sandboxes.svc.cluster.local:9010/mcp",
+  );
+
+  // 2. Non-owner employees NEVER resolve to the owner's browser or local fallback.
+  const memberTarget = await browser.resolveActiveBrowserTarget({
+    actorId: "alice-chen",
+    actorRole: "member",
+  });
+  assert.equal(memberTarget.available, false);
+  assert.equal(memberTarget.fallback, false);
+  assert.equal(
+    memberTarget.targetOrigin,
+    "http://neo-alice-chen.omos-sandboxes.svc.cluster.local:6080",
+  );
+
+  const spoofedMember = await browser.resolveActiveBrowserTarget({
+    actorId: "local-owner",
+    actorRole: "member",
+  });
+  assert.equal(spoofedMember.available, false);
+  assert.equal(spoofedMember.fallback, false);
+  assert.notEqual(
+    spoofedMember.targetOrigin,
+    "http://neo-founder-owner.omos-sandboxes.svc.cluster.local:6080",
+  );
+  assert.equal(
+    probedUrls.some((u) => u.startsWith("http://127.0.0.1:6080")),
+    false,
+  );
+});

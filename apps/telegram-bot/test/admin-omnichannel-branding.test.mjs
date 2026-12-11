@@ -1078,6 +1078,84 @@ test("6. Paired Owner (in allowedUserIds AND bound to active fleet owner actor) 
   }
 });
 
+test("7. /auth-check with neo_auth resolves paired fleet owner actor via cached lookup in multi-actor mode instead of hardcoded local-owner", async () => {
+  bot.clearFleetActorCacheForTests();
+  process.env.OMOS_FLEET_MULTI_ACTOR = "1";
+
+  let lookupCalls = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = new URL(String(url));
+    if (
+      u.origin === "http://gateway.local:3220" &&
+      u.pathname === `/api/host/actors/by-channel/telegram/${OWNER_ID}`
+    ) {
+      lookupCalls++;
+      return new Response(
+        JSON.stringify({
+          found: true,
+          active: true,
+          actor: {
+            actorId: "founder-owner",
+            name: "Founder Owner",
+            role: "founder",
+            fleetRole: "owner",
+            trustTier: "private",
+            status: "active",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return origFetch(url, opts);
+  };
+
+  try {
+    const neoCookie = bot.mintNeoCookie(OWNER_ID);
+    await withAuthServer(async (baseUrl) => {
+      // 1. First /auth-check resolves paired owner actor headers (NOT local-owner)
+      const res1 = await origFetch(`${baseUrl}/auth-check`, {
+        headers: {
+          "x-forwarded-host": EMPLOYEE_HOST,
+          cookie: `neo_auth=${neoCookie}`,
+        },
+      });
+      assert.equal(res1.status, 200);
+      assert.equal(res1.headers.get("x-omos-actor-id"), "founder-owner");
+      assert.equal(res1.headers.get("x-omos-actor-name"), "Founder Owner");
+      assert.equal(res1.headers.get("x-omos-actor-role"), "owner");
+      assert.equal(lookupCalls, 1);
+
+      // 2. Immediate repeat hits in-memory fleet actor cache (0 extra gateway calls)
+      const res2 = await origFetch(`${baseUrl}/auth-check`, {
+        headers: {
+          "x-forwarded-host": EMPLOYEE_HOST,
+          cookie: `neo_auth=${neoCookie}`,
+        },
+      });
+      assert.equal(res2.status, 200);
+      assert.equal(res2.headers.get("x-omos-actor-id"), "founder-owner");
+      assert.equal(lookupCalls, 1);
+
+      // 3. When multi-actor mode is disabled, legacy neo_auth stays local-owner
+      delete process.env.OMOS_FLEET_MULTI_ACTOR;
+      const res3 = await origFetch(`${baseUrl}/auth-check`, {
+        headers: {
+          "x-forwarded-host": EMPLOYEE_HOST,
+          cookie: `neo_auth=${neoCookie}`,
+        },
+      });
+      assert.equal(res3.status, 200);
+      assert.equal(res3.headers.get("x-omos-actor-id"), "local-owner");
+      assert.equal(res3.headers.get("x-omos-actor-role"), "owner");
+    });
+  } finally {
+    delete process.env.OMOS_FLEET_MULTI_ACTOR;
+    globalThis.fetch = origFetch;
+    bot.clearFleetActorCacheForTests();
+  }
+});
+
 test("7. Executive Telegram UX polish: brand-pure 7-command menu, split /start vs /help, Markdown preserved at turn_end, Open Browser button, runtime path scrubbing, and HTML Check-In delivery", async () => {
   bot.setBotIdentity({ id: 555000, username: "northstar_bot" });
   bot.clearFleetActorCacheForTests();

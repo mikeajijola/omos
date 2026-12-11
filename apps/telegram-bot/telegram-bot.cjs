@@ -5157,9 +5157,27 @@ async function handleNeoAuthRequest(req, res) {
   if (cookieData) {
     const okHeaders = { "cache-control": "no-store" };
     if (!isAdminHost) {
-      okHeaders["X-Omos-Actor-Id"] = "local-owner";
-      okHeaders["X-Omos-Actor-Name"] = "Workspace owner";
-      okHeaders["X-Omos-Actor-Role"] = "owner";
+      let resolvedActorId = "local-owner";
+      let resolvedActorName = "Workspace owner";
+      let resolvedActorRole = "owner";
+      if (process.env.OMOS_FLEET_MULTI_ACTOR === "1" && cookieData.u) {
+        const pairedActor = await resolveFleetActorForTelegramUser(cookieData.u);
+        if (pairedActor && pairedActor.status === "active" && pairedActor.actorId) {
+          const safeId = sanitizeHttpHeaderValue(pairedActor.actorId);
+          if (safeId) {
+            resolvedActorId = safeId;
+            resolvedActorName =
+              sanitizeHttpHeaderValue(pairedActor.name || safeId) || safeId;
+            resolvedActorRole =
+              sanitizeHttpHeaderValue(
+                pairedActor.fleetRole || pairedActor.role || "owner"
+              ) || "owner";
+          }
+        }
+      }
+      okHeaders["X-Omos-Actor-Id"] = resolvedActorId;
+      okHeaders["X-Omos-Actor-Name"] = resolvedActorName;
+      okHeaders["X-Omos-Actor-Role"] = resolvedActorRole;
     }
     const refreshed = maybeBuildRollingSetCookie(cookieData);
     if (refreshed) okHeaders["Set-Cookie"] = refreshed;
