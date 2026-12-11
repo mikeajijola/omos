@@ -160,7 +160,7 @@ test("/traces [on|off] toggles persisted state per chat, validates args, and app
       },
     });
     assert.match(tgCalls.at(-1).body.text, /\/traces \[on\|off\]/);
-    assert.match(tgCalls.at(-1).body.text, /Traces:<\/b> <code>off<\/code>/);
+    assert.doesNotMatch(tgCalls.at(-1).body.text, /Mode:<\/b> <code>cli<\/code>/);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -293,11 +293,11 @@ test("live preview and final delivery suppress raw tool traces when OFF and pres
     showToolTraces: false,
     startedAt: now - 15_000,
   });
-  assert.match(offWorkingPreview, /🌿 <code>stream\/clean-mode<\/code>/);
-  assert.match(offWorkingPreview, /⏳ <i>Working on your request… \(\d+s\)<\/i>/);
+  assert.doesNotMatch(offWorkingPreview, /🌿 <code>stream\/clean-mode<\/code>/);
+  assert.match(offWorkingPreview, /<i>Checking your browser\.\.\.<\/i>/);
   assert.doesNotMatch(
     offWorkingPreview,
-    /▸|workspace_content|glob_files|read_file|mcp_browseros-neo_run|campaign\.json/,
+    /▸|workspace_content|glob_files|read_file|mcp_browseros-neo_run|campaign\.json|\(\d+s\)/,
   );
 
   // Live preview once text starts streaming and tools completed
@@ -308,14 +308,14 @@ test("live preview and final delivery suppress raw tool traces when OFF and pres
     toolsUsed: extracted.toolsUsed,
     showToolTraces: false,
   });
-  assert.match(offStreamingPreview, /⏳ <i>Responding…<\/i>/);
+  assert.match(offStreamingPreview, /<i>Drafting response\.\.\.<\/i>/);
   assert.match(offStreamingPreview, /Everything is ready/);
   assert.doesNotMatch(
     offStreamingPreview,
     /▸|workspace_content|glob_files|read_file|mcp_browseros-neo_run/,
   );
 
-  // Final delivery with traces OFF -> ONLY clean answer + branch badge, ZERO tool dropdown
+  // Final delivery with traces OFF -> ONLY clean answer, ZERO raw branch header or tool dropdown
   const origFetch = globalThis.fetch;
   const tgCalls = [];
   globalThis.fetch = mockTelegramFetch(tgCalls, sampleMsgs);
@@ -332,7 +332,7 @@ test("live preview and final delivery suppress raw tool traces when OFF and pres
       skipIfEmpty: false,
     });
     const offFinal = tgCalls.find((c) => c.method === "editMessageText")?.body?.text || "";
-    assert.match(offFinal, /🌿 <code>stream\/clean-mode<\/code>/);
+    assert.doesNotMatch(offFinal, /🌿 <code>stream\/clean-mode<\/code>/);
     assert.match(offFinal, /Everything is ready and <b>verified<\/b>\./);
     assert.doesNotMatch(
       offFinal,
@@ -347,7 +347,7 @@ test("live preview and final delivery suppress raw tool traces when OFF and pres
       toolsUsed: extracted.toolsUsed,
       showToolTraces: true,
     });
-    assert.match(onLivePreview, /⏳ <b>Working…<\/b>/);
+    assert.match(onLivePreview, /⏳ <b>Working(?:\.\.\.|…)<\/b>/);
     assert.match(onLivePreview, /mcp_browseros-neo_run/);
     assert.match(onLivePreview, /▸/);
 

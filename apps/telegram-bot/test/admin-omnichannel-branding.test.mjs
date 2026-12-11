@@ -407,7 +407,7 @@ test("3. Telegram /help, /start, /pair, and /admin reflect live branding and sho
     }
     assert.doesNotMatch(adminHelp.body.text, /\u2014/);
 
-    // 4. Owner /help also shows Admin Fleet & Branding Commands
+    // 4. Owner /help also shows Admin Commands
     await bot.handleUpdate({
       update_id: 9004,
       message: {
@@ -418,9 +418,10 @@ test("3. Telegram /help, /start, /pair, and /admin reflect live branding and sho
       },
     });
     const ownerHelp = tgCalls.filter((c) => c.method === "sendMessage").at(-1);
-    assert.match(ownerHelp.body.text, /Admin Fleet &amp; Branding Commands/);
+    assert.match(ownerHelp.body.text, /Admin Commands/);
     assert.match(ownerHelp.body.text, /\/fleet status/);
     assert.match(ownerHelp.body.text, /\/brand logo/);
+    assert.doesNotMatch(ownerHelp.body.text, /Repo:<\/b>|Mode:<\/b> <code>cli<\/code>/);
     assert.doesNotMatch(ownerHelp.body.text, /\u2014/);
 
     // 5. Paired Fleet Admin can run /admin in DM and receives 1-line omnichannel hint + admin URL
@@ -1069,6 +1070,228 @@ test("6. Paired Owner (in allowedUserIds AND bound to active fleet owner actor) 
       webReply.body.reply_markup.inline_keyboard[0][0].url,
       "https://acme.example.com/auth/invite?token=owner-actor-invite-tok",
     );
+  } finally {
+    globalThis.fetch = origFetch;
+    bot.clearFleetActorCacheForTests();
+    bot.invalidateBrandingCache();
+  }
+});
+
+test("7. Executive Telegram UX polish: brand-pure 7-command menu, split /start vs /help, Markdown preserved at turn_end, Open Browser button, runtime path scrubbing, and HTML Check-In delivery", async () => {
+  bot.setBotIdentity({ id: 555000, username: "northstar_bot" });
+  bot.clearFleetActorCacheForTests();
+  bot.invalidateBrandingCache();
+  delete process.env.TELEGRAM_SHOW_BRANCH_HEADERS;
+  process.env.PUBLIC_HOST = EMPLOYEE_HOST;
+
+  // A. Brand-pure 7-command menu with zero OpenCode / omos / Neo / em dashes
+  const cmds = bot.buildBotCommandsList({
+    companyName: "Northstar",
+    assistantName: "Lex",
+  });
+  assert.deepEqual(
+    cmds.map((c) => c.command),
+    ["start", "web", "browser", "checkin", "followups", "quiet", "help"],
+  );
+  const cmdText = JSON.stringify(cmds);
+  assert.doesNotMatch(cmdText, /opencode|omos|browseros|\bneo\b|\u2014/i);
+  assert.match(cmds.find((c) => c.command === "web").description, /Northstar workspace/);
+
+  // B. Check-In HTML rendering + SKILL.md code protection + zero em dashes
+  const checkinMsg = bot.buildCheckinDeliveryMessage({
+    id: "dlv-1",
+    actorId: "alex-chen",
+    items: [
+      {
+        checkinId: "chk-1",
+        title: "Sponsor Audit Reminder",
+        summary: "### Next Steps\n- Review **compliance** notes in SKILL.md\n- Check runtime/conversations/0123456789abcdef0123456789abcdef.json",
+      },
+    ],
+  });
+  assert.match(checkinMsg.text, /<b>Next Steps<\/b>/);
+  assert.match(checkinMsg.text, /<b>compliance<\/b>/);
+  assert.match(checkinMsg.text, /<code>SKILL\.md<\/code>/);
+  assert.doesNotMatch(checkinMsg.text, /###|runtime\/conversations\/|\u2014/);
+
+  // C. End-to-end /start vs /help, Check-In poll disable_web_page_preview, and browser tool Open Browser button
+  const tgCalls = [];
+  const origFetch = globalThis.fetch;
+  let nextMsgId = 5000;
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = new URL(String(url));
+    if (u.hostname === "api.telegram.org") {
+      const method = u.pathname.split("/").pop();
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      const message_id = ++nextMsgId;
+      tgCalls.push({ method, body, message_id });
+      return new Response(JSON.stringify({ ok: true, result: { message_id } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u.origin === "http://gateway.local:3220") {
+      if (u.pathname === "/api/branding") {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            branding: {
+              companyName: "Northstar",
+              assistantName: "Lex",
+              tagline: "Executive advisory workspace",
+              channelGreeting: "Ready whenever you are.",
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname === "/api/checkins/deliveries") {
+        return new Response(
+          JSON.stringify({
+            deliveries: [
+              {
+                id: "dlv-poll-1",
+                actorId: "local-owner",
+                items: [
+                  {
+                    checkinId: "chk-poll-1",
+                    title: "Morning Brief",
+                    summary: "### Summary\n**All tasks on track** in SKILL.md",
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.pathname.endsWith("/ack")) {
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (u.pathname.startsWith("/api/host/actors/by-channel/telegram/")) {
+        return new Response(JSON.stringify({ found: false }), { status: 404 });
+      }
+    }
+    return origFetch(url, opts);
+  };
+
+  try {
+    // 1. /start -> crisp executive 4-line branded greeting + 2 clean buttons (zero developer clutter)
+    await bot.handleUpdate({
+      update_id: 9401,
+      message: {
+        message_id: 301,
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, first_name: "Founder" },
+        text: "/start",
+      },
+    });
+    const startMsg = tgCalls.filter((c) => c.method === "sendMessage").at(-1);
+    assert.match(startMsg.body.text, /<b>Northstar · Lex<\/b>/);
+    assert.match(startMsg.body.text, /<i>Executive advisory workspace<\/i>/);
+    assert.match(startMsg.body.text, /Ready whenever you are\./);
+    assert.doesNotMatch(startMsg.body.text, /Repo:|Mode:|Traces:|OpenCode|omos|BrowserOS|\u2014/i);
+    const startBtns = startMsg.body.reply_markup.inline_keyboard.flat();
+    assert.deepEqual(
+      startBtns.map((b) => ({ text: b.text, data: b.callback_data })),
+      [
+        { text: "🌐 Open Workspace", data: "open_web" },
+        { text: "📖 Commands & Help", data: "show_help" },
+      ],
+    );
+
+    // 2. /help -> scannable Personal + DM Admin commands, zero duplicate /web, zero developer buttons
+    await bot.handleUpdate({
+      update_id: 9402,
+      message: {
+        message_id: 302,
+        chat: { id: OWNER_ID, type: "private" },
+        from: { id: OWNER_ID, first_name: "Founder" },
+        text: "/help",
+      },
+    });
+    const helpMsg = tgCalls.filter((c) => c.method === "sendMessage").at(-1);
+    assert.equal((helpMsg.body.text.match(/\/web\b/g) || []).length, 1, "No duplicate /web in /help");
+    assert.doesNotMatch(helpMsg.body.text, /Repo:|Mode:|OpenCode|omos|BrowserOS|🌿 Branches|\u2014/i);
+    const helpBtns = helpMsg.body.reply_markup.inline_keyboard.flat();
+    assert.equal(helpBtns.some((b) => /show_branches|show_sessions|new_session/.test(b.callback_data || "")), false);
+
+    // 3. Check-in poll sends HTML with disable_web_page_preview: true
+    tgCalls.length = 0;
+    const pollRes = await bot.pollCheckinDeliveriesOnce();
+    assert.equal(pollRes.delivered, 1);
+    const sentCheckin = tgCalls.find((c) => c.method === "sendMessage");
+    assert.ok(sentCheckin);
+    assert.equal(sentCheckin.body.disable_web_page_preview, true);
+    assert.match(sentCheckin.body.text, /<b>Summary<\/b>/);
+    assert.match(sentCheckin.body.text, /<b>All tasks on track<\/b>/);
+
+    // 4. deliverTurnResult preserves rich Markdown HTML, strips runtime/conversations/<hex>.json, and attaches Open Browser button when browser tools were used in DM
+    tgCalls.length = 0;
+    await bot.deliverTurnResult({
+      chatId: OWNER_ID,
+      threadId: undefined,
+      sessionID: "ses-browser-ux",
+      userId: OWNER_ID,
+      statusMsg: { message_id: 777 },
+      startedAt: Date.now() - 3000,
+      anchorMessageId: null,
+      runCtx: {
+        branch: "stream/sponsor-portal",
+        chatType: "private",
+        trustTier: "private",
+        cachedToolSteps: [
+          { name: "mcp_browseros-neo_run", status: "completed", target: "portal" },
+        ],
+        textByMsg: new Map([
+          [
+            "default",
+            "### Portal Ready\n\n- **Account:** Verified\n- Saved log: runtime/conversations/abcdef0123456789abcdef0123456789.json\n- Open [Portal](https://example.com)",
+          ],
+        ]),
+        textOrder: ["default"],
+      },
+      skipIfEmpty: false,
+    });
+    const browserEdit = tgCalls.find((c) => c.method === "editMessageText");
+    assert.ok(browserEdit);
+    assert.doesNotMatch(browserEdit.body.text, /🌿 <code>stream\//);
+    assert.doesNotMatch(browserEdit.body.text, /runtime\/conversations\//);
+    assert.match(browserEdit.body.text, /<b>Portal Ready<\/b>/);
+    assert.match(browserEdit.body.text, /<b>Account:<\/b> Verified/);
+    assert.match(browserEdit.body.text, /<a href="https:\/\/example\.com">Portal<\/a>/);
+    assert.deepEqual(browserEdit.body.reply_markup.inline_keyboard, [
+      [{ text: "🌐 Open Browser", url: `https://${EMPLOYEE_HOST}/browser` }],
+    ]);
+
+    // 5. Same browser tool in a GROUP chat MUST NEVER attach a personal Open Browser button!
+    tgCalls.length = 0;
+    await bot.deliverTurnResult({
+      chatId: GROUP_CHAT_ID,
+      threadId: undefined,
+      sessionID: "ses-browser-group",
+      userId: OWNER_ID,
+      statusMsg: { message_id: 778 },
+      startedAt: Date.now() - 2000,
+      anchorMessageId: null,
+      runCtx: {
+        branch: "main",
+        chatType: "supergroup",
+        trustTier: "shared",
+        cachedToolSteps: [
+          { name: "mcp_browseros-neo_run", status: "completed", target: "portal" },
+        ],
+        textByMsg: new Map([["default", "**Shared summary ready.**"]]),
+        textOrder: ["default"],
+      },
+      skipIfEmpty: false,
+    });
+    const groupBrowserEdit = tgCalls.find((c) => c.method === "editMessageText");
+    assert.ok(groupBrowserEdit);
+    assert.equal(groupBrowserEdit.body.reply_markup, undefined);
   } finally {
     globalThis.fetch = origFetch;
     bot.clearFleetActorCacheForTests();

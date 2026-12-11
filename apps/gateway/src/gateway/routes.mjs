@@ -777,21 +777,28 @@ export function createGatewayHandler({
             (!explicitSession && !explicitBranch && !replyToTurnId
               ? owner || "default"
               : null);
+          const isNonPrivateGroupTurn =
+            data.trustTier === "shared" ||
+            data.trustTier === "untrusted" ||
+            Boolean(data.groupSpeaker);
           const resolvedAgentActorId =
-            principal.actorId ||
-            (principal.source === "bearer" &&
-            typeof data.actorId === "string" &&
-            data.actorId.trim()
-              ? data.actorId.trim()
-              : null);
-          const actorBrowserMcpUrl = resolvedAgentActorId
-            ? resolveActorBrowserMcpUrl(resolvedAgentActorId, {
-                env: sessions?.env || process.env,
-                runnerMode:
-                  sandboxes?.runnerMode || sessions?.runnerMode || undefined,
-                namespace: surfaces?.namespace,
-              })
-            : null;
+            isNonPrivateGroupTurn
+              ? null
+              : principal.actorId ||
+                (principal.source === "bearer" &&
+                typeof data.actorId === "string" &&
+                data.actorId.trim()
+                  ? data.actorId.trim()
+                  : null);
+          const actorBrowserMcpUrl =
+            resolvedAgentActorId && !isNonPrivateGroupTurn
+              ? resolveActorBrowserMcpUrl(resolvedAgentActorId, {
+                  env: sessions?.env || process.env,
+                  runnerMode:
+                    sandboxes?.runnerMode || sessions?.runnerMode || undefined,
+                  namespace: surfaces?.namespace,
+                })
+              : null;
           const turn = await sessions.prompt({
             text: data.text,
             conversationId: explicitSession,
@@ -809,6 +816,8 @@ export function createGatewayHandler({
             topicThreadId: data.topicThreadId,
             trustTier: data.trustTier || null,
             untrustedMode: data.untrustedMode || null,
+            ...(data.groupSpeaker ? { groupSpeaker: data.groupSpeaker } : {}),
+            ...(data.groupScope ? { groupScope: data.groupScope } : {}),
           });
           return reply(200, {
             turn: turn.id,

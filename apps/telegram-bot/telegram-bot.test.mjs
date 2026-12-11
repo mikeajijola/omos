@@ -567,7 +567,7 @@ test("sub-worker tool step formatting, chronological merging, and collapsible dr
   assert.match(liveHtml, /\[worker\] <code>edit telegram-bot\.cjs<\/code>/);
   assert.match(liveHtml, /All sorted and tests passed\./);
 
-  // 4b. When showToolTraces is false (default), raw tool traces are suppressed while live status & answer text stay visible
+  // 4b. When showToolTraces is false (default), raw tool traces are suppressed while calm human status & answer text stay visible
   const cleanWorkingHtml = bot.buildLivePreviewHtml("ses_parent", {
     text: "",
     thinking: "",
@@ -577,8 +577,8 @@ test("sub-worker tool step formatting, chronological merging, and collapsible dr
     startedAt: Date.now() - 12_000,
   });
   assertValidTelegramHtml(cleanWorkingHtml);
-  assert.match(cleanWorkingHtml, /⏳ <i>Working on your request… \(\d+s\)<\/i>/);
-  assert.doesNotMatch(cleanWorkingHtml, /▸|workspace_content|glob_files|read_file|mcp_browseros-neo_run|telegram-bot\.cjs|\[worker\]/);
+  assert.match(cleanWorkingHtml, /<i>Updating workspace documents\.\.\.<\/i>/);
+  assert.doesNotMatch(cleanWorkingHtml, /▸|workspace_content|glob_files|read_file|mcp_browseros-neo_run|telegram-bot\.cjs|\[worker\]|\(\d+s\)/);
 
   const cleanStreamingHtml = bot.buildLivePreviewHtml("ses_parent", {
     text: parentExt.text,
@@ -588,7 +588,7 @@ test("sub-worker tool step formatting, chronological merging, and collapsible dr
     showToolTraces: false,
   });
   assertValidTelegramHtml(cleanStreamingHtml);
-  assert.match(cleanStreamingHtml, /⏳ <i>Working…<\/i>/);
+  assert.match(cleanStreamingHtml, /<i>Updating workspace documents\.\.\.<\/i>/);
   assert.match(cleanStreamingHtml, /All sorted and tests passed\./);
   assert.doesNotMatch(cleanStreamingHtml, /▸|\[worker\]|telegram-bot\.cjs|chief-memory\.md/);
 
@@ -1621,10 +1621,16 @@ test("Git-Repo Telegram adapter: concurrent streams + main without per-chat bloc
   assert.equal(bot.repoIdForScope(9000000001, undefined), "dm:9000000001");
   assert.equal(bot.repoIdForScope(-100555, 88), "topic:-100555:88");
   assert.equal(bot.formatBranchBadgeHtml("main"), "");
-  assert.equal(
-    bot.formatBranchBadgeHtml("stream/grant-applications"),
-    "🌿 <code>stream/grant-applications</code>"
-  );
+  assert.equal(bot.formatBranchBadgeHtml("stream/grant-applications"), "");
+  process.env.TELEGRAM_SHOW_BRANCH_HEADERS = "1";
+  try {
+    assert.equal(
+      bot.formatBranchBadgeHtml("stream/grant-applications"),
+      "🌿 <code>stream/grant-applications</code>"
+    );
+  } finally {
+    delete process.env.TELEGRAM_SHOW_BRANCH_HEADERS;
+  }
 
   const origFetch = globalThis.fetch;
   const tgCalls = [];
@@ -1819,11 +1825,13 @@ test("Git-Repo Telegram adapter: concurrent streams + main without per-chat bloc
     ctlGrant1.close();
     await p1;
 
-    // Verify status bubbles preserved message_thread_id and rendered branch badge ONLY on stream/grant-applications!
+    // Verify status bubbles preserved message_thread_id and omitted redundant DM quote-replies!
     const initialStatuses = tgCalls.filter(
-      (c) => c.method === "sendMessage" && c.body.reply_to_message_id
+      (c) => c.method === "sendMessage" && /Thinking\.\.\./.test(c.body.text || "")
     );
     assert.equal(initialStatuses.length, 2);
+    assert.equal(initialStatuses[0].body.reply_to_message_id, undefined);
+    assert.equal(initialStatuses[1].body.reply_to_message_id, undefined);
     assert.equal(initialStatuses[0].body.message_thread_id, 77);
     assert.equal(initialStatuses[1].body.message_thread_id, 77);
     const grantBubbleId = initialStatuses[0].message_id;
@@ -1839,7 +1847,7 @@ test("Git-Repo Telegram adapter: concurrent streams + main without per-chat bloc
     assert.ok(mainFinalEdit);
     assertValidTelegramHtml(grantFinalEdit.body.text);
     assertValidTelegramHtml(mainFinalEdit.body.text);
-    assert.match(grantFinalEdit.body.text, /🌿 <code>stream\/grant-applications<\/code>/);
+    assert.doesNotMatch(grantFinalEdit.body.text, /🌿 <code>stream\/grant-applications<\/code>/);
     assert.match(grantFinalEdit.body.text, /Grant matrix v1 complete\./);
     assert.doesNotMatch(mainFinalEdit.body.text, /🌿/);
     assert.match(mainFinalEdit.body.text, /stream\/grant-applications is currently running\./);
@@ -2225,7 +2233,7 @@ test("omos voice notes: auth guard, stream/... branch fork + swipe-reply replyTo
       .at(-1);
     assert.ok(finalEdit1);
     assertValidTelegramHtml(finalEdit1.body.text);
-    assert.match(finalEdit1.body.text, /🌿 <code>stream\/recruiter-followups<\/code>/);
+    assert.doesNotMatch(finalEdit1.body.text, /🌿 <code>stream\/recruiter-followups<\/code>/);
     assert.match(
       finalEdit1.body.text,
       /🎙️ <i>"Launch recruiter follow-up stream for outside-IR35 roles"<\/i>/

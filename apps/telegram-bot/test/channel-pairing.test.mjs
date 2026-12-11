@@ -423,7 +423,7 @@ test("3. Two employees (Steve and Isabel) on the SAME bot isolate into actor:ale
     assert.equal(branchCalls[0].repo, "actor:maya-patel");
     assert.equal(branchCalls[0].actorId, "maya-patel");
 
-    // Employee /help includes /pair and hides owner-only Open Web UI button
+    // Employee /help is clean, scannable, hides internal actor repo slugs, and hides owner-only Open Web UI button
     tgCalls.length = 0;
     await bot.handleUpdate({
       update_id: 7005,
@@ -436,8 +436,10 @@ test("3. Two employees (Steve and Isabel) on the SAME bot isolate into actor:ale
     });
     const helpMsg = tgCalls.find((c) => c.method === "sendMessage" && c.body.chat_id === STEVE_TG_ID);
     assert.ok(helpMsg);
-    assert.match(helpMsg.body.text, /\/pair/);
-    assert.match(helpMsg.body.text, /actor:alex-chen/);
+    assert.match(helpMsg.body.text, /\/web/);
+    assert.match(helpMsg.body.text, /\/browser/);
+    assert.doesNotMatch(helpMsg.body.text, /actor:alex-chen/);
+    assert.doesNotMatch(helpMsg.body.text, /Mode:<\/b> <code>cli<\/code>/);
 
     // Owner-only commands remain strictly blocked for bound employees
     for (const cmd of ["/admin", "/allowuser 12345", "/revokeuser 12345", "/users", "/trustmode shared", "/vault"]) {

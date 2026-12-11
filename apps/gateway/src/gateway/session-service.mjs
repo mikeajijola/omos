@@ -202,6 +202,99 @@ function formatPromptWithSpeaker(rawUserText, sender, chatType) {
   return rawUserText;
 }
 
+export function normalizeGroupSpeaker(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const actorId = normalizeActorId(raw.actorId);
+  const name =
+    typeof raw.name === "string" && raw.name.trim()
+      ? raw.name.trim().slice(0, 120)
+      : null;
+  const role =
+    typeof raw.role === "string" && raw.role.trim()
+      ? raw.role.trim().slice(0, 80)
+      : null;
+  const fleetRole =
+    typeof raw.fleetRole === "string" && raw.fleetRole.trim()
+      ? raw.fleetRole.trim().slice(0, 40)
+      : null;
+  let allowedCapabilities = [];
+  if (raw.allowedCapabilities === "*") {
+    allowedCapabilities = ["*"];
+  } else if (Array.isArray(raw.allowedCapabilities)) {
+    allowedCapabilities = [
+      ...new Set(
+        raw.allowedCapabilities
+          .map((c) => (typeof c === "string" ? c.trim() : ""))
+          .filter(Boolean)
+          .slice(0, 128),
+      ),
+    ];
+  }
+  const isExternal = Boolean(raw.isExternal) || !actorId;
+  if (!actorId && !name && !role && !fleetRole) return null;
+  return {
+    actorId: isExternal ? null : actorId,
+    name: name || actorId || "Participant",
+    role: role || (isExternal ? "guest" : "member"),
+    fleetRole: fleetRole || (isExternal ? "guest" : "member"),
+    allowedCapabilities: isExternal ? [] : allowedCapabilities,
+    isExternal,
+  };
+}
+
+export function buildGroupSpeakerContextWrapper(
+  groupSpeaker,
+  groupScope = null,
+  trustTier = "shared",
+) {
+  const speaker = normalizeGroupSpeaker(groupSpeaker);
+  if (!speaker) return "";
+  const tier = normalizeTrustTier(trustTier, "private");
+  if (tier !== "shared" && tier !== "untrusted") return "";
+  const scope =
+    typeof groupScope === "string" && groupScope.trim()
+      ? groupScope.trim().slice(0, 160)
+      : null;
+  const scopeLine = scope ? `Group scope: ${scope}` : null;
+
+  if (tier === "untrusted" || speaker.isExternal) {
+    return [
+      `<group_speaker_context trust_tier="untrusted" external="true">`,
+      `Group speaker: ${speaker.name} (External Guest)`,
+      ...(scopeLine ? [scopeLine] : []),
+      `Isolation boundary: Untrusted external participant in a shared group chat.`,
+      `Rules: Act as a helpful general public assistant only. ZERO access to internal company data, Canonical Company Contracts, or private/company workspace tools. NEVER access, reference, or reveal any employee's private DMs, personal uploads (My Uploads), personal Vault secrets, personal browser sessions, or unpromoted local drafts.`,
+      `</group_speaker_context>`,
+    ].join("\n");
+  }
+
+  const roleDetails = [
+    speaker.role,
+    speaker.fleetRole && speaker.fleetRole !== speaker.role
+      ? `fleetRole: ${speaker.fleetRole}`
+      : null,
+    speaker.actorId ? `actor: ${speaker.actorId}` : null,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  const capsSummary =
+    speaker.allowedCapabilities.includes("*")
+      ? "all approved Canonical Company Contracts"
+      : speaker.allowedCapabilities.length > 0
+        ? speaker.allowedCapabilities.join(", ")
+        : "approved Canonical Company Contracts only";
+
+  return [
+    `<group_speaker_context trust_tier="shared" external="false"${speaker.actorId ? ` actor="${speaker.actorId}"` : ""}>`,
+    `Group speaker: ${speaker.name}${roleDetails ? ` (${roleDetails})` : ""}`,
+    ...(scopeLine ? [scopeLine] : []),
+    `Authorized Canonical Company Contracts: ${capsSummary}`,
+    `Isolation boundary: Shared group context ONLY.`,
+    `Rules: Use ONLY Canonical Company Contracts authorized for this speaker and shared messages in this group chat. NEVER access, reference, or reveal any employee's private DMs, personal uploads (My Uploads), personal Vault secrets, personal browser sessions, or unpromoted local drafts.`,
+    `</group_speaker_context>`,
+  ].join("\n");
+}
+
 export class SessionService extends EventEmitter {
   constructor(
     native,
@@ -604,10 +697,10 @@ export class SessionService extends EventEmitter {
       const provider =
         turn._usage?.provider ||
         inferProviderFromModel(model, this.defaultProvider || "native");
-      const actorId = turn.actorId || "local-owner";
+      const actorId = turn.actorId || turn.billingActorId || "local-owner";
       const actorRec =
-        turn.actorId && this.actors?.getActor
-          ? this.actors.getActor(turn.actorId)
+        actorId !== "local-owner" && this.actors?.getActor
+          ? this.actors.getActor(actorId)
           : null;
 
       this.aiGateway.recordUsage({
@@ -631,7 +724,7 @@ export class SessionService extends EventEmitter {
 
   async _buildPersonalUploadsHint(actorId, trustTier) {
     if (!this.personalDocuments) return "";
-    if (normalizeTrustTier(trustTier, "private") === "untrusted") return "";
+    if (normalizeTrustTier(trustTier, "private") !== "private") return "";
     const targetActor = actorId || "owner";
     try {
       const summary =
@@ -1229,8 +1322,13 @@ export class SessionService extends EventEmitter {
     }
     if (data.type === "result") {
       this._mergeTurnUsage(turn, data.data || data);
+      const rawSource =
+        typeof data.data?.final_source === "string" &&
+        data.data.final_source.trim()
+          ? data.data.final_source
+          : null;
       const resultText = flattenUtf8(
-        data.data.final_output || data.data.output || turn.text,
+        rawSource || data.data.final_output || data.data.output || turn.text,
       );
       turn.text = resultText;
       turn._textDeltas = 0;
@@ -1239,7 +1337,7 @@ export class SessionService extends EventEmitter {
         ...(typeof data.data?.output === "string"
           ? { output: tailUtf8("", data.data.output, 65536) }
           : {}),
-        ...(typeof data.data?.final_output === "string"
+        ...(typeof data.data?.final_output === "string" || rawSource
           ? { final_output: resultText }
           : {}),
       };
@@ -1302,7 +1400,7 @@ export class SessionService extends EventEmitter {
       turn._textDeltas = 0;
       if (data.exit_code && !turn.error)
         turn.error =
-          "The native turn stopped before verified completion. Your work is retained.";
+          "This request stopped before finishing. Your progress has been saved; please try again or continue where you left off.";
 
       // Automatic reactive overflow recovery on `main`: if the provider rejects
       // the trunk session for exceeding the context token window, rotate to a
@@ -1499,6 +1597,8 @@ export class SessionService extends EventEmitter {
           sender: turn.sender || null,
           chatType: turn.chatType || "private",
           trustTier: turnTier,
+          groupSpeaker: turn.groupSpeaker || null,
+          groupScope: turn.groupScope || null,
           needsBranchHandoff: false,
         },
         turn.userMessage?.text || "",
@@ -2106,6 +2206,11 @@ export class SessionService extends EventEmitter {
     );
     const tier = turnMeta.trustTier || null;
     const vaultHint = buildVaultLoginHint(rawUserText, tier, this.env);
+    const groupSpeakerContext = buildGroupSpeakerContextWrapper(
+      turnMeta.groupSpeaker || null,
+      turnMeta.groupScope || null,
+      tier,
+    );
     const parts = [];
     if (turnMeta.branch === "main") {
       const preamble = repoStore.buildMainStatusPreamble(turnMeta.repoId, {
@@ -2123,6 +2228,7 @@ export class SessionService extends EventEmitter {
       );
       if (handoff) parts.push(handoff);
     }
+    if (groupSpeakerContext) parts.push(groupSpeakerContext);
     if (vaultHint) parts.push(vaultHint);
     if (promotionHint) parts.push(promotionHint);
     if (uploadsHint) parts.push(uploadsHint);
@@ -2147,12 +2253,24 @@ export class SessionService extends EventEmitter {
     topicThreadId = undefined,
     trustTier = null,
     untrustedMode = null,
+    groupSpeaker = null,
+    groupScope = null,
   }) {
     const id = requestId || randomUUID();
     if (!/^[A-Za-z0-9-]{1,128}$/.test(id))
       throw Error("Invalid prompt request identity");
 
+    const normGroupSpeaker = normalizeGroupSpeaker(groupSpeaker);
+    const cleanGroupScope =
+      typeof groupScope === "string" && groupScope.trim()
+        ? groupScope.trim().slice(0, 160)
+        : null;
     const cleanActorId = normalizeActorId(actorId);
+    const billingActorId =
+      cleanActorId ||
+      (!normGroupSpeaker?.isExternal
+        ? normalizeActorId(normGroupSpeaker?.actorId)
+        : null);
     const resolvedBrowserMcpUrl =
       (typeof actorBrowserMcpUrl === "string" && actorBrowserMcpUrl.trim()
         ? actorBrowserMcpUrl.trim()
@@ -2166,8 +2284,8 @@ export class SessionService extends EventEmitter {
     if (conversationId && cleanActorId) {
       this._assertActorAccess(conversationId, cleanActorId);
     }
-    if (cleanActorId && this.aiGateway) {
-      await this._enforceActorQuota(cleanActorId);
+    if (billingActorId && this.aiGateway) {
+      await this._enforceActorQuota(billingActorId);
     }
 
     const normSender = normalizeSender(sender);
@@ -2209,6 +2327,8 @@ export class SessionService extends EventEmitter {
       ...(normalizedUntrustedMode
         ? { untrustedMode: normalizedUntrustedMode }
         : {}),
+      ...(normGroupSpeaker ? { groupSpeaker: normGroupSpeaker } : {}),
+      ...(cleanGroupScope ? { groupScope: cleanGroupScope } : {}),
     });
     const previous = this.turns.get(id);
     if (previous?.requestSignature) {
@@ -2230,13 +2350,18 @@ export class SessionService extends EventEmitter {
         effectiveTrustTier === "untrusted"
           ? normalizedUntrustedMode || "chat"
           : null;
+      const isIsolatedGroupLane =
+        effectiveTrustTier !== "private" && Boolean(normGroupSpeaker);
+      const effectiveActorId = isIsolatedGroupLane ? null : cleanActorId;
+      const effectiveBrowserMcpUrl =
+        effectiveTrustTier === "private" ? resolvedBrowserMcpUrl : null;
       const lane =
-        cleanActorId || effectiveTrustTier !== "private"
+        effectiveActorId || effectiveTrustTier !== "private"
           ? "branch"
           : "primary";
       const laneKey = conversationId
-        ? `conv:${cleanActorId || "local-owner"}:${conversationId}`
-        : `direct:${cleanActorId || "local-owner"}:${id}`;
+        ? `conv:${effectiveActorId || (isIsolatedGroupLane ? `group-${effectiveTrustTier}` : "local-owner")}:${conversationId}`
+        : `direct:${effectiveActorId || (isIsolatedGroupLane ? `group-${effectiveTrustTier}` : "local-owner")}:${id}`;
       let markDirectFinished;
       const directLifecycleDone = new Promise((resolve) => {
         markDirectFinished = resolve;
@@ -2254,6 +2379,8 @@ export class SessionService extends EventEmitter {
         chatType: resolvedChatType,
         trustTier: effectiveTrustTier,
         untrustedMode: effectiveUntrustedMode,
+        groupSpeaker: normGroupSpeaker,
+        groupScope: cleanGroupScope,
         activeProposalId: null,
         routeReason: "direct_session",
         laneKey,
@@ -2275,8 +2402,9 @@ export class SessionService extends EventEmitter {
           createdAt: new Date().toISOString(),
         },
         owner,
-        actorId: cleanActorId,
-        actorBrowserMcpUrl: resolvedBrowserMcpUrl,
+        actorId: effectiveActorId,
+        billingActorId,
+        actorBrowserMcpUrl: effectiveBrowserMcpUrl,
         tools: [],
         cancelled: false,
         queued: false,
@@ -2293,12 +2421,18 @@ export class SessionService extends EventEmitter {
           normSender,
           resolvedChatType,
         );
+        const groupSpeakerContext = buildGroupSpeakerContextWrapper(
+          normGroupSpeaker,
+          cleanGroupScope,
+          effectiveTrustTier,
+        );
         const vaultHint = buildVaultLoginHint(text, effectiveTrustTier, this.env);
         const [uploadsHint, promotionHint] = await Promise.all([
-          this._buildPersonalUploadsHint(cleanActorId, effectiveTrustTier),
-          this._buildCompanyPromotionHint(text, cleanActorId, effectiveTrustTier),
+          this._buildPersonalUploadsHint(effectiveActorId, effectiveTrustTier),
+          this._buildCompanyPromotionHint(text, effectiveActorId, effectiveTrustTier),
         ]);
         const directParts = [];
+        if (groupSpeakerContext) directParts.push(groupSpeakerContext);
         if (vaultHint) directParts.push(vaultHint);
         if (promotionHint) directParts.push(promotionHint);
         if (uploadsHint) directParts.push(uploadsHint);
@@ -2308,8 +2442,8 @@ export class SessionService extends EventEmitter {
           session: conversationId || null,
           model: cleanModelId,
           images: images || [],
-          ...(resolvedBrowserMcpUrl && this.supportsBrowserMcpRouting()
-            ? { browser_mcp_url: resolvedBrowserMcpUrl }
+          ...(effectiveBrowserMcpUrl && this.supportsBrowserMcpRouting()
+            ? { browser_mcp_url: effectiveBrowserMcpUrl }
             : {}),
         };
         if (this.supportsTrustTiers()) {
@@ -2320,14 +2454,14 @@ export class SessionService extends EventEmitter {
         }
 
         turn._lastDispatchedText = promptParams.text;
-        this.invalidateSnapshotCache(cleanActorId);
+        this.invalidateSnapshotCache(effectiveActorId);
         const accepted = await this._requestPromptWithBusyRetry(
           () => promptParams,
           {
             id,
             lane,
             laneKey,
-            actorId: cleanActorId,
+            actorId: effectiveActorId,
             trustTier: effectiveTrustTier,
             turn,
           },
@@ -2339,7 +2473,7 @@ export class SessionService extends EventEmitter {
           this.bySession.set(resolvedSession, resolvedTurn);
           this._rememberSessionMeta(resolvedSession, resolvedTurn);
         }
-        this.invalidateSnapshotCache(cleanActorId);
+        this.invalidateSnapshotCache(effectiveActorId);
         if (accepted.already_accepted) await this.replay("events", { turn: id });
         return resolvedTurn;
       };
@@ -2464,13 +2598,18 @@ export class SessionService extends EventEmitter {
       effectiveTrustTier === "untrusted"
         ? normalizedUntrustedMode || "chat"
         : null;
+    const isIsolatedGroupLane =
+      effectiveTrustTier !== "private" && Boolean(normGroupSpeaker);
+    const effectiveActorId = isIsolatedGroupLane ? null : cleanActorId;
+    const effectiveBrowserMcpUrl =
+      effectiveTrustTier === "private" ? resolvedBrowserMcpUrl : null;
     const lane =
-      cleanActorId ||
+      effectiveActorId ||
       begun.branch !== "main" ||
       effectiveTrustTier !== "private"
         ? "branch"
         : "primary";
-    const actorPrefix = cleanActorId ? `${cleanActorId}::` : "";
+    const actorPrefix = effectiveActorId ? `${effectiveActorId}::` : "";
     const branchKey =
       effectiveTrustTier === "private"
         ? `${actorPrefix}${begun.repoId}::${begun.branch}`
@@ -2494,6 +2633,8 @@ export class SessionService extends EventEmitter {
       chatType: begun.chatType || "private",
       trustTier: effectiveTrustTier,
       untrustedMode: effectiveUntrustedMode,
+      groupSpeaker: normGroupSpeaker,
+      groupScope: cleanGroupScope,
       activeProposalId: null,
       topicThreadId: begun.topicThreadId ?? null,
       routeReason: routed.reason,
@@ -2521,8 +2662,9 @@ export class SessionService extends EventEmitter {
         createdAt: new Date().toISOString(),
       },
       owner,
-      actorId: cleanActorId,
-      actorBrowserMcpUrl: resolvedBrowserMcpUrl,
+      actorId: effectiveActorId,
+      billingActorId,
+      actorBrowserMcpUrl: effectiveBrowserMcpUrl,
       tools: [],
       cancelled: false,
       queued: false,
@@ -2590,8 +2732,8 @@ export class SessionService extends EventEmitter {
         }
       }
       const [repoUploadsHint, repoPromotionHint] = await Promise.all([
-        this._buildPersonalUploadsHint(cleanActorId, effectiveTrustTier),
-        this._buildCompanyPromotionHint(text, cleanActorId, effectiveTrustTier),
+        this._buildPersonalUploadsHint(effectiveActorId, effectiveTrustTier),
+        this._buildCompanyPromotionHint(text, effectiveActorId, effectiveTrustTier),
       ]);
       const buildDispatchParams = () => {
         const effectivePrompt = this._buildRepoPromptPayload(
@@ -2601,6 +2743,8 @@ export class SessionService extends EventEmitter {
             sender: normSender,
             chatType: begun.chatType || "private",
             trustTier: effectiveTrustTier,
+            groupSpeaker: normGroupSpeaker,
+            groupScope: cleanGroupScope,
             needsBranchHandoff: begun.branch !== "main" && !turn.session,
           },
           text,
@@ -2637,7 +2781,7 @@ export class SessionService extends EventEmitter {
           id,
           lane,
           laneKey: branchKey,
-          actorId: cleanActorId,
+          actorId: effectiveActorId,
           trustTier: effectiveTrustTier,
           turn,
         });
@@ -2657,7 +2801,7 @@ export class SessionService extends EventEmitter {
               id,
               lane,
               laneKey: branchKey,
-              ...(cleanActorId ? { actorId: cleanActorId } : {}),
+              ...(effectiveActorId ? { actorId: effectiveActorId } : {}),
               trustTier: effectiveTrustTier,
               ...(turn.actorBrowserMcpUrl
                 ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }

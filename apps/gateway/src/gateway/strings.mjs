@@ -47,7 +47,7 @@ export function tailUtf8(prev, next, maxBytes) {
 }
 
 const INTERNAL_XML_TAG_NAMES =
-  "thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|uploaded_files|system-reminder|system-update";
+  "thread_repo_status|branch_handoff|omos_realisation_assignment|vault_login_hint|company_promotion_hint|personal_uploads|uploaded_files|group_speaker_context|system-reminder|system-update";
 
 const INTERNAL_XML_BLOCKS_RE = new RegExp(
   `<(?:${INTERNAL_XML_TAG_NAMES})\\b[^>]*>[\\s\\S]*?<\\/(?:${INTERNAL_XML_TAG_NAMES})>`,
@@ -71,7 +71,7 @@ export function stripInternalPromptWrappers(text) {
     const afterCloseBracket = s.replace(LEADING_OPEN_XML_TAG_RE, "");
     // If nothing looks like an actual user prompt after the truncated tag, drop it cleanly.
     if (
-      /^(?:\s*$|[\s\S]{0,60}(?:Isolated\s+stream\s+branch|The\s+following\s+streams|Focus\s+strictly|Your\s+central\s+company\s+promotion|For\s+logins,\s+passwords))/i.test(
+      /^(?:\s*$|[\s\S]{0,60}(?:Isolated\s+stream\s+branch|The\s+following\s+streams|Focus\s+strictly|Your\s+central\s+company\s+promotion|For\s+logins,\s+passwords|Group\s+speaker:|Shared\s+group\s+context))/i.test(
         afterCloseBracket,
       )
     ) {

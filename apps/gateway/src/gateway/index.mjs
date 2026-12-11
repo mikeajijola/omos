@@ -2,7 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import { NativePool } from "./native-client.mjs";
 import { BackgroundService } from "./background-service.mjs";
-import { SessionService, deriveConversationTopicTitle } from "./session-service.mjs";
+import { SessionService } from "./session-service.mjs";
 import { ThreadRepoStore } from "./thread-repo.mjs";
 import { createGatewayAuth } from "./auth.mjs";
 import { createGatewayHandler } from "./routes.mjs";
@@ -317,6 +317,16 @@ export async function createGateway({
               },
             );
           }
+          if (
+            typeof resolvedCompanyControlPlane.syncApprovedCapabilities ===
+            "function"
+          ) {
+            const synced =
+              await resolvedCompanyControlPlane.syncApprovedCapabilities();
+            console.log(
+              `[gateway] Synced ${synced?.synced ?? 0} approved capabilities to host and ${synced?.syncedActorHomes?.length ?? 0} actor homes`,
+            );
+          }
         } catch (err) {
           console.warn(
             `[gateway] CompanyControlPlane actor promotion backfill warning: ${err?.message || err}`,
@@ -379,151 +389,11 @@ export async function createGateway({
       }
     });
 
-    // Wire live multi-thread session turns (Telegram branches, Web UI multi-step
-    // work, and waiting blockers) into the autonomous "Just Happens" watcher so
-    // omos proactively gets back to the user across different threads.
-    const trackedTurns = new Map();
-    const parseChannelTargetFromRepo = (repoId) => {
-      if (typeof repoId !== "string") return null;
-      const m = /^(?:dm|group):(-?\d+)$/.exec(repoId.trim());
-      return m ? m[1] : null;
-    };
-    const buildSummaryExcerpt = (text, fallback) => {
-      const clean = String(text || "")
-        .replace(/\r?\n+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-      if (!clean) return fallback;
-      return clean.length > 220 ? clean.slice(0, 217).trimEnd() + "…" : clean;
-    };
-    sessions.on("update", (turn, event) => {
-      try {
-        if (!turn?.id || !event?.data?.type) return;
-        const evType = event.data.type;
-        let state = trackedTurns.get(turn.id);
-        if (!state) {
-          state = {
-            startedAtMs: Date.now(),
-            toolCalls: 0,
-            autoTracked: false,
-            lastEventKey: "",
-          };
-          trackedTurns.set(turn.id, state);
-          if (trackedTurns.size > 256) {
-            trackedTurns.delete(trackedTurns.keys().next().value);
-          }
-        }
-        if (evType === "tool_start") state.toolCalls += 1;
-        const actorId = turn.actorId || "local-owner";
-        const isBranchThread = Boolean(turn.branch && turn.branch !== "main");
-        const isTelegramRepo = Boolean(parseChannelTargetFromRepo(turn.repoId));
-        const channelTarget = parseChannelTargetFromRepo(turn.repoId);
-        const topic =
-          deriveConversationTopicTitle(turn.userMessage?.text || "", 80) ||
-          turn.branchTitle ||
-          "Active thread";
-        const threadTitle = isBranchThread
-          ? `[${turn.branchTitle || turn.branch}] ${topic}`
-          : topic;
-        const taskKey = `turn:${turn.session || turn.id}`;
-        const elapsedMs = Date.now() - state.startedAtMs;
-
-        // 1. Waiting for human input / approval -> immediate urgent proactive check-in
-        if (evType === "input_required" && turn.status === "waiting") {
-          const sig = `waiting:${turn.pending?.length || 1}`;
-          if (state.lastEventKey !== sig) {
-            state.lastEventKey = sig;
-            state.autoTracked = true;
-            const promptText =
-              turn.pending?.[0]?.prompt ||
-              "Your input or approval is needed to continue.";
-            resolvedCheckins.recordWorkEvent({
-              actorId,
-              kind: "blocker_waiting",
-              taskId: taskKey,
-              conversationId: turn.session || null,
-              title: threadTitle,
-              summary: buildSummaryExcerpt(promptText, "Waiting for your input."),
-              urgent: true,
-              channel: "telegram",
-              channelTarget,
-            });
-            resolvedCheckins.tick();
-          }
-          return;
-        }
-
-        // 2. Non-trivial work (separate branch thread OR >= 3 tools OR > 30s) ->
-        //    attach a lightweight Auto Check-In visible on Calendar with backoff.
-        if (
-          !state.autoTracked &&
-          turn.status === "running" &&
-          (isBranchThread || state.toolCalls >= 3 || elapsedMs >= 30_000)
-        ) {
-          state.autoTracked = true;
-          resolvedCheckins.recordWorkEvent({
-            actorId,
-            kind: "task_started",
-            taskId: taskKey,
-            conversationId: turn.session || null,
-            title: threadTitle,
-            summary: isBranchThread
-              ? `Working on thread "${turn.branchTitle || turn.branch}" (${state.toolCalls} steps so far).`
-              : `Working on multi-step request (${state.toolCalls} steps so far).`,
-            channel: "telegram",
-            channelTarget,
-          });
-          return;
-        }
-
-        // 3. Turn finished -> proactively get back to the user when it was a
-        //    separate branch thread, a long Web UI multi-step run, or an
-        //    auto-tracked task (skipping trivial quick replies on main Telegram
-        //    so we never double-ping simple chat replies).
-        if (evType === "turn_end") {
-          trackedTurns.delete(turn.id);
-          const shouldNotifyCompletion =
-            isBranchThread ||
-            state.autoTracked ||
-            (!isTelegramRepo && (state.toolCalls >= 2 || elapsedMs >= 25_000));
-          if (!shouldNotifyCompletion) return;
-
-          if (turn.error) {
-            resolvedCheckins.recordWorkEvent({
-              actorId,
-              kind: "blocker_waiting",
-              taskId: taskKey,
-              conversationId: turn.session || null,
-              title: threadTitle,
-              summary: buildSummaryExcerpt(
-                `Thread stopped with an issue: ${turn.error}`,
-                "Thread hit an error and needs attention.",
-              ),
-              urgent: true,
-              channel: "telegram",
-              channelTarget,
-            });
-          } else {
-            resolvedCheckins.recordWorkEvent({
-              actorId,
-              kind: "task_completed",
-              taskId: taskKey,
-              conversationId: turn.session || null,
-              title: threadTitle,
-              summary: buildSummaryExcerpt(
-                turn.text,
-                "Finished working on this thread.",
-              ),
-              channel: "telegram",
-              channelTarget,
-            });
-          }
-          resolvedCheckins.tick();
-        }
-      } catch {
-        // Proactive check-in observation never interrupts active sessions.
-      }
-    });
+    // Proactive check-in deliveries are emitted strictly from:
+    // 1. Explicit asynchronous background contracts (background.on("update") above)
+    // 2. Genuine scheduled check-ins (checkin-scheduler.mjs: /checkin, calendar, follow-ups)
+    // Normal interactive Web UI and Telegram foreground turns never fire unsolicited
+    // Check-In notifications or duplicate Telegram echoes.
     const auth = createGatewayAuth({ token });
     const initResult = await native.request("initialize");
     if (Array.isArray(initResult?.capabilities)) {

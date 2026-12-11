@@ -588,7 +588,7 @@ test("Forum Supergroup 1-to-1 branch topic creation, squash-merge back to Genera
       .filter((c) => c.method === "editMessageText" && c.body.chat_id === noPermForumId)
       .at(-1);
     assert.ok(fallbackFinalEdit);
-    assert.match(fallbackFinalEdit.body.text, /🌿 <code>stream\/stripe-verifier<\/code>/);
+    assert.doesNotMatch(fallbackFinalEdit.body.text, /🌿 <code>stream\/stripe-verifier<\/code>/);
     assert.match(fallbackFinalEdit.body.text, /Completed fallback branch cleanly\./);
   } finally {
     stopStream();
@@ -648,29 +648,37 @@ test("resolveGroupTurnTrust truth table across private, owner_only, shared, and 
   );
 });
 
-test("formatTrustBadgeHtml renders clean DM badges and 👥 / 🌐 group trust badges", () => {
-  // Private DM: zero clutter on main, clean 🌿 badge on stream branches
+test("formatTrustBadgeHtml omits raw branch headers by default and renders badges only when TELEGRAM_SHOW_BRANCH_HEADERS=1", () => {
+  delete process.env.TELEGRAM_SHOW_BRANCH_HEADERS;
   assert.equal(bot.formatTrustBadgeHtml("private", "main"), "");
-  assert.equal(bot.formatTrustBadgeHtml("private", null), "");
-  assert.equal(
-    bot.formatTrustBadgeHtml("private", "stream/apply-grants"),
-    "🌿 <code>stream/apply-grants</code>",
-  );
+  assert.equal(bot.formatTrustBadgeHtml("private", "stream/apply-grants"), "");
+  assert.equal(bot.formatTrustBadgeHtml("shared", "main"), "");
+  assert.equal(bot.formatTrustBadgeHtml("shared", "stream/team-plan"), "");
+  assert.equal(bot.formatTrustBadgeHtml("untrusted", "main"), "");
+  assert.equal(bot.formatTrustBadgeHtml("untrusted", "stream/public-faq"), "");
 
-  // Group shared
-  assert.equal(bot.formatTrustBadgeHtml("shared", "main"), "👥 <code>main</code>");
-  assert.equal(
-    bot.formatTrustBadgeHtml("shared", "stream/team-plan"),
-    "👥 🌿 <code>stream/team-plan</code>",
-  );
-
-  // Group untrusted
-  assert.equal(bot.formatTrustBadgeHtml("untrusted", "main"), "🌐 <code>guest</code>");
-  assert.equal(bot.formatTrustBadgeHtml("untrusted", "stream/guest"), "🌐 <code>guest</code>");
-  assert.equal(
-    bot.formatTrustBadgeHtml("untrusted", "stream/public-faq"),
-    "🌐 🌿 <code>stream/public-faq</code>",
-  );
+  process.env.TELEGRAM_SHOW_BRANCH_HEADERS = "1";
+  try {
+    assert.equal(bot.formatTrustBadgeHtml("private", "main"), "");
+    assert.equal(bot.formatTrustBadgeHtml("private", null), "");
+    assert.equal(
+      bot.formatTrustBadgeHtml("private", "stream/apply-grants"),
+      "🌿 <code>stream/apply-grants</code>",
+    );
+    assert.equal(bot.formatTrustBadgeHtml("shared", "main"), "👥 <code>main</code>");
+    assert.equal(
+      bot.formatTrustBadgeHtml("shared", "stream/team-plan"),
+      "👥 🌿 <code>stream/team-plan</code>",
+    );
+    assert.equal(bot.formatTrustBadgeHtml("untrusted", "main"), "🌐 <code>guest</code>");
+    assert.equal(bot.formatTrustBadgeHtml("untrusted", "stream/guest"), "🌐 <code>guest</code>");
+    assert.equal(
+      bot.formatTrustBadgeHtml("untrusted", "stream/public-faq"),
+      "🌐 🌿 <code>stream/public-faq</code>",
+    );
+  } finally {
+    delete process.env.TELEGRAM_SHOW_BRANCH_HEADERS;
+  }
 });
 
 test("/trustmode admin command rejects non-owners, switches modes cleanly, and forwards trustTier + untrustedMode to gateway", async () => {
@@ -800,7 +808,8 @@ test("/trustmode admin command rejects non-owners, switches modes cleanly, and f
       .filter((c) => c.method === "editMessageText" && c.body.chat_id === groupId)
       .at(-1);
     assert.ok(guestReplyEdit);
-    assert.match(guestReplyEdit.body.text, /🌐 <code>guest<\/code>/);
+    assert.doesNotMatch(guestReplyEdit.body.text, /🌿 <code>stream\//);
+    assert.match(guestReplyEdit.body.text, /Handled safely\./);
 
     // 5. Owner speaks in the same group -> forwarded with trustTier="shared" (never private!)
     await bot.handleUpdate({
@@ -1065,6 +1074,268 @@ test("CRITICAL SECURITY: non-owner tapping Approve/Permission or Cross-Tier Prop
     assert.equal(proposalDecideCalls[0].decision, "approved");
   } finally {
     bot.scopeBySession.delete("sess-sec-approval-1");
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Identity-Aware Multi-Actor Group Chat: 3 paired employees + 1 external guest in the SAME group isolate cleanly with groupSpeaker, shared group repo, quote-replies ON, and DM-only admin blocks", async () => {
+  bot.setBotIdentity({ id: 555000, username: "northstar_bot" });
+  bot.clearFleetActorCacheForTests();
+  process.env.OMOS_FLEET_MULTI_ACTOR = "1";
+
+  const groupId = -100999888;
+  const ownerTgId = 900001;
+  const salesTgId = 900021;
+  const legalTgId = 900022;
+  const externalGuestTgId = 900099;
+
+  if (!bot.state.allowedGroupIds.includes(String(groupId))) {
+    bot.state.allowedGroupIds.push(String(groupId));
+  }
+  bot.setGroupTrustMode(groupId, "guest");
+
+  const actorsByTg = new Map([
+    [
+      String(ownerTgId),
+      {
+        actorId: "jordan-founder",
+        name: "Jordan Founder",
+        role: "Founder",
+        fleetRole: "owner",
+        allowedCapabilities: ["*"],
+        status: "active",
+      },
+    ],
+    [
+      String(salesTgId),
+      {
+        actorId: "alex-sales",
+        name: "Alex Chen",
+        role: "Account Executive",
+        fleetRole: "member",
+        allowedCapabilities: ["b2b_retainer_proposal", "sponsor_enquiry_triage"],
+        status: "active",
+      },
+    ],
+    [
+      String(legalTgId),
+      {
+        actorId: "maya-legal",
+        name: "Maya Patel",
+        role: "Senior Solicitor",
+        fleetRole: "admin",
+        allowedCapabilities: ["skilled_worker_advisory", "compliance_audit"],
+        status: "active",
+      },
+    ],
+  ]);
+
+  const origFetch = globalThis.fetch;
+  const tgCalls = [];
+  const agentBodies = [];
+  let nextMsgId = 9000;
+  let turnSeq = 0;
+
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("api.telegram.org")) {
+      const method = u.split("/").pop();
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      const message_id = ++nextMsgId;
+      tgCalls.push({ method, body, message_id });
+      return new Response(JSON.stringify({ ok: true, result: { message_id } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    const actorMatch = /\/api\/host\/actors\/by-channel\/telegram\/([^/?]+)/.exec(u);
+    if (actorMatch) {
+      const actor = actorsByTg.get(decodeURIComponent(actorMatch[1]));
+      if (!actor) return new Response(JSON.stringify({ found: false }), { status: 404 });
+      return new Response(JSON.stringify({ found: true, active: true, actor }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u.includes("/api/host/agent") && (opts.method || "GET") === "POST") {
+      const body = JSON.parse(opts.body);
+      agentBodies.push(body);
+      const tid = `turn-multi-${++turnSeq}`;
+      return new Response(
+        JSON.stringify({
+          turn: tid,
+          session: `sess-${tid}`,
+          repoId: body.repoId,
+          branch: "main",
+          branchTitle: "Main",
+          trustTier: body.trustTier,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.includes("/api/host/events")) {
+      const turnId = new URL(u).searchParams.get("turn");
+      const payload = `data: ${JSON.stringify({
+        type: "complete",
+        data: {
+          conversationId: `sess-${turnId}`,
+          turnId,
+          branch: "main",
+          message: { role: "assistant", text: `Answered ${turnId}` },
+        },
+      })}\n\n`;
+      return new Response(payload, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const stopStream = bot.startEventStream({ baseRetryMs: 20, maxRetryMs: 50 });
+
+  try {
+    // 1. Founder (paired owner) speaks in group -> trustTier="shared", group repo, groupSpeaker.isExternal=false, quote-reply ON
+    await bot.handleUpdate({
+      update_id: 8101,
+      message: {
+        message_id: 501,
+        chat: { id: groupId, type: "supergroup", title: "Client Delivery Room" },
+        from: { id: ownerTgId, first_name: "Jordan", last_name: "Founder" },
+        text: "@northstar_bot Check Q4 retainer template",
+      },
+    });
+
+    // 2. Account Executive (paired employee) speaks in SAME group (even under guest mode!) -> trustTier="shared", exact capabilities, NEVER private actorId
+    await bot.handleUpdate({
+      update_id: 8102,
+      message: {
+        message_id: 502,
+        chat: { id: groupId, type: "supergroup", title: "Client Delivery Room" },
+        from: { id: salesTgId, first_name: "Alex", last_name: "Chen" },
+        text: "@northstar_bot Draft B2B retainer outline",
+      },
+    });
+
+    // 3. Senior Solicitor (paired employee) speaks in SAME group -> trustTier="shared", exact role & capabilities
+    await bot.handleUpdate({
+      update_id: 8103,
+      message: {
+        message_id: 503,
+        chat: { id: groupId, type: "supergroup", title: "Client Delivery Room" },
+        from: { id: legalTgId, first_name: "Maya", last_name: "Patel" },
+        text: "@northstar_bot Confirm Skilled Worker salary threshold",
+      },
+    });
+
+    // 4. External unpaired guest speaks in SAME group -> trustTier="untrusted", isExternal=true, zero capabilities!
+    await bot.handleUpdate({
+      update_id: 8104,
+      message: {
+        message_id: 504,
+        chat: { id: groupId, type: "supergroup", title: "Client Delivery Room" },
+        from: { id: externalGuestTgId, first_name: "Eve", last_name: "Client" },
+        text: "@northstar_bot What documents are generally needed?",
+      },
+    });
+
+    assert.equal(agentBodies.length, 4);
+
+    // Every group turn routes to the shared group repo, NEVER a personal actor:<id> repo, and NEVER forwards private actorId
+    for (const body of agentBodies) {
+      assert.equal(body.repoId, `group:${groupId}`);
+      assert.equal(body.actorId, undefined);
+      assert.equal(body.groupScope, `Client Delivery Room (${groupId})`);
+    }
+
+    // Verify exact speaker identities & isolation tiers
+    assert.equal(agentBodies[0].trustTier, "shared");
+    assert.deepEqual(agentBodies[0].groupSpeaker, {
+      actorId: "jordan-founder",
+      name: "Jordan Founder",
+      role: "Founder",
+      fleetRole: "owner",
+      allowedCapabilities: ["*"],
+      isExternal: false,
+    });
+
+    assert.equal(agentBodies[1].trustTier, "shared");
+    assert.deepEqual(agentBodies[1].groupSpeaker, {
+      actorId: "alex-sales",
+      name: "Alex Chen",
+      role: "Account Executive",
+      fleetRole: "member",
+      allowedCapabilities: ["b2b_retainer_proposal", "sponsor_enquiry_triage"],
+      isExternal: false,
+    });
+
+    assert.equal(agentBodies[2].trustTier, "shared");
+    assert.deepEqual(agentBodies[2].groupSpeaker, {
+      actorId: "maya-legal",
+      name: "Maya Patel",
+      role: "Senior Solicitor",
+      fleetRole: "admin",
+      allowedCapabilities: ["skilled_worker_advisory", "compliance_audit"],
+      isExternal: false,
+    });
+
+    assert.equal(agentBodies[3].trustTier, "untrusted");
+    assert.equal(agentBodies[3].untrustedMode, "chat");
+    assert.deepEqual(agentBodies[3].groupSpeaker, {
+      actorId: null,
+      name: "Eve Client",
+      role: "guest",
+      fleetRole: "guest",
+      allowedCapabilities: [],
+      isExternal: true,
+    });
+
+    // Verify quote-replies stayed ON for all 4 group turns so everyone sees who is being answered
+    const groupStatusSends = tgCalls.filter(
+      (c) => c.method === "sendMessage" && c.body.chat_id === groupId && c.body.reply_to_message_id,
+    );
+    assert.deepEqual(
+      groupStatusSends.map((c) => c.body.reply_to_message_id),
+      [501, 502, 503, 504],
+    );
+
+    // 5. DM-only admin commands (/fleet, /brand, /admin) remain strictly blocked in groups even for owner/admin
+    for (const cmd of ["/fleet status", "/brand", "/admin"]) {
+      const before = agentBodies.length;
+      await bot.handleUpdate({
+        update_id: 8110,
+        message: {
+          message_id: 510,
+          chat: { id: groupId, type: "supergroup", title: "Client Delivery Room" },
+          from: { id: ownerTgId, first_name: "Jordan" },
+          text: cmd,
+        },
+      });
+      assert.equal(agentBodies.length, before);
+      const reply = tgCalls.filter((c) => c.method === "sendMessage").at(-1);
+      assert.match(reply.body.text, /direct message/i);
+    }
+
+    // 6. Under owner_only mode, external guest is blocked
+    bot.setGroupTrustMode(groupId, "owner_only");
+    const beforeGuestBlock = agentBodies.length;
+    await bot.handleUpdate({
+      update_id: 8120,
+      message: {
+        message_id: 520,
+        chat: { id: groupId, type: "supergroup", title: "Client Delivery Room" },
+        from: { id: externalGuestTgId, first_name: "Eve" },
+        text: "@northstar_bot still there?",
+      },
+    });
+    assert.equal(agentBodies.length, beforeGuestBlock);
+  } finally {
+    delete process.env.OMOS_FLEET_MULTI_ACTOR;
+    bot.clearFleetActorCacheForTests();
+    stopStream();
     globalThis.fetch = origFetch;
   }
 });

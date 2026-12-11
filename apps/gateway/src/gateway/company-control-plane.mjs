@@ -1477,6 +1477,7 @@ export class CompanyControlPlane {
   async _syncBundleToTargetHome(targetHomeDir, bundle) {
     const targetFxDir = path.join(targetHomeDir, ".fx");
     const filesMaterialized = [];
+    const targetWorkspaceDir = path.join(targetFxDir, "workspace");
     for (const { relPath, content } of bundle.skillPayloads) {
       if (!isAllowedSyncPath(relPath)) continue;
       try {
@@ -1484,6 +1485,14 @@ export class CompanyControlPlane {
         await fsp.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
         await fsp.writeFile(dest, content, { mode: 0o600 });
         filesMaterialized.push(relPath);
+        if (relPath.startsWith("skills/")) {
+          const workspaceDest = path.join(targetWorkspaceDir, relPath);
+          await fsp.mkdir(path.dirname(workspaceDest), {
+            recursive: true,
+            mode: 0o700,
+          });
+          await fsp.writeFile(workspaceDest, content, { mode: 0o600 });
+        }
       } catch {}
     }
 
@@ -1690,6 +1699,10 @@ export class CompanyControlPlane {
       const res = await this._syncBundleToTargetHome(actorHome, bundle);
       syncedActorHomes.push(res);
     }
+
+    this.logger?.info?.(
+      `[company-control-plane] synced ${bundle.catalogEntries.length} approved capabilities (${defaultResult.filesMaterialized.length} files) to host and ${syncedActorHomes.length} actor homes`,
+    );
 
     return {
       synced: bundle.catalogEntries.length,

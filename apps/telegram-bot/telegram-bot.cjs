@@ -183,6 +183,8 @@ function setGroupTrustMode(chatId, mode) {
 function resolveGroupTurnTrust({
   isGroup = false,
   isOwner = false,
+  isFleetMember = false,
+  multiActorMode = false,
   groupAuthorized = false,
   groupTrustMode = "owner_only",
 } = {}) {
@@ -196,7 +198,13 @@ function resolveGroupTurnTrust({
   if (!groupAuthorized || mode === "owner_only") {
     return { allowed: false, reason: "owner_only" };
   }
+  if (isFleetMember) {
+    return { allowed: true, trustTier: "shared" };
+  }
   if (mode === "guest") {
+    return { allowed: true, trustTier: "untrusted", untrustedMode: "chat" };
+  }
+  if (multiActorMode) {
     return { allowed: true, trustTier: "untrusted", untrustedMode: "chat" };
   }
   return { allowed: true, trustTier: "shared" };
@@ -324,12 +332,26 @@ async function resolveFleetActorForTelegramUser(userId, { forceRefresh = false }
       fleetActorCache.delete(key);
       return null;
     }
+    const rawCaps =
+      raw.allowedCapabilities ??
+      raw.grant?.allowedCapabilities ??
+      raw.capabilities ??
+      null;
+    const allowedCapabilities =
+      rawCaps === "*"
+        ? ["*"]
+        : Array.isArray(rawCaps)
+          ? rawCaps
+              .map((c) => (typeof c === "string" ? c.trim() : ""))
+              .filter(Boolean)
+          : [];
     const actor = {
       actorId: String(raw.actorId).trim(),
       name: String(raw.name || raw.actorId).trim(),
       role: String(raw.role || "member").trim(),
       fleetRole: String(raw.fleetRole || raw.role || "member").trim(),
       trustTier: String(raw.trustTier || "private").trim(),
+      allowedCapabilities,
       status: "active",
     };
     if (fleetActorCache.size >= FLEET_ACTOR_CACHE_MAX_ENTRIES) {
@@ -1422,6 +1444,8 @@ async function ocFetch(pathname, options = {}) {
         ...(body.chatType ? { chatType: body.chatType } : {}),
         ...(body.trustTier ? { trustTier: body.trustTier } : {}),
         ...(body.untrustedMode ? { untrustedMode: body.untrustedMode } : {}),
+        ...(body.groupSpeaker ? { groupSpeaker: body.groupSpeaker } : {}),
+        ...(body.groupScope ? { groupScope: body.groupScope } : {}),
         ...(images.length ? { images } : {}),
       }),
     });
@@ -1566,6 +1590,7 @@ function downgradeWebAppMarkup(replyMarkup) {
 
 async function tgSendHtmlSafe(params) {
   const body = {
+    disable_web_page_preview: true,
     link_preview_options: { is_disabled: true },
     ...params,
     parse_mode: "HTML",
@@ -1591,6 +1616,7 @@ async function tgSendHtmlSafe(params) {
 
 async function tgEditHtmlSafe(params) {
   const body = {
+    disable_web_page_preview: true,
     link_preview_options: { is_disabled: true },
     ...params,
     parse_mode: "HTML",
@@ -2050,6 +2076,12 @@ function buildPromptRequestBody(text, files = [], options = {}) {
     if (options.trustTier) body.trustTier = String(options.trustTier);
     if (options.trustTier === "untrusted" && options.untrustedMode) {
       body.untrustedMode = String(options.untrustedMode);
+    }
+    if (options.groupSpeaker && typeof options.groupSpeaker === "object") {
+      body.groupSpeaker = options.groupSpeaker;
+    }
+    if (options.groupScope) {
+      body.groupScope = String(options.groupScope);
     }
   }
   return body;
@@ -5191,11 +5223,20 @@ function getNeoSignedUrl(userId) {
   }
 }
 
+function getPublicBrowserUrl() {
+  const host = String(process.env.PUBLIC_HOST || "").trim();
+  if (!host) return "";
+  const origin = /^https?:\/\//i.test(host)
+    ? host.replace(/\/+$/, "")
+    : `https://${host}`;
+  return `${origin}/browser`;
+}
+
 function buildNeoKeyboard(chatId, userId, includeUrlFallback = true) {
   const signedUrl = getNeoSignedUrl(userId);
   if (!signedUrl) return null;
   if (Number(chatId) > 0) {
-    const row = [{ text: "📱 Open Neo in Telegram", web_app: { url: signedUrl } }];
+    const row = [{ text: "📱 Open Browser in Telegram", web_app: { url: signedUrl } }];
     if (includeUrlFallback) {
       return {
         inline_keyboard: [row, [{ text: "🌐 Open in External Browser", url: signedUrl }]],
@@ -5204,12 +5245,14 @@ function buildNeoKeyboard(chatId, userId, includeUrlFallback = true) {
     return { inline_keyboard: [row] };
   }
   return {
-    inline_keyboard: [[{ text: "🌐 Open Neo Browser", url: signedUrl }]],
+    inline_keyboard: [[{ text: "🌐 Open Browser", url: signedUrl }]],
   };
 }
 
-function buildUiKeyboard(chatId, userId) {
-  const rows = [[{ text: "🚀 Open OpenCode UI", url: getOpenCodePublicUrl() }]];
+function buildUiKeyboard(chatId, userId, branding = null) {
+  const companyName = String(branding?.companyName || "").trim();
+  const wsLabel = companyName ? `Open ${companyName} Workspace` : "Open Workspace";
+  const rows = [[{ text: `🌐 ${wsLabel}`, url: getOpenCodePublicUrl() }]];
   const neoKb = buildNeoKeyboard(chatId, userId, false);
   if (neoKb) {
     rows.push(...neoKb.inline_keyboard);
@@ -5218,8 +5261,53 @@ function buildUiKeyboard(chatId, userId) {
 }
 
 function shouldAttachNeoButton(rawText) {
-  if (!getNeoPublicUrl() || !rawText) return false;
-  return /(?:^|\s)\/neo\b|\b(?:browseros\s+neo|neo\s+browser)\b/i.test(rawText);
+  if ((!getNeoPublicUrl() && !getPublicBrowserUrl()) || !rawText) return false;
+  return /(?:^|\s)\/(?:neo|browser)\b|\b(?:browseros\s+neo|neo\s+browser|private\s+browser)\b/i.test(rawText);
+}
+
+const BROWSER_TOOL_NAME_RE =
+  /(?:mcp[_-]?browseros[-_]?neo|browseros[-_]?neo|^browser[._-]|browser[_-](?:open|navigate|act|snapshot|read|click|screenshot|tabs|run))/i;
+
+function didTurnUseBrowserTools(toolSteps = [], toolsUsed = []) {
+  if (Array.isArray(toolSteps)) {
+    for (const step of toolSteps) {
+      const candidate = String(step?.name || step?.tool || step?.title || "").trim();
+      if (candidate && BROWSER_TOOL_NAME_RE.test(candidate)) return true;
+    }
+  }
+  if (Array.isArray(toolsUsed)) {
+    for (const name of toolsUsed) {
+      const candidate = String(name || "").trim();
+      if (candidate && BROWSER_TOOL_NAME_RE.test(candidate)) return true;
+    }
+  }
+  return false;
+}
+
+function buildOpenBrowserKeyboard(chatId, userId, isGroup = false) {
+  if (isGroup) return null;
+  const browserUrl = getPublicBrowserUrl();
+  if (browserUrl) {
+    return {
+      inline_keyboard: [[{ text: "🌐 Open Browser", url: browserUrl }]],
+    };
+  }
+  if (state.allowedUserIds.includes(userId)) {
+    return buildNeoKeyboard(chatId, userId, false);
+  }
+  return null;
+}
+
+function sanitizeUserFacingReplyText(rawText) {
+  if (typeof rawText !== "string" || !rawText) return "";
+  return rawText
+    .replace(
+      /`?(?:[A-Za-z0-9._/-]*\/)?runtime\/conversations\/[a-f0-9]{16,128}\.json`?/gi,
+      "",
+    )
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 function scopeKey(chatId, threadId) {
@@ -5448,12 +5536,18 @@ function getBranchTopicThreadId(repoId, branch) {
   return tid !== undefined && tid !== null ? tid : null;
 }
 
+function isBranchHeadersEnabled() {
+  return process.env.TELEGRAM_SHOW_BRANCH_HEADERS === "1";
+}
+
 function formatBranchBadgeHtml(branch) {
+  if (!isBranchHeadersEnabled()) return "";
   if (!branch || branch === "main") return "";
   return `🌿 <code>${escapeHtml(branch)}</code>`;
 }
 
 function formatTrustBadgeHtml(trustTier, branch) {
+  if (!isBranchHeadersEnabled()) return "";
   const tier =
     trustTier === "shared" || trustTier === "untrusted" ? trustTier : "private";
   const hasStreamBranch = Boolean(branch && branch !== "main");
@@ -5931,6 +6025,70 @@ function extractAssistantReply(messagesDesc, sinceTime) {
   };
 }
 
+function describeHumanProgressStatus({ text = "", toolSteps = [], toolsUsed = [] } = {}) {
+  const steps = Array.isArray(toolSteps) ? toolSteps : [];
+  const runningStep = [...steps].reverse().find((s) => s && s.status === "running");
+  const latestStep = runningStep || steps[steps.length - 1] || null;
+  const activeName = String(
+    latestStep?.name ||
+      latestStep?.tool ||
+      latestStep?.title ||
+      (Array.isArray(toolsUsed) && toolsUsed.length ? toolsUsed[toolsUsed.length - 1] : "") ||
+      "",
+  )
+    .trim()
+    .toLowerCase();
+
+  if (text && !runningStep) {
+    return "Drafting response...";
+  }
+  if (activeName) {
+    if (BROWSER_TOOL_NAME_RE.test(activeName) || activeName.includes("browser")) {
+      return "Checking your browser...";
+    }
+    if (
+      activeName.includes("capability") ||
+      activeName.includes("fossil") ||
+      activeName.includes("contract") ||
+      activeName.includes("skill")
+    ) {
+      return "Reviewing company contracts...";
+    }
+    if (
+      activeName.includes("read") ||
+      activeName.includes("glob") ||
+      activeName.includes("grep") ||
+      activeName.includes("list") ||
+      activeName.includes("find") ||
+      activeName.includes("search")
+    ) {
+      return "Reading workspace documents...";
+    }
+    if (
+      activeName.includes("write") ||
+      activeName.includes("edit") ||
+      activeName.includes("patch") ||
+      activeName.includes("create")
+    ) {
+      return "Updating workspace documents...";
+    }
+    if (activeName.includes("web") || activeName.includes("fetch") || activeName.includes("http")) {
+      return "Researching online...";
+    }
+    if (activeName.includes("checkin") || activeName.includes("calendar") || activeName.includes("schedule")) {
+      return "Checking your schedule...";
+    }
+    if (activeName.includes("vault") || activeName.includes("login")) {
+      return "Checking secure credentials...";
+    }
+    if (activeName.includes("bash") || activeName.includes("shell") || activeName.includes("exec") || activeName.includes("command")) {
+      return "Running workspace tools...";
+    }
+    return "Working on your request...";
+  }
+  return text ? "Drafting response..." : "Thinking...";
+}
+
 function buildLivePreviewHtml(
   sessionID,
   {
@@ -5953,30 +6111,12 @@ function buildLivePreviewHtml(
     ? formatTrustBadgeHtml(trustTier, branch)
     : formatBranchBadgeHtml(branch);
 
-  const hasToolActivity =
-    (Array.isArray(toolSteps) && toolSteps.length > 0) ||
-    (Array.isArray(toolsUsed) && toolsUsed.length > 0);
-  const activeToolRunning =
-    Array.isArray(toolSteps) && toolSteps.some((s) => s && s.status === "running");
-
   let statusLine;
   if (tracesEnabled) {
-    statusLine = text ? "⏳ <b>Responding…</b>" : "⏳ <b>Working…</b>";
+    statusLine = text ? "⏳ <b>Responding...</b>" : "⏳ <b>Working...</b>";
   } else {
-    const elapsedSec =
-      Number.isFinite(startedAt) && startedAt > 0
-        ? Math.max(0, Math.floor((Date.now() - startedAt) / 1000))
-        : 0;
-    const elapsedSuffix = elapsedSec >= 5 ? ` (${elapsedSec}s)` : "";
-    if (text && !activeToolRunning) {
-      statusLine = "⏳ <i>Responding…</i>";
-    } else if (text && activeToolRunning) {
-      statusLine = `⏳ <i>Working…${elapsedSuffix}</i>`;
-    } else if (hasToolActivity) {
-      statusLine = `⏳ <i>Working on your request…${elapsedSuffix}</i>`;
-    } else {
-      statusLine = `⏳ <i>Working…${elapsedSuffix}</i>`;
-    }
+    const humanVerb = describeHumanProgressStatus({ text, toolSteps, toolsUsed });
+    statusLine = `<i>${escapeHtml(humanVerb)}</i>`;
   }
 
   const header = [badge, transcriptQuoteHtml, statusLine].filter(Boolean).join("\n");
@@ -6284,6 +6424,16 @@ function foldGatewayText(sessionID, text, run, { full = false } = {}) {
 
 function gatewayEnvelopeText(data) {
   if (!data || typeof data !== "object") return "";
+  if (typeof data.final_source === "string" && data.final_source.trim()) {
+    return data.final_source;
+  }
+  if (
+    data.message &&
+    typeof data.message.final_source === "string" &&
+    data.message.final_source.trim()
+  ) {
+    return data.message.final_source;
+  }
   if (typeof data.text === "string" && data.text.length) return data.text;
   if (data.message && typeof data.message.text === "string" && data.message.text.length) {
     return data.message.text;
@@ -6736,7 +6886,7 @@ async function sendSessionsMenu(chatId, threadId) {
     chat_id: chatId,
     ...(threadId ? { message_thread_id: threadId } : {}),
     text:
-      `📂 <b>OpenCode Sessions</b>\n` +
+      `📂 <b>Workspace Sessions</b>\n` +
       `Active: <code>${escapeHtml(currentId || "none")}</code>`,
     reply_markup: { inline_keyboard },
   });
@@ -6970,10 +7120,11 @@ async function deliverTurnResult({
   // A normal conversational turn should never surface a raw internal status.
   // Keep a short, conversational reply for genuinely empty turns only, while
   // always surfacing a clear notice when a turn fails without assistant text.
-  const rawBody = text
+  const sanitizedText = sanitizeUserFacingReplyText(text);
+  const rawBody = sanitizedText
     ? turnError
-      ? `${text}\n\n⚠️ **Request failed (${turnError}).**`
-      : text
+      ? `${sanitizedText}\n\n⚠️ **Request failed (${turnError}).**`
+      : sanitizedText
     : turnError
       ? `⚠️ **Request failed:** \`${turnError}\`\nNothing was completed for this turn; please send your message again.`
       : images.length > 0
@@ -7026,11 +7177,16 @@ async function deliverTurnResult({
     suffixHtml,
   });
 
-  const neoReplyKb =
-    state.allowedUserIds.includes(userId) && shouldAttachNeoButton(rawBody)
-      ? buildNeoKeyboard(chatId, userId, false)
+  const isGroupReply = isGroupChat(runCtx?.chatType);
+  const usedBrowserTools =
+    !isGroupReply &&
+    (didTurnUseBrowserTools(toolSteps, toolsUsed) ||
+      didTurnUseBrowserTools(runCtx?.cachedToolSteps, []));
+  const browserReplyKb =
+    usedBrowserTools || (!isGroupReply && state.allowedUserIds.includes(userId) && shouldAttachNeoButton(rawBody))
+      ? buildOpenBrowserKeyboard(chatId, userId, isGroupReply)
       : null;
-  const lastMarkup = neoReplyKb ? { reply_markup: neoReplyKb } : {};
+  const lastMarkup = browserReplyKb ? { reply_markup: browserReplyKb } : {};
 
   const turnMeta = {
     turnId: runCtx?.turnId || activeTurnBySession.get(sessionID) || null,
@@ -7850,6 +8006,14 @@ async function sendFollowupsList(chatId, threadId, userId, fleetActor = null) {
   });
 }
 
+function formatCheckinSummaryHtml(summary) {
+  const cleaned = sanitizeUserFacingReplyText(String(summary || ""));
+  if (!cleaned) return "";
+  // Wrap bare SKILL.md references in backticks so Telegram never auto-links `.md` as a domain.
+  const safeMd = cleaned.replace(/(^|[\s(])(SKILL\.md)(?=$|[\s),.;:])/g, "$1`$2`");
+  return markdownToTelegramHtml(safeMd);
+}
+
 function buildCheckinDeliveryMessage(delivery) {
   const items = Array.isArray(delivery?.items) ? delivery.items : [];
   const isUrgent = Boolean(delivery?.urgent);
@@ -7868,12 +8032,14 @@ function buildCheckinDeliveryMessage(delivery) {
     const title = item.title || delivery?.title || "Follow-up";
     const summary = item.summary && item.summary !== title ? item.summary : "";
     lines.push(`<b>${escapeHtml(title)}</b>`);
-    if (summary) lines.push(escapeHtml(summary));
+    if (summary) lines.push(formatCheckinSummaryHtml(summary));
   } else {
     for (const item of items.slice(0, 8)) {
       const prefix = item.urgent ? "🚨 " : item.source === "auto" ? "✨ " : "• ";
       const detail =
-        item.summary && item.summary !== item.title ? ` — ${escapeHtml(item.summary)}` : "";
+        item.summary && item.summary !== item.title
+          ? `: ${formatCheckinSummaryHtml(item.summary)}`
+          : "";
       lines.push(`${prefix}<b>${escapeHtml(item.title)}</b>${detail}`);
     }
   }
@@ -7979,6 +8145,8 @@ async function pollCheckinDeliveriesOnce() {
         chat_id: targetChatId,
         text: rendered.text,
         reply_markup: rendered.reply_markup,
+        disable_web_page_preview: true,
+        link_preview_options: { is_disabled: true },
       });
       await gwFetch(`/api/checkins/deliveries/${encodeURIComponent(dlv.id)}/ack`, {
         method: "POST",
@@ -7991,6 +8159,294 @@ async function pollCheckinDeliveriesOnce() {
     return { delivered: 0 };
   } finally {
     checkinPollInFlight = false;
+  }
+}
+
+function buildBotCommandsList(branding = null) {
+  const company = String(branding?.companyName || "").trim();
+  const wsDesc = company ? `Open ${company} workspace` : "Open your web workspace";
+  return [
+    { command: "start", description: "Welcome and quick actions" },
+    { command: "web", description: wsDesc },
+    { command: "browser", description: "Open your private browser" },
+    { command: "checkin", description: "Schedule a personal check-in" },
+    { command: "followups", description: "View upcoming check-ins" },
+    { command: "quiet", description: "Configure quiet hours" },
+    { command: "help", description: "Show available commands" },
+  ];
+}
+
+function formatBrandTitle(branding = null) {
+  const companyName = String(branding?.companyName || "Workspace").trim() || "Workspace";
+  const assistantName = String(branding?.assistantName || "").trim();
+  if (assistantName && assistantName.toLowerCase() !== companyName.toLowerCase()) {
+    return `${companyName} · ${assistantName}`;
+  }
+  return companyName;
+}
+
+function buildStartMessagePayload(branding = null) {
+  const brandTitle = formatBrandTitle(branding);
+  const tagline = String(branding?.tagline || "").trim();
+  const channelGreeting = String(branding?.channelGreeting || "").trim();
+  const lines = [`<b>${escapeHtml(brandTitle)}</b>`];
+  if (tagline) {
+    lines.push(`<i>${escapeHtml(tagline)}</i>`);
+  }
+  lines.push(
+    escapeHtml(
+      channelGreeting ||
+        "Ask a question, share a file, or send a voice note to get started.",
+    ),
+  );
+  lines.push("Choose an option below or type /help anytime.");
+  return {
+    text: lines.join("\n"),
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: "🌐 Open Workspace", callback_data: "open_web" },
+          { text: "📖 Commands & Help", callback_data: "show_help" },
+        ],
+      ],
+    },
+  };
+}
+
+function buildHelpMessagePayload({
+  branding = null,
+  isOwner = false,
+  isAdmin = false,
+  isGroup = false,
+} = {}) {
+  const brandTitle = formatBrandTitle(branding);
+  const greetingBlock = branding?.channelGreeting
+    ? `\n${escapeHtml(branding.channelGreeting)}\n`
+    : "\n";
+  const personalSection =
+    `\n<b>Commands:</b>\n` +
+    `/web - Open your web workspace\n` +
+    `/browser - Open your private browser\n` +
+    `/checkin &lt;when&gt; &lt;what&gt; - Schedule a personal check-in\n` +
+    `/followups - View upcoming check-ins\n` +
+    `/quiet [HH:MM-HH:MM|off] - Configure quiet hours\n` +
+    `/stop - Stop the current response\n` +
+    `/help - Show this guide`;
+  const adminSection =
+    !isGroup && isAdmin
+      ? `\n\n<b>Admin Commands:</b>\n` +
+        `/admin - Open Fleet Admin Console\n` +
+        `/fleet status · /fleet people - Health and team directory\n` +
+        `/fleet mint · /fleet invite - Onboard a new member\n` +
+        `/fleet cap · /fleet spend - Spend caps and live spend\n` +
+        `/fleet approvals · /fleet offboard - Approvals and revocation\n` +
+        `/fleet wake · /fleet sleep - Wake or sleep a worker\n` +
+        `/brand · /brand set · /brand logo - Live company branding`
+      : "";
+  const ownerSection =
+    !isGroup && isOwner
+      ? `\n\n<b>Owner Controls</b>\n` +
+        `/vault [add site] - Manage secure logins and cards\n` +
+        `/phone - Open companion device viewer\n` +
+        `/trustmode [owner_only|shared|guest] · /allowgroup · /disallowgroup\n` +
+        `/allowuser &lt;userId&gt; [guest|shared] · /revokeuser · /users\n` +
+        `/proposals · /traces [on|off] · /lock`
+      : "";
+
+  return {
+    text: `<b>${escapeHtml(brandTitle)}</b>${greetingBlock}${personalSection}${adminSection}${ownerSection}`,
+    reply_markup: {
+      inline_keyboard: [[{ text: "🌐 Open Workspace", callback_data: "open_web" }]],
+    },
+  };
+}
+
+function buildGroupSpeakerPayload({
+  fleetActor = null,
+  isOwner = false,
+  sender = null,
+  userId = null,
+  trustTier = "shared",
+} = {}) {
+  const isExternal =
+    trustTier === "untrusted" ||
+    (!fleetActor && !isOwner);
+  if (isExternal) {
+    return {
+      actorId: null,
+      name: sender?.name || String(userId || "Guest"),
+      role: "guest",
+      fleetRole: "guest",
+      allowedCapabilities: [],
+      isExternal: true,
+    };
+  }
+  if (fleetActor && fleetActor.status === "active") {
+    const roleLower = String(fleetActor.fleetRole || fleetActor.role || "").toLowerCase();
+    const caps =
+      Array.isArray(fleetActor.allowedCapabilities) && fleetActor.allowedCapabilities.length > 0
+        ? fleetActor.allowedCapabilities
+        : roleLower === "owner" || roleLower === "admin"
+          ? ["*"]
+          : [];
+    return {
+      actorId: fleetActor.actorId,
+      name: fleetActor.name || sender?.name || fleetActor.actorId,
+      role: fleetActor.role || "member",
+      fleetRole: fleetActor.fleetRole || "member",
+      allowedCapabilities: caps,
+      isExternal: false,
+    };
+  }
+  return {
+    actorId: "local-owner",
+    name: sender?.name || "Workspace Owner",
+    role: "owner",
+    fleetRole: "owner",
+    allowedCapabilities: ["*"],
+    isExternal: false,
+  };
+}
+
+async function sendWebSignInCard({
+  chatId,
+  threadId = undefined,
+  userId,
+  replyToMessageId = undefined,
+  isGroup = false,
+} = {}) {
+  const isOwner = state.allowedUserIds.includes(userId);
+  const pairedOwnerActor =
+    isOwner && !isGroup && process.env.OMOS_FLEET_MULTI_ACTOR === "1"
+      ? await resolveFleetActorForTelegramUser(userId, { forceRefresh: true })
+      : null;
+  if (isOwner && !(pairedOwnerActor && pairedOwnerActor.status === "active")) {
+    const signedUrl = getWebSignedUrl(userId);
+    if (!signedUrl) {
+      await tgSendHtmlSafe({
+        chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text: `⚠️ <code>PUBLIC_HOST</code> is not configured.`,
+      });
+      return;
+    }
+    const branding = await getLiveBranding();
+    const companyTitle = branding.companyName || "Workspace";
+    await tgSendHtmlSafe({
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      text:
+        `🌐 <b>${escapeHtml(companyTitle)} Workspace</b>\n` +
+        `Owner-only single-use 5-minute sign-in link (use /lock anytime to revoke active sessions):`,
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: `🌐 Open ${companyTitle} Workspace`, url: signedUrl }],
+        ],
+      },
+    });
+    return;
+  }
+
+  if (isGroup) {
+    await tgSendHtmlSafe({
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+      text: `⛔ Only the workspace owner can access <code>/web</code> in group chats. Send <code>/web</code> in a direct message for your personal sign-in link.`,
+    });
+    return;
+  }
+
+  const activeActor =
+    pairedOwnerActor && pairedOwnerActor.status === "active"
+      ? pairedOwnerActor
+      : await resolveFleetActorForTelegramUser(userId, {
+          forceRefresh: true,
+        });
+  if (!activeActor || activeActor.status !== "active") {
+    await tgSendHtmlSafe({
+      chat_id: chatId,
+      ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+      text:
+        `⛔ Your Telegram account is not paired to an active workspace account.\n\n` +
+        `Ask your workspace admin for an invite link, or pair your account in <b>Settings -&gt; Channels</b>.`,
+    });
+    return;
+  }
+
+  const publicHost = (process.env.PUBLIC_HOST || "").trim();
+  const publicOrigin = publicHost
+    ? /^https?:\/\//i.test(publicHost)
+      ? publicHost.replace(/\/+$/, "")
+      : `https://${publicHost}`
+    : "";
+  if (!publicOrigin) {
+    await tgSendHtmlSafe({
+      chat_id: chatId,
+      text: `⚠️ <code>PUBLIC_HOST</code> is not configured.`,
+    });
+    return;
+  }
+
+  try {
+    const { baseUrl, headers } = getGatewayConnection();
+    const targetUrl = new URL(
+      `/api/host/actors/${encodeURIComponent(activeActor.actorId)}/invite`,
+      baseUrl.endsWith("/") ? baseUrl : baseUrl + "/",
+    );
+    const res = await fetch(targetUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        ttlSeconds: 900,
+        ttlMinutes: 15,
+        publicOrigin,
+      }),
+    });
+    const rawBody = await res.text();
+    let json = null;
+    try {
+      json = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok || !json?.token) {
+      const errMsg =
+        (typeof json?.error === "string" && json.error.trim()) ||
+        `HTTP ${res.status}`;
+      await tgSendHtmlSafe({
+        chat_id: chatId,
+        ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+        text: `⚠️ Could not generate your workspace sign-in link right now: <code>${escapeHtml(scrubErrorText(errMsg))}</code>`,
+      });
+      return;
+    }
+    const signInUrl =
+      typeof json.inviteUrl === "string" && /^https?:\/\//i.test(json.inviteUrl)
+        ? json.inviteUrl
+        : `${publicOrigin}/auth/invite?token=${encodeURIComponent(json.token)}`;
+    const branding = await getLiveBranding();
+    const companyTitle = branding.companyName || "Workspace";
+    const displayActorName = String(
+      activeActor.name || activeActor.actorId,
+    ).trim();
+    await tgSendHtmlSafe({
+      chat_id: chatId,
+      text:
+        `🌐 <b>${escapeHtml(companyTitle)} Workspace</b>\n` +
+        `Personal 1-tap sign-in link for <b>${escapeHtml(displayActorName)}</b> (single-use, expires in 15 minutes):`,
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: `🌐 Open ${companyTitle} Workspace`, url: signInUrl }],
+        ],
+      },
+    });
+  } catch (err) {
+    await tgSendHtmlSafe({
+      chat_id: chatId,
+      ...(replyToMessageId ? { reply_to_message_id: replyToMessageId } : {}),
+      text: `⚠️ Could not generate your workspace sign-in link right now: <code>${escapeHtml(scrubErrorText(err?.message || err))}</code>`,
+    });
   }
 }
 
@@ -8015,14 +8471,22 @@ async function runPromptAndStream(
 ) {
   const startedAt = Date.now();
   const chatType = routeOptions.chatType || "private";
+  const isGroup = isGroupChat(chatType);
   const initialTrustTier =
-    routeOptions.trustTier || (isGroupChat(chatType) ? "shared" : "private");
+    routeOptions.trustTier || (isGroup ? "shared" : "private");
   const repoId = routeOptions.repoId || repoIdForScope(chatId, threadId, chatType);
   const actorId = routeOptions.actorId || null;
   let deliveryThreadId = threadId;
   let squashMergeTarget = null;
   scopeBySession.set(sessionID, { chatId, threadId: deliveryThreadId, userId, ...(actorId ? { actorId } : {}) });
   const prefs = getChatPrefs(chatId);
+
+  // Immediately signal typing so users never experience a silent pause before the first edit.
+  tgCall("sendChatAction", {
+    chat_id: chatId,
+    ...(deliveryThreadId ? { message_thread_id: deliveryThreadId } : {}),
+    action: "typing",
+  }).catch(() => {});
 
   let anchorMessageId = null;
   if (!routeOptions.ephemeralRun) {
@@ -8037,12 +8501,13 @@ async function runPromptAndStream(
   const transcriptQuoteHtml = routeOptions.transcriptQuoteHtml || "";
   const initialBadge = formatTrustBadgeHtml(initialTrustTier, routeOptions.branch);
   const initialWorkingHtml = isToolTracesEnabled(chatId)
-    ? "⏳ <b>Working…</b>"
-    : "⏳ <i>Working…</i>";
+    ? "⏳ <b>Working...</b>"
+    : "<i>Thinking...</i>";
   const initialStatusHtml = [initialBadge, transcriptQuoteHtml, initialWorkingHtml]
     .filter(Boolean)
     .join("\n");
 
+  const shouldQuoteReply = Boolean(isGroup || routeOptions.replyToTurnId);
   let statusMsg = routeOptions.existingStatusMsg || null;
   if (statusMsg) {
     await tgEditHtmlSafe({
@@ -8054,7 +8519,7 @@ async function runPromptAndStream(
     statusMsg = await tgSendHtmlSafe({
       chat_id: chatId,
       ...(deliveryThreadId ? { message_thread_id: deliveryThreadId } : {}),
-      reply_to_message_id: userMessageId,
+      ...(shouldQuoteReply && userMessageId ? { reply_to_message_id: userMessageId } : {}),
       text: initialStatusHtml,
     });
   }
@@ -9133,22 +9598,61 @@ async function handleUpdate(update) {
       return;
     }
 
+    if (data === "open_web") {
+      await tgCall("answerCallbackQuery", {
+        callback_query_id: cq.id,
+        text: "Generating workspace link...",
+      }).catch(() => {});
+      await sendWebSignInCard({
+        chatId,
+        threadId,
+        userId,
+        isGroup: isGroupChat(cq.message?.chat),
+      });
+      return;
+    }
+
+    if (data === "show_help") {
+      await tgCall("answerCallbackQuery", {
+        callback_query_id: cq.id,
+        text: "Opening commands...",
+      }).catch(() => {});
+      const branding = await getLiveBranding();
+      const cqIsGroup = isGroupChat(cq.message?.chat);
+      const isOwner = state.allowedUserIds.includes(userId);
+      const isAdmin = isTelegramFleetAdmin(userId, cqFleetActor);
+      const helpPayload = buildHelpMessagePayload({
+        branding,
+        isOwner,
+        isAdmin,
+        isGroup: cqIsGroup,
+      });
+      await tgSendHtmlSafe({
+        chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        text: helpPayload.text,
+        reply_markup: helpPayload.reply_markup,
+      });
+      return;
+    }
+
     if (data === "open_ui") {
       if (!state.allowedUserIds.includes(userId)) {
         await tgCall("answerCallbackQuery", {
           callback_query_id: cq.id,
-          text: "⛔ Only the workspace owner can open the Web UI.",
+          text: "⛔ Only the workspace owner can open workspace links.",
           show_alert: true,
         });
         return;
       }
       await tgCall("answerCallbackQuery", { callback_query_id: cq.id, text: "Opening links..." });
+      const branding = await getLiveBranding();
       const neoUrl = getNeoPublicUrl();
       await tgSendHtmlSafe({
         chat_id: chatId,
         ...(threadId ? { message_thread_id: threadId } : {}),
-        text: `🌐 <b>OpenCode Web UI</b>` + (neoUrl ? ` &amp; Neo Browser` : ``),
-        reply_markup: buildUiKeyboard(chatId, userId),
+        text: `🌐 <b>${escapeHtml(branding.companyName)} Workspace</b>` + (neoUrl ? ` &amp; Browser` : ``),
+        reply_markup: buildUiKeyboard(chatId, userId, branding),
       });
       return;
     }
@@ -9298,6 +9802,8 @@ async function handleUpdate(update) {
   let isAllowedUser = state.allowedUserIds.includes(userId);
   let fleetActor = null;
   let turnTrust = { allowed: true, trustTier: "private" };
+  let groupSpeaker = null;
+  let groupScope = null;
   if (!isGroup) {
     if (
       state.allowedUserIds.length === 0 &&
@@ -9429,9 +9935,18 @@ async function handleUpdate(update) {
     const effectiveGroupMode = requireAllowedUserInGroup
       ? "owner_only"
       : currentGroupMode;
+    const isMultiActor = process.env.OMOS_FLEET_MULTI_ACTOR === "1";
+    if (userId) {
+      fleetActor = await resolveFleetActorForTelegramUser(userId);
+    }
+    const isFleetMember = Boolean(fleetActor && fleetActor.status === "active");
+    const isEffectiveOwner =
+      isAllowedUser || (isFleetMember && String(fleetActor.fleetRole || "").toLowerCase() === "owner");
     turnTrust = resolveGroupTurnTrust({
       isGroup: true,
-      isOwner: isAllowedUser,
+      isOwner: isEffectiveOwner,
+      isFleetMember,
+      multiActorMode: isMultiActor,
       groupAuthorized: isAllowedGroup && !requireAllowedUserInGroup,
       groupTrustMode: effectiveGroupMode,
     });
@@ -9442,12 +9957,23 @@ async function handleUpdate(update) {
     const isFleetOrBrandCmd =
       (!imageAttachmentMeta && !audioAttachmentMeta && /^\/(?:fleet|brand)(?:\s|$)/i.test(text)) ||
       (Boolean(imageAttachmentMeta) && /^\/(?:brand\s+logo|fleet\s+brand\s+logo)(?:\s|$)/i.test(text));
+    const isAdminConsoleCmd =
+      !imageAttachmentMeta && !audioAttachmentMeta && /^\/admin(?:\s|$)/i.test(text);
     if (isFleetOrBrandCmd) {
       await tgSendHtmlSafe({
         chat_id: chatId,
         ...(threadId ? { message_thread_id: threadId } : {}),
         reply_to_message_id: msg.message_id,
         text: `Admin fleet and branding commands only work in a direct message with the bot.`,
+      });
+      return;
+    }
+    if (isAdminConsoleCmd) {
+      await tgSendHtmlSafe({
+        chat_id: chatId,
+        ...(threadId ? { message_thread_id: threadId } : {}),
+        reply_to_message_id: msg.message_id,
+        text: `⛔ Only the workspace owner can access <code>/admin</code>, and only in a direct message.`,
       });
       return;
     }
@@ -9462,6 +9988,15 @@ async function handleUpdate(update) {
       });
       return;
     }
+    groupSpeaker = buildGroupSpeakerPayload({
+      fleetActor,
+      isOwner: isEffectiveOwner,
+      sender,
+      userId,
+      trustTier: turnTrust.trustTier,
+    });
+    const chatTitle = typeof msg.chat?.title === "string" ? msg.chat.title.trim() : "";
+    groupScope = chatTitle ? `${chatTitle} (${chatId})` : `group:${chatId}`;
   }
 
   if (!text && !imageAttachmentMeta && !audioAttachmentMeta) return;
@@ -9598,7 +10133,7 @@ async function handleUpdate(update) {
       text
     ) &&
     !(/^\/admin(?:\s|$)/i.test(text) && isTelegramFleetAdmin(userId, fleetActor)) &&
-    !(/^\/web(?:\s|$)/i.test(text) && Boolean(fleetActor && fleetActor.status === "active"))
+    !(/^\/(?:web|browser)(?:\s|$)/i.test(text) && Boolean(fleetActor && fleetActor.status === "active"))
   ) {
     await tgSendHtmlSafe({
       chat_id: chatId,
@@ -10026,99 +10561,33 @@ async function handleUpdate(update) {
     }
   }
 
-  if (!imageAttachmentMeta && !audioAttachmentMeta && (text === "/start" || text === "/help")) {
-    const [active, branding] = await Promise.all([
-      ensureActiveSession(chatId, threadId),
-      getLiveBranding(),
-    ]);
-    const prefs = getChatPrefs(chatId);
-    const isOwner = state.allowedUserIds.includes(userId);
-    const isAdmin = isTelegramFleetAdmin(userId, fleetActor);
-    const inline_keyboard = [
-      [
-        { text: "🌿 Branches", callback_data: "show_branches" },
-        { text: "📂 Sessions", callback_data: "show_sessions" },
-      ],
-      isOwner
-        ? [
-            { text: "➕ New Session", callback_data: "new_session" },
-            { text: "🌐 Open Web UI", callback_data: "open_ui" },
-          ]
-        : [{ text: "➕ New Session", callback_data: "new_session" }],
-    ];
-    const repoThreadId = isForum && threadId === 1 ? undefined : threadId;
-    const displayRepoId = fleetActor
-      ? `actor:${fleetActor.actorId}`
-      : dedicatedTopic
-        ? dedicatedTopic.repoId
-        : repoIdForScope(chatId, repoThreadId, chatType);
-    const brandTitle =
-      branding.assistantName &&
-      branding.assistantName.toLowerCase() !== branding.companyName.toLowerCase()
-        ? `${branding.companyName} · ${branding.assistantName}`
-        : branding.companyName;
-    const greetingBlock = branding.channelGreeting
-      ? `\n${escapeHtml(branding.channelGreeting)}\n`
-      : "\n";
-    const adminSection = isAdmin
-      ? `\n\n<b>Admin Fleet &amp; Branding Commands:</b>\n` +
-        `/admin - Open Fleet Admin Console (8h isolated session)\n` +
-        `/fleet status - Fleet health and active worker summary\n` +
-        `/fleet people - List workspace members and roles\n` +
-        `/fleet mint - Provision a new team member workspace\n` +
-        `/fleet invite - Generate a single-use onboarding invite link\n` +
-        `/fleet offboard - Revoke member access immediately\n` +
-        `/fleet cap - Configure daily or monthly spend cap\n` +
-        `/fleet spend - View live fleet spend breakdown\n` +
-        `/fleet wake - Wake a sleeping worker\n` +
-        `/fleet sleep - Put an idle worker to sleep\n` +
-        `/fleet approvals - Review pending fleet approvals\n` +
-        `/brand - View current company branding\n` +
-        `/brand set &lt;field&gt; &lt;value&gt; - Update branding live\n` +
-        `/brand logo - Send a photo with caption /brand logo to update logo`
-      : "";
-    const ownerSection = isOwner
-      ? `\n\n<b>Owner Controls:</b>\n` +
-        `/traces [on|off] - Toggle raw tool traces\n` +
-        `/allowgroup · /disallowgroup - Authorize this group\n` +
-        `/trustmode [owner_only|shared|guest] - Group trust tier\n` +
-        `/allowuser &lt;userId&gt; [guest|shared] - Approve DM user\n` +
-        `/revokeuser &lt;userId&gt; - Revoke DM user access\n` +
-        `/users - List owners &amp; approved DM users\n` +
-        `/vault [add site] - Manage zero-exposure login handles &amp; cards\n` +
-        `/phone [install &lt;https-url&gt; [name]] - Live Android screen &amp; app approvals\n` +
-        `/web - Open Web UI with 1-tap owner login\n` +
-        `/ui · /neo - Web UI &amp; Neo links\n` +
-        `/lock - Revoke all open Neo, Web UI &amp; Fleet Admin sessions`
-      : "";
+  if (!imageAttachmentMeta && !audioAttachmentMeta && text === "/start") {
+    const branding = await getLiveBranding();
+    const startPayload = buildStartMessagePayload(branding);
     await tgSendHtmlSafe({
       chat_id: chatId,
       ...(threadId ? { message_thread_id: threadId } : {}),
-      text:
-        `🤖 <b>${escapeHtml(brandTitle)}</b>${greetingBlock}\n` +
-        `• <b>Repo:</b> <code>${escapeHtml(displayRepoId)}</code>\n` +
-        `• <b>Mode:</b> <code>${escapeHtml(prefs.mode)}</code> · <b>Thinking:</b> <code>${prefs.thinking ? "on" : "off"}</code> · <b>Traces:</b> <code>${isToolTracesEnabled(chatId) ? "on" : "off"}</code>\n\n` +
-        `<b>Commands:</b>\n` +
-        `/web - Open your workspace in the browser with a 1-tap sign-in link\n` +
-        `/pair &lt;code&gt; - Pair this Telegram account to your workspace\n` +
-        `/branches - List active and recent stream branches\n` +
-        `/checkin &lt;when&gt; &lt;what&gt; - Schedule a proactive "Get Back to Me" check-in\n` +
-        `/followups - List upcoming Scheduled &amp; Auto Check-Ins\n` +
-        `/quiet [HH:MM-HH:MM|off] - Configure personal quiet hours\n` +
-        `/sessions - Switch or create sessions\n` +
-        `/new [prompt] - Start a fresh stream or session\n` +
-        `/model - Switch model\n` +
-        `/agent - Switch agent (build/plan)\n` +
-        `/thinking - Toggle reasoning blocks\n` +
-        `/mode [cli|clean|verbose] - Output style\n` +
-        `/status - Session status, tokens &amp; cost\n` +
-        `/diff - Show changed files\n` +
-        `/compact - Compact session context\n` +
-        `/stop - Interrupt running turn\n` +
-        `/proposals - Review pending cross-tier proposals` +
-        adminSection +
-        ownerSection,
-      reply_markup: { inline_keyboard },
+      text: startPayload.text,
+      reply_markup: startPayload.reply_markup,
+    });
+    return;
+  }
+
+  if (!imageAttachmentMeta && !audioAttachmentMeta && text === "/help") {
+    const branding = await getLiveBranding();
+    const isOwner = state.allowedUserIds.includes(userId);
+    const isAdmin = isTelegramFleetAdmin(userId, fleetActor);
+    const helpPayload = buildHelpMessagePayload({
+      branding,
+      isOwner,
+      isAdmin,
+      isGroup,
+    });
+    await tgSendHtmlSafe({
+      chat_id: chatId,
+      ...(threadId ? { message_thread_id: threadId } : {}),
+      text: helpPayload.text,
+      reply_markup: helpPayload.reply_markup,
     });
     return;
   }
@@ -10201,138 +10670,13 @@ async function handleUpdate(update) {
   }
 
   if (!imageAttachmentMeta && !audioAttachmentMeta && (text === "/web" || text.startsWith("/web "))) {
-    const isOwner = state.allowedUserIds.includes(userId);
-    const pairedOwnerActor =
-      isOwner && !isGroup && process.env.OMOS_FLEET_MULTI_ACTOR === "1"
-        ? await resolveFleetActorForTelegramUser(userId, { forceRefresh: true })
-        : null;
-    if (isOwner && !(pairedOwnerActor && pairedOwnerActor.status === "active")) {
-      const signedUrl = getWebSignedUrl(userId);
-      if (!signedUrl) {
-        await tgSendHtmlSafe({
-          chat_id: chatId,
-          ...(threadId ? { message_thread_id: threadId } : {}),
-          text: `⚠️ <code>PUBLIC_HOST</code> is not configured.`,
-        });
-        return;
-      }
-      await tgSendHtmlSafe({
-        chat_id: chatId,
-        ...(threadId ? { message_thread_id: threadId } : {}),
-        text:
-          `🌐 <b>omos Web UI</b>\n` +
-          `Owner-only single-use 5-minute login link (use /lock anytime to revoke active sessions):`,
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: "🌐 Open omos Web UI", url: signedUrl }],
-          ],
-        },
-      });
-      return;
-    }
-
-    if (isGroup) {
-      await tgSendHtmlSafe({
-        chat_id: chatId,
-        ...(threadId ? { message_thread_id: threadId } : {}),
-        reply_to_message_id: msg.message_id,
-        text: `⛔ Only the workspace owner can access <code>/web</code> in group chats. Send <code>/web</code> in a direct message for your personal sign-in link.`,
-      });
-      return;
-    }
-
-    // Paired active fleet employee (or paired fleet owner) self-serve re-login (single-use 15m invite link)
-    const activeActor =
-      pairedOwnerActor && pairedOwnerActor.status === "active"
-        ? pairedOwnerActor
-        : await resolveFleetActorForTelegramUser(userId, {
-            forceRefresh: true,
-          });
-    if (!activeActor || activeActor.status !== "active") {
-      await tgSendHtmlSafe({
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text:
-          `⛔ Your Telegram account is not paired to an active workspace account.\n\n` +
-          `Ask your workspace admin for an invite link, or pair your account in <b>Settings -&gt; Channels</b>.`,
-      });
-      return;
-    }
-
-    const publicHost = (process.env.PUBLIC_HOST || "").trim();
-    const publicOrigin = publicHost
-      ? /^https?:\/\//i.test(publicHost)
-        ? publicHost.replace(/\/+$/, "")
-        : `https://${publicHost}`
-      : "";
-    if (!publicOrigin) {
-      await tgSendHtmlSafe({
-        chat_id: chatId,
-        text: `⚠️ <code>PUBLIC_HOST</code> is not configured.`,
-      });
-      return;
-    }
-
-    try {
-      const { baseUrl, headers } = getGatewayConnection();
-      const targetUrl = new URL(
-        `/api/host/actors/${encodeURIComponent(activeActor.actorId)}/invite`,
-        baseUrl.endsWith("/") ? baseUrl : baseUrl + "/",
-      );
-      const res = await fetch(targetUrl, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          ttlSeconds: 900,
-          ttlMinutes: 15,
-          publicOrigin,
-        }),
-      });
-      const rawBody = await res.text();
-      let json = null;
-      try {
-        json = rawBody ? JSON.parse(rawBody) : null;
-      } catch {
-        json = null;
-      }
-      if (!res.ok || !json?.token) {
-        const errMsg =
-          (typeof json?.error === "string" && json.error.trim()) ||
-          `HTTP ${res.status}`;
-        await tgSendHtmlSafe({
-          chat_id: chatId,
-          reply_to_message_id: msg.message_id,
-          text: `⚠️ Could not generate your workspace sign-in link right now: <code>${escapeHtml(scrubErrorText(errMsg))}</code>`,
-        });
-        return;
-      }
-      const signInUrl =
-        typeof json.inviteUrl === "string" && /^https?:\/\//i.test(json.inviteUrl)
-          ? json.inviteUrl
-          : `${publicOrigin}/auth/invite?token=${encodeURIComponent(json.token)}`;
-      const branding = await getLiveBranding();
-      const companyTitle = branding.companyName || "OmniSeed";
-      const displayActorName = String(
-        activeActor.name || activeActor.actorId,
-      ).trim();
-      await tgSendHtmlSafe({
-        chat_id: chatId,
-        text:
-          `🌐 <b>${escapeHtml(companyTitle)} Workspace</b>\n` +
-          `Personal 1-tap sign-in link for <b>${escapeHtml(displayActorName)}</b> (single-use, expires in 15 minutes):`,
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: `🌐 Open ${companyTitle} Workspace`, url: signInUrl }],
-          ],
-        },
-      });
-    } catch (err) {
-      await tgSendHtmlSafe({
-        chat_id: chatId,
-        reply_to_message_id: msg.message_id,
-        text: `⚠️ Could not generate your workspace sign-in link right now: <code>${escapeHtml(scrubErrorText(err?.message || err))}</code>`,
-      });
-    }
+    await sendWebSignInCard({
+      chatId,
+      threadId,
+      userId,
+      replyToMessageId: msg.message_id,
+      isGroup,
+    });
     return;
   }
 
@@ -10870,12 +11214,13 @@ async function handleUpdate(update) {
       });
       return;
     }
+    const branding = await getLiveBranding();
     const neoUrl = getNeoPublicUrl();
     await tgSendHtmlSafe({
       chat_id: chatId,
       ...(threadId ? { message_thread_id: threadId } : {}),
-      text: `🌐 <b>OpenCode Web UI</b>` + (neoUrl ? ` &amp; Neo Browser` : ``),
-      reply_markup: buildUiKeyboard(chatId, userId),
+      text: `🌐 <b>${escapeHtml(branding.companyName)} Workspace</b>` + (neoUrl ? ` &amp; Browser` : ``),
+      reply_markup: buildUiKeyboard(chatId, userId, branding),
     });
     return;
   }
@@ -10894,27 +11239,48 @@ async function handleUpdate(update) {
     await tgSendHtmlSafe({
       chat_id: chatId,
       ...(threadId ? { message_thread_id: threadId } : {}),
-      text: `🔒 Locked BrowserOS Neo and revoked all active Web &amp; Fleet Admin browser sessions. Send /web, /admin, or /neo when you need a new link.`,
+      text: `🔒 Locked your private browser and revoked all active workspace &amp; admin sessions. Send /web, /admin, or /browser when you need a new link.`,
     });
     return;
   }
 
   if (!imageAttachmentMeta && !audioAttachmentMeta && /^\/(?:neo|browser)(?:\s|$)/i.test(text)) {
-    if (!state.allowedUserIds.includes(userId)) {
+    const isOwner = state.allowedUserIds.includes(userId);
+    const activeEmployee =
+      !isGroup && fleetActor && fleetActor.status === "active" ? fleetActor : null;
+    if (!isOwner && !activeEmployee) {
       await tgSendHtmlSafe({
         chat_id: chatId,
         ...(threadId ? { message_thread_id: threadId } : {}),
         reply_to_message_id: msg.message_id,
-        text: `⛔ Owner-only command.`,
+        text: `⛔ Send <code>/browser</code> in a direct message with your paired workspace account.`,
       });
       return;
+    }
+    const branding = await getLiveBranding();
+    const companyTitle = branding.companyName || "Workspace";
+    if (!isGroup && (activeEmployee || getPublicBrowserUrl())) {
+      const browserUrl = getPublicBrowserUrl();
+      if (browserUrl && (activeEmployee || !getNeoPublicUrl())) {
+        await tgSendHtmlSafe({
+          chat_id: chatId,
+          ...(threadId ? { message_thread_id: threadId } : {}),
+          text:
+            `🌐 <b>${escapeHtml(companyTitle)} Private Browser</b>\n` +
+            `Open your dedicated private browser:`,
+          reply_markup: {
+            inline_keyboard: [[{ text: "🌐 Open Browser", url: browserUrl }]],
+          },
+        });
+        return;
+      }
     }
     const neoKb = buildNeoKeyboard(chatId, userId);
     if (!neoKb) {
       await tgSendHtmlSafe({
         chat_id: chatId,
         ...(threadId ? { message_thread_id: threadId } : {}),
-        text: `⚠️ <code>NEO_PUBLIC_URL</code> is not configured.`,
+        text: `⚠️ Private browser link is not configured yet.`,
       });
       return;
     }
@@ -10922,7 +11288,7 @@ async function handleUpdate(update) {
       chat_id: chatId,
       ...(threadId ? { message_thread_id: threadId } : {}),
       text:
-        `🌐 <b>BrowserOS Neo</b>\n` +
+        `🌐 <b>${escapeHtml(companyTitle)} Private Browser</b>\n` +
         `Single-use 5-minute link (use /lock anytime to revoke active sessions):`,
       reply_markup: neoKb,
     });
@@ -10930,11 +11296,15 @@ async function handleUpdate(update) {
   }
 
   const repoThreadId = isForum && threadId === 1 ? undefined : threadId;
-  const repoId = fleetActor
-    ? `actor:${fleetActor.actorId}`
-    : dedicatedTopic
+  const repoId = isGroup
+    ? dedicatedTopic
       ? dedicatedTopic.repoId
-      : repoIdForScope(chatId, repoThreadId, chatType);
+      : repoIdForScope(chatId, repoThreadId, chatType)
+    : fleetActor
+      ? `actor:${fleetActor.actorId}`
+      : dedicatedTopic
+        ? dedicatedTopic.repoId
+        : repoIdForScope(chatId, repoThreadId, chatType);
   const explicitBranch = dedicatedTopic
     ? dedicatedTopic.branch
     : replyTurnMeta?.branch || null;
@@ -10950,13 +11320,15 @@ async function handleUpdate(update) {
     files,
     {
       repoId,
-      ...(fleetActor ? { actorId: fleetActor.actorId } : {}),
+      ...(!isGroup && fleetActor ? { actorId: fleetActor.actorId } : {}),
       replyToTurnId: replyTurnMeta?.turnId || null,
       branch: explicitBranch,
       sender,
       chatType,
       trustTier: turnTrust.trustTier,
       ...(turnTrust.untrustedMode ? { untrustedMode: turnTrust.untrustedMode } : {}),
+      ...(isGroup && groupSpeaker ? { groupSpeaker } : {}),
+      ...(isGroup && groupScope ? { groupScope } : {}),
       isForum,
       isDedicatedBranchTopic: Boolean(dedicatedTopic),
       ephemeralRun: true,
@@ -10981,42 +11353,12 @@ async function startPolling() {
 
   const me = await tgCall("getMe");
   setBotIdentity(me);
+  const startupBranding = await getLiveBranding().catch(() => null);
   await tgCall("setMyCommands", {
-    commands: [
-      { command: "pair", description: "Pair this Telegram account to your workspace" },
-      { command: "branches", description: "List active and recent stream branches" },
-      { command: "checkin", description: "Schedule a proactive check-in (/checkin 2h ...)" },
-      { command: "followups", description: "List upcoming Scheduled & Auto Check-Ins" },
-      { command: "quiet", description: "Set personal quiet hours (/quiet 22:00-07:30 | off)" },
-      { command: "proposals", description: "Review pending cross-tier proposals" },
-      { command: "trustmode", description: "Configure group trust tier (admin)" },
-      { command: "users", description: "List owners and approved DM users (owner)" },
-      { command: "allowuser", description: "Approve DM user as guest or shared (owner)" },
-      { command: "revokeuser", description: "Revoke approved DM user (owner)" },
-      { command: "sessions", description: "List and switch OpenCode sessions" },
-      { command: "new", description: "Start a new OpenCode session" },
-      { command: "model", description: "Switch model" },
-      { command: "agent", description: "Switch agent mode" },
-      { command: "thinking", description: "Toggle reasoning blocks" },
-      { command: "traces", description: "Toggle raw tool traces on/off (owner)" },
-      { command: "mode", description: "Cycle output mode (cli/clean/verbose)" },
-      { command: "status", description: "Show session status, tokens, cost" },
-      { command: "diff", description: "Show session file diffs" },
-      { command: "compact", description: "Compact current session context" },
-      { command: "stop", description: "Interrupt current running turn" },
-      { command: "ui", description: "Open OpenCode & Neo Web UIs" },
-      { command: "web", description: "Open omos Web UI with 1-tap owner login" },
-      { command: "admin", description: "Open Fleet Admin Console (8h isolated session)" },
-      { command: "fleet", description: "Manage fleet status, people, caps, and approvals (admin)" },
-      { command: "brand", description: "View or update live company branding and logo (admin)" },
-      { command: "neo", description: "Open BrowserOS Neo live view" },
-      { command: "vault", description: "Zero-exposure login vault & secure cards (owner)" },
-      { command: "phone", description: "Open live Android companion screen (owner)" },
-      { command: "lock", description: "Revoke all active Neo browser sessions" },
-    ],
+    commands: buildBotCommandsList(startupBranding),
   }).catch(() => {});
 
-  console.log(`OpenCode Telegram bot @${me.username} started (SSE + CLI mode)...`);
+  console.log(`Telegram bot @${me.username} started (gateway mode)...`);
   let offset = 0;
   while (true) {
     try {
@@ -11130,6 +11472,16 @@ if (require.main === module) {
     getWebSignedUrl,
     revokeAllNeoSessions,
     buildNeoKeyboard,
+    buildUiKeyboard,
+    buildOpenBrowserKeyboard,
+    didTurnUseBrowserTools,
+    sanitizeUserFacingReplyText,
+    describeHumanProgressStatus,
+    buildBotCommandsList,
+    buildStartMessagePayload,
+    buildHelpMessagePayload,
+    buildGroupSpeakerPayload,
+    isBranchHeadersEnabled,
     shouldAttachNeoButton,
     isGroupChat,
     shouldHandleGroupMessage,

@@ -474,10 +474,15 @@ export async function ensureActorNativeHome({
     });
 
     // Mirror any portable skills materialized in the host ~/.fx/skills/ and
-    // ~/.agents/skills/ trees so bundled skills resolve in scoped actor homes.
+    // ~/.agents/skills/ trees so bundled skills resolve in scoped actor homes
+    // both under ~/.fx/skills/ and relative to cwd (~/.fx/workspace/skills/).
     const hostSkillsDir = path.join(baseFxDir, "skills");
     if (fs.existsSync(hostSkillsDir)) {
       mirrorDirectoryFilesSync(hostSkillsDir, paths.skillsDir);
+      mirrorDirectoryFilesSync(
+        hostSkillsDir,
+        path.join(paths.workspaceDir, "skills"),
+      );
     }
     const hostAgentSkillsDir = path.join(paths.baseHomeDir, ".agents", "skills");
     if (fs.existsSync(hostAgentSkillsDir)) {
