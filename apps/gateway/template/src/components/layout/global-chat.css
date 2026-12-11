@@ -120,15 +120,19 @@
 @media (max-width: 700px) {
   .global-chat-orb {
     right: 16px;
-    bottom: max(16px, env(safe-area-inset-bottom));
-    width: 56px;
-    height: 56px;
+    bottom: max(16px, env(safe-area-inset-bottom, 0px));
+    width: 52px;
+    height: 52px;
+  }
+  .global-chat-orb .eve-orb {
+    width: 40px;
+    height: 40px;
   }
   .global-chat-surface.is-popup {
     right: 12px;
-    bottom: 88px;
+    bottom: calc(78px + env(safe-area-inset-bottom, 0px));
     width: calc(100vw - 24px);
-    height: min(670px, calc(100dvh - 112px));
+    height: min(650px, calc(100dvh - 144px - env(safe-area-inset-top, 0px)));
   }
 }
 @media (prefers-reduced-motion: reduce) {

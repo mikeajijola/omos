@@ -51,6 +51,7 @@ import {
 } from "lucide-react";
 import type { SessionIdentity } from "@/lib/contracts";
 import { resolveBrandLogoSrc, useBranding } from "../../lib/ui/branding";
+import { setBrowserOverlayOpen } from "../../lib/ui/browser-surface-guard";
 const IdentityContext = createContext<SessionIdentity | null>(null);
 export const useSessionIdentity = () => useContext(IdentityContext);
 export function EveOrb({
@@ -259,6 +260,23 @@ function WorkspaceShell({ children }: { children: React.ReactNode }) {
   }
   const [open, setOpen] = useState(false);
   const [dark, setDark] = useState(false);
+  const popupChatOpen = Boolean(chatOpen && !fullChat);
+  useEffect(() => {
+    setBrowserOverlayOpen("mobile-nav", open);
+    return () => setBrowserOverlayOpen("mobile-nav", false);
+  }, [open]);
+  useEffect(() => {
+    setBrowserOverlayOpen("global-chat", popupChatOpen);
+    return () => setBrowserOverlayOpen("global-chat", false);
+  }, [popupChatOpen]);
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
   useEffect(() => {
     const saved = localStorage.getItem("omniseed-theme") === "dark";
     setDark(saved);
@@ -297,6 +315,11 @@ function WorkspaceShell({ children }: { children: React.ReactNode }) {
       label: record.label || labels[record.itemId],
       icon: icons[record.icon] || FileCheck2,
     }));
+  const brandTitle =
+    brandSnapshot.branding.companyName &&
+    brandSnapshot.branding.companyName !== "OmniSeed"
+      ? brandSnapshot.branding.companyName
+      : shell?.brand || "OmniSeed";
   if (!shell || projectionError)
     return (
       <ProjectedElement
@@ -324,22 +347,48 @@ function WorkspaceShell({ children }: { children: React.ReactNode }) {
                   node="n5"
                   count={5}
                   element={
-                    <div>
-                      <ProjectedElement
-                        template="template.layout.app-shell"
-                        node="n6"
-                        count={1}
-                        element={
-                          <button onClick={() => setOpen(!open)}>
-                            <ProjectedElement
-                              template="template.layout.app-shell"
-                              node="n7"
-                              count={0}
-                              element={<Menu size={20} />}
-                            />
-                          </button>
-                        }
-                      />
+                    <div data-route={path}>
+                      <header className="mobile-topbar">
+                        <ProjectedElement
+                          template="template.layout.app-shell"
+                          node="n6"
+                          count={1}
+                          element={
+                            <button
+                              type="button"
+                              aria-expanded={open}
+                              onClick={() => setOpen(!open)}
+                            >
+                              <ProjectedElement
+                                template="template.layout.app-shell"
+                                node="n7"
+                                count={0}
+                                element={<Menu size={20} />}
+                              />
+                            </button>
+                          }
+                        />
+                        <Link
+                          href="/"
+                          className="mobile-topbar-brand"
+                          onClick={() => setOpen(false)}
+                        >
+                          <span className="mobile-topbar-logo">
+                            {brandLogoSrc ? (
+                              <img
+                                src={brandLogoSrc}
+                                alt={brandTitle}
+                                className="mobile-topbar-logo-img"
+                              />
+                            ) : (
+                              <Leaf size={16} />
+                            )}
+                          </span>
+                          <span className="mobile-topbar-title">
+                            {brandTitle}
+                          </span>
+                        </Link>
+                      </header>
                       {open && (
                         <ProjectedElement
                           template="template.layout.app-shell"
@@ -389,15 +438,7 @@ function WorkspaceShell({ children }: { children: React.ReactNode }) {
                                     template="template.layout.app-shell"
                                     node="n13"
                                     count={1}
-                                    element={
-                                      <span>
-                                        {brandSnapshot.branding.companyName &&
-                                        brandSnapshot.branding.companyName !==
-                                          "OmniSeed"
-                                          ? brandSnapshot.branding.companyName
-                                          : shell.brand}
-                                      </span>
-                                    }
+                                    element={<span>{brandTitle}</span>}
                                   />
                                 </Link>
                               }

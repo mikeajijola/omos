@@ -1,5 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { hostFetch, notify } from "../../bridge/client";
+import {
+  BROWSER_OVERLAY_EVENT,
+  isBrowserSurfaceObscured,
+} from "../../lib/ui/browser-surface-guard";
 
 type BrowserConnectionState =
   | "connecting"
@@ -7,6 +11,11 @@ type BrowserConnectionState =
   | "recovering"
   | "offline"
   | "error";
+
+type FramebufferSize = {
+  width: number;
+  height: number;
+};
 
 function pillClassFor(status: BrowserConnectionState) {
   if (status === "connected") return "admin-console-pill is-active";
@@ -43,6 +52,7 @@ export function Browser() {
     "Connecting to BrowserOS neo…",
   );
   const [reconnecting, setReconnecting] = useState(false);
+  const [framebuffer, setFramebuffer] = useState<FramebufferSize | null>(null);
 
   const clearReconnectGuard = useCallback(() => {
     if (reconnectTimer.current !== null) {
@@ -98,6 +108,18 @@ export function Browser() {
         setStatusMessage(detail.message.trim());
       }
       if (
+        detail.framebuffer &&
+        typeof detail.framebuffer.width === "number" &&
+        typeof detail.framebuffer.height === "number" &&
+        detail.framebuffer.width > 0 &&
+        detail.framebuffer.height > 0
+      ) {
+        setFramebuffer({
+          width: detail.framebuffer.width,
+          height: detail.framebuffer.height,
+        });
+      }
+      if (
         nextStatus === "connected" ||
         nextStatus === "offline" ||
         nextStatus === "error"
@@ -129,9 +151,25 @@ export function Browser() {
     const element = surface.current;
     const container = stage.current;
     let pending = 0;
-    const position = () => {
+    let lastHidden = false;
+    const syncSurface = () => {
+      if (isBrowserSurfaceObscured(document)) {
+        cancelAnimationFrame(pending);
+        pending = 0;
+        if (!lastHidden) {
+          lastHidden = true;
+          notify("browser.surface", { visible: false });
+        }
+        return;
+      }
+      lastHidden = false;
       cancelAnimationFrame(pending);
       pending = requestAnimationFrame(() => {
+        if (isBrowserSurfaceObscured(document)) {
+          lastHidden = true;
+          notify("browser.surface", { visible: false });
+          return;
+        }
         const rect = element.getBoundingClientRect();
         notify("browser.surface", {
           visible: true,
@@ -162,17 +200,32 @@ export function Browser() {
         });
       });
     };
-    const observer = new ResizeObserver(position);
+    const observer = new ResizeObserver(syncSurface);
     observer.observe(element);
     observer.observe(container);
-    addEventListener("resize", position);
-    addEventListener("scroll", position, true);
-    position();
+    const mutationObserver =
+      typeof MutationObserver === "function"
+        ? new MutationObserver(syncSurface)
+        : null;
+    if (mutationObserver && document.body) {
+      mutationObserver.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class", "hidden", "open"],
+      });
+    }
+    window.addEventListener(BROWSER_OVERLAY_EVENT, syncSurface);
+    addEventListener("resize", syncSurface);
+    addEventListener("scroll", syncSurface, true);
+    syncSurface();
     return () => {
       observer.disconnect();
+      mutationObserver?.disconnect();
       cancelAnimationFrame(pending);
-      removeEventListener("resize", position);
-      removeEventListener("scroll", position, true);
+      window.removeEventListener(BROWSER_OVERLAY_EVENT, syncSurface);
+      removeEventListener("resize", syncSurface);
+      removeEventListener("scroll", syncSurface, true);
       notify("browser.surface", { visible: false });
     };
   }, []);
@@ -209,6 +262,11 @@ export function Browser() {
 
   const showErrorNotice =
     connectionState === "offline" || connectionState === "error";
+  const stageStyle = framebuffer
+    ? ({
+        "--browser-aspect": `${framebuffer.width} / ${framebuffer.height}`,
+      } as CSSProperties)
+    : undefined;
 
   return (
     <div
@@ -216,18 +274,10 @@ export function Browser() {
       data-ui-source="ui/src/components/native/browser.tsx"
     >
       <div className="admin-topline">YOUR WORKSPACE</div>
-      <header className="admin-heading">
-        <div>
-          <h1>Browser</h1>
-          <div
-            style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: "8px",
-              marginTop: "6px",
-              flexWrap: "wrap",
-            }}
-          >
+      <header className="admin-heading workspace-browser-header">
+        <div className="workspace-browser-heading-main">
+          <div className="workspace-browser-title-row">
+            <h1>Browser</h1>
             <span
               className={pillClassFor(connectionState)}
               role="status"
@@ -236,21 +286,14 @@ export function Browser() {
               <i aria-hidden="true" />
               {pillLabelFor(connectionState, reconnecting)}
             </span>
-            {statusMessage && connectionState !== "connected" && (
-              <span
-                style={{
-                  fontSize: "12px",
-                  color: "var(--muted-foreground)",
-                }}
-              >
-                {statusMessage}
-              </span>
-            )}
           </div>
+          {statusMessage && connectionState !== "connected" && (
+            <p className="workspace-browser-status-text">{statusMessage}</p>
+          )}
         </div>
         <button
           type="button"
-          className="admin-button"
+          className="workspace-button browser-reconnect-btn"
           disabled={reconnecting}
           aria-busy={reconnecting}
           onClick={() => void handleReconnect()}
@@ -284,13 +327,18 @@ export function Browser() {
           </button>
         </div>
       )}
-      <div ref={stage} className="workspace-browser-stage">
+      <div ref={stage} className="workspace-browser-stage" style={stageStyle}>
         <div
           ref={surface}
           className="workspace-browser-surface"
           aria-label="Workspace browser surface"
         />
       </div>
+      <p className="workspace-browser-mobile-note">
+        Your private workspace browser stays signed in across tasks. Tap inside
+        the viewport to interact or rotate to landscape for a wider desktop
+        view.
+      </p>
     </div>
   );
 }

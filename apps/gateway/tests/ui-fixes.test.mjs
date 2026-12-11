@@ -947,3 +947,147 @@ test("OnboardingBanner marks checklist steps done immediately (1/4 -> 2/4 -> 3/4
     globalThis.addEventListener = prevAddEventListener;
   }
 });
+
+test("WorkspaceBrowser hides parent browser.surface whenever mobile nav drawer, global chat popup, or a modal overlay opens and restores it on close", async () => {
+  const guard = await loadTs("src/lib/ui/browser-surface-guard.ts");
+  const prevWindow = globalThis.window;
+  const dispatched = [];
+  globalThis.window = {
+    dispatchEvent(event) {
+      dispatched.push({
+        type: event.type,
+        detail: event.detail || null,
+      });
+      return true;
+    },
+  };
+
+  try {
+    guard.resetBrowserOverlaySources();
+    assert.equal(guard.isBrowserSurfaceObscured(null), false);
+
+    // Opening mobile nav drawer marks the browser surface obscured and emits event.
+    guard.setBrowserOverlayOpen("mobile-nav", true);
+    assert.equal(guard.isBrowserSurfaceObscured(null), true);
+    assert.deepEqual(globalThis.window.__OMOS_ACTIVE_OVERLAYS__, ["mobile-nav"]);
+    assert.equal(dispatched.at(-1).type, guard.BROWSER_OVERLAY_EVENT);
+    assert.equal(dispatched.at(-1).detail.obscured, true);
+
+    // Opening global chat popup while nav is open keeps surface obscured even after nav closes.
+    guard.setBrowserOverlayOpen("global-chat", true);
+    guard.setBrowserOverlayOpen("mobile-nav", false);
+    assert.equal(guard.isBrowserSurfaceObscured(null), true);
+    assert.deepEqual(globalThis.window.__OMOS_ACTIVE_OVERLAYS__, ["global-chat"]);
+
+    // Closing global chat clears all overlays and restores visible state.
+    guard.setBrowserOverlayOpen("global-chat", false);
+    assert.equal(guard.isBrowserSurfaceObscured(null), false);
+    assert.deepEqual(globalThis.window.__OMOS_ACTIVE_OVERLAYS__, []);
+    assert.equal(dispatched.at(-1).detail.obscured, false);
+
+    // DOM fallback detects open sidebar/drawer/modal even without an explicit event.
+    const fakeDocWithOpenDrawer = {
+      querySelector(selector) {
+        return selector.includes(".sidebar.is-open") ? {} : null;
+      },
+    };
+    assert.equal(guard.isBrowserSurfaceObscured(fakeDocWithOpenDrawer), true);
+    const fakeDocClear = {
+      querySelector() {
+        return null;
+      },
+    };
+    assert.equal(guard.isBrowserSurfaceObscured(fakeDocClear), false);
+  } finally {
+    guard.resetBrowserOverlaySources();
+    globalThis.window = prevWindow;
+  }
+
+  // Verify AppShell wires mobile-nav and global-chat overlays and Browser hides/restores browser.surface.
+  const [appShellSource, browserSource, hostSource] = await Promise.all([
+    fs.readFile(
+      path.join(root, "template/src/components/layout/app-shell.tsx"),
+      "utf8",
+    ),
+    fs.readFile(
+      path.join(root, "template/src/components/native/browser.tsx"),
+      "utf8",
+    ),
+    fs.readFile(path.join(root, "src/browser-host.js"), "utf8"),
+  ]);
+
+  assert.match(appShellSource, /setBrowserOverlayOpen\("mobile-nav",\s*open\)/);
+  assert.match(
+    appShellSource,
+    /setBrowserOverlayOpen\("global-chat",\s*popupChatOpen\)/,
+  );
+  assert.match(browserSource, /isBrowserSurfaceObscured\(document\)/);
+  assert.match(browserSource, /notify\("browser\.surface",\s*\{\s*visible:\s*false\s*\}\)/);
+  assert.match(browserSource, /notify\("browser\.surface",\s*\{\s*visible:\s*true,/);
+  assert.match(browserSource, /BROWSER_OVERLAY_EVENT/);
+  assert.match(hostSource, /browserSurface\.frame\.style\.pointerEvents = "none"/);
+  assert.match(hostSource, /owner\.browserHidden = true/);
+  assert.match(hostSource, /if \(current\) current\.frame\.style\.clipPath = ""/);
+});
+
+test("Mobile layout uses dedicated mobile topbar with zero floating-hamburger overlap, clean flex sizing, and viewport-fit=cover", async () => {
+  const [
+    globalsCss,
+    nativeCss,
+    adminCss,
+    calendarCss,
+    appShellSource,
+    browserSource,
+    hostDocSource,
+    browserHostSource,
+  ] = await Promise.all([
+    fs.readFile(path.join(root, "template/src/app/globals.css"), "utf8"),
+    fs.readFile(
+      path.join(root, "template/src/components/native/native.css"),
+      "utf8",
+    ),
+    fs.readFile(
+      path.join(root, "template/src/components/admin/admin.css"),
+      "utf8",
+    ),
+    fs.readFile(
+      path.join(root, "template/src/components/native/calendar.css"),
+      "utf8",
+    ),
+    fs.readFile(
+      path.join(root, "template/src/components/layout/app-shell.tsx"),
+      "utf8",
+    ),
+    fs.readFile(
+      path.join(root, "template/src/components/native/browser.tsx"),
+      "utf8",
+    ),
+    fs.readFile(path.join(root, "src/host-document.mjs"), "utf8"),
+    fs.readFile(path.join(root, "src/browser-host.js"), "utf8"),
+  ]);
+
+  // Dedicated mobile topbar renders inside AppShell slot 0 with brand + menu trigger.
+  assert.match(appShellSource, /<header className="mobile-topbar">/);
+  assert.match(globalsCss, /\.mobile-topbar\s*\{[\s\S]*?display:\s*flex;/);
+  // Mobile hamburger trigger is static inside .mobile-topbar (not fixed overlapping page headers).
+  assert.match(
+    globalsCss,
+    /@media \(max-width: 700px\)[\s\S]*?\.mobile-menu\s*\{[\s\S]*?position:\s*static;/,
+  );
+  // Mobile Browser header uses styled button and aspect-fitted stage without dead space.
+  assert.doesNotMatch(browserSource, /className="admin-button"/);
+  assert.match(browserSource, /className="workspace-button browser-reconnect-btn"/);
+  assert.match(nativeCss, /\.workspace-browser-stage\s*\{[\s\S]*?aspect-ratio:\s*var\(--browser-aspect/);
+  // Mobile calendar & documents avoid flex-basis:240px vertical column stretch.
+  assert.match(
+    adminCss,
+    /\.personal-docs-search\s*\{[\s\S]*?flex:\s*0 0 auto;/,
+  );
+  assert.match(
+    calendarCss,
+    /\.calendar-page \.admin-heading > div\s*\{[\s\S]*?flex:\s*0 0 auto;/,
+  );
+  // Safe-area support for Telegram Mini App / notched mobile WebViews.
+  assert.match(hostDocSource, /viewport-fit=cover/);
+  assert.match(browserHostSource, /viewport-fit=cover/);
+});

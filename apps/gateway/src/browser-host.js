@@ -329,7 +329,7 @@ async function load() {
       location.origin && location.origin !== "null" ? " " + location.origin : "";
     const csp = `default-src 'none'; script-src 'nonce-${nonce}' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; font-src data:; img-src data: blob: https:${originImgSrc}; connect-src data: blob:; frame-src blob:; worker-src 'none'; base-uri 'none'; form-action 'none'`;
     frame.srcdoc =
-      '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="' +
+      '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta http-equiv="Content-Security-Policy" content="' +
       csp +
       '"><style id="omos-brand-vars">' +
       brandVarsCss +
@@ -370,8 +370,11 @@ let uiActivity = { type: "ui.activity", targets: [] };
 const connections = new Map();
 let browserSurface = null;
 function closeBrowserSurface() {
-  // Keep the transport alive when changing routes; returning reuses it.
-  if (browserSurface) browserSurface.frame.style.display = "none";
+  // Keep the transport alive when changing routes or opening overlays; returning reuses it.
+  if (browserSurface) {
+    browserSurface.frame.style.display = "none";
+    browserSurface.frame.style.pointerEvents = "none";
+  }
   if (current) current.frame.style.clipPath = "";
 }
 function validRect(rect) {
@@ -418,16 +421,18 @@ function updateBrowserLayers() {
     .join("");
   current.frame.style.zIndex = "2";
   current.frame.style.clipPath = `path(nonzero, "${outer}${hole}${overlays}")`;
-  frame.style.cssText = `position:fixed;z-index:1;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px;border:0;border-radius:12px;display:block`;
+  frame.style.cssText = `position:fixed;z-index:1;left:${rect.x}px;top:${rect.y}px;width:${rect.width}px;height:${rect.height}px;border:0;border-radius:12px;display:block;pointer-events:auto`;
 }
 function projectBrowser(owner, data) {
   if (data?.visible === false) {
     owner.browserRect = null;
+    owner.browserHidden = true;
     if (owner === current) closeBrowserSurface();
     return;
   }
   if (!validRect(data?.rect) || data.rect.width < 100 || data.rect.height < 100)
     return;
+  owner.browserHidden = false;
   owner.browserRect = data.rect;
   if (Array.isArray(data.overlays)) owner.browserOverlays = data.overlays;
   if (owner !== current) return;
@@ -793,8 +798,14 @@ addEventListener("message", (event) => {
     owner.frame.style.cssText = "position:absolute;inset:0;z-index:2";
     if (browserSurface) {
       browserSurface.owner = owner;
-      if (owner.browserRect) projectBrowser(owner, { rect: owner.browserRect });
-      else if (route === "/browser" && previous?.browserRect) {
+      if (owner.browserHidden) closeBrowserSurface();
+      else if (owner.browserRect)
+        projectBrowser(owner, { rect: owner.browserRect });
+      else if (
+        route === "/browser" &&
+        previous?.browserRect &&
+        !previous.browserHidden
+      ) {
         owner.browserRect = previous.browserRect;
         owner.browserOverlays = previous.browserOverlays;
         updateBrowserLayers();

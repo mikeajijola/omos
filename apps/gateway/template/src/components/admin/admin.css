@@ -1062,10 +1062,14 @@
 }
 @media (max-width: 700px) {
   .admin-page {
-    padding: 23px 18px 90px;
+    padding: 20px 16px calc(104px + env(safe-area-inset-bottom, 0px));
   }
   .admin-heading {
-    margin: 25px 0;
+    margin: 14px 0 20px;
+  }
+  .admin-heading > div {
+    flex: 0 0 auto;
+    width: 100%;
   }
   .admin-heading h1 {
     font-size: 26px;
@@ -1073,11 +1077,14 @@
   .admin-heading p {
     font-size: 12px;
     line-height: 1.6;
-    max-width: 270px;
+    max-width: none;
   }
   .admin-tabs {
-    gap: 20px;
+    gap: 18px;
     margin-bottom: 22px;
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
   }
   .admin-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1126,20 +1133,29 @@
     max-width: none;
   }
   .work-list-item {
-    padding: 17px;
+    padding: 16px;
     gap: 12px;
     flex-wrap: wrap;
+    align-items: flex-start;
   }
   .work-list-item > div {
-    width: calc(100% - 70px);
-    flex: 1;
+    flex: 1 1 calc(100% - 58px);
+    min-width: 0;
+  }
+  .work-list-item .admin-tag {
+    margin-left: 54px;
+  }
+  .work-list-item > svg {
+    margin-left: auto;
+    align-self: center;
   }
   .work-list-item p {
-    font-size: 11px;
+    font-size: 12px;
     line-height: 1.6;
   }
   .work-tabs {
-    gap: 0;
+    gap: 4px;
+    flex-wrap: wrap;
   }
   .work-tabs button {
     font-size: 11px;
@@ -2353,6 +2369,8 @@
     align-items: stretch;
   }
   .personal-docs-search {
+    flex: 0 0 auto;
+    width: 100%;
     max-width: none;
   }
   .personal-docs-toolbar-actions {

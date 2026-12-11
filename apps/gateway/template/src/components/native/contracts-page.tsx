@@ -454,15 +454,15 @@ export function ContractsPage({
         <div className="contracts-section-header">
           <div className="contracts-section-title-group">
             <h2 id="company-contracts-heading">Company Contracts</h2>
-            <span className="contracts-pill contracts-pill-canonical">
-              <ShieldCheck size={12} aria-hidden="true" />
-              Canonical Company Truth
-            </span>
             <span
               className="contracts-count-badge"
               aria-label={`${filteredCompanyContracts.length} company contracts`}
             >
               {filteredCompanyContracts.length}
+            </span>
+            <span className="contracts-pill contracts-pill-canonical">
+              <ShieldCheck size={12} aria-hidden="true" />
+              Canonical Company Truth
             </span>
           </div>
         </div>
@@ -548,15 +548,15 @@ export function ContractsPage({
         <div className="contracts-section-header">
           <div className="contracts-section-title-group">
             <h2 id="local-drafts-heading">My Local Drafts</h2>
-            <span className="contracts-pill contracts-pill-private">
-              <Lock size={11} aria-hidden="true" />
-              Private to you · Local-First
-            </span>
             <span
               className="contracts-count-badge"
               aria-label={`${filteredLocalDrafts.length} local drafts`}
             >
               {filteredLocalDrafts.length}
+            </span>
+            <span className="contracts-pill contracts-pill-private">
+              <Lock size={11} aria-hidden="true" />
+              Private to you · Local-First
             </span>
           </div>
         </div>

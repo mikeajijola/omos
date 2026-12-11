@@ -1430,9 +1430,43 @@ tbody tr:last-child td {
   color: var(--text-muted);
   font-size: 11px;
 }
+.mobile-topbar,
 .mobile-menu,
 .mobile-only {
   display: none;
+}
+.mobile-topbar-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--foreground);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+.mobile-topbar-logo {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--brand-accent, #1e4d3a);
+  color: var(--brand-accent-fg, #ffffff);
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+.mobile-topbar-logo-img {
+  width: 26px;
+  height: 26px;
+  object-fit: cover;
+  border-radius: 7px;
+  display: block;
+}
+.mobile-topbar-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .nav-scrim {
   display: none;
@@ -1546,9 +1580,27 @@ tbody tr:last-child td {
   }
 }
 @media (max-width: 700px) {
+  .app-shell {
+    flex-direction: column;
+  }
+  .mobile-topbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+    min-height: calc(52px + env(safe-area-inset-top, 0px));
+    padding: env(safe-area-inset-top, 0px) 14px 0 10px;
+    background: var(--surface, #fff);
+    border-bottom: 1px solid var(--border);
+    position: relative;
+    z-index: 34;
+  }
   .sidebar {
     transform: translateX(-100%);
-    width: 250px;
+    width: 256px;
+    max-width: 82vw;
+    padding-top: max(24px, env(safe-area-inset-top, 0px));
+    padding-bottom: env(safe-area-inset-bottom, 0px);
     transition: transform 0.2s;
   }
   .sidebar.is-open {
@@ -1563,13 +1615,24 @@ tbody tr:last-child td {
   }
   .app-main {
     margin-left: 0;
+    flex: 1 1 0;
+    min-height: 0;
+    height: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+  .chat-layout,
+  .conversation-pane {
+    height: 100%;
+    min-height: 0;
   }
   .mobile-menu {
-    display: flex;
-    position: fixed;
-    top: 16px;
-    left: 12px;
-    z-index: 34;
+    display: inline-flex;
+    position: static;
+    width: 36px;
+    height: 36px;
+    border-radius: 8px;
+    flex-shrink: 0;
+    color: var(--foreground);
   }
 
   .online-label {
@@ -1637,7 +1700,10 @@ tbody tr:last-child td {
     width: 12px;
   }
   .composer-region {
-    padding: 0 13px 12px;
+    padding: 0 13px max(12px, env(safe-area-inset-bottom, 0px));
+  }
+  .composer-model {
+    max-width: min(210px, 54vw);
   }
   .composer textarea {
     font-size: 12px;
