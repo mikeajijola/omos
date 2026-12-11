@@ -16,6 +16,9 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === "--token") token = args[++i];
   else throw Error("Unknown launcher option: " + args[i]);
 }
+if (!process.env.OMOS_GATEWAY_PORT) {
+  process.env.OMOS_GATEWAY_PORT = String(port);
+}
 const application = await createApplication({
   binary,
   project,

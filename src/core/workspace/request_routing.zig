@@ -188,8 +188,17 @@ pub fn resolutionContext(
 /// remaining `.unresolved` route falls back to `.work` using deliverable
 /// classification when available so actionable requests retain full tools.
 pub fn finalizeDecision(decision: *Decision, prompt: []const u8) bool {
-    if (decision.route == .unresolved) {
-        if (@import("realisation_selection.zig").classifyDeliverable(prompt)) |cap| {
+    const selection = @import("realisation_selection.zig");
+    if (decision.route == .retrieval and selection.hasBrowserTaskSignal(prompt)) {
+        if (selection.classifyDeliverable(prompt)) |cap| {
+            decision.capability = cap;
+        }
+        decision.route = .work;
+        if (decision.resolution == null) {
+            decision.reason = "browser_signal_override_work";
+        }
+    } else if (decision.route == .unresolved) {
+        if (selection.classifyDeliverable(prompt)) |cap| {
             decision.capability = cap;
         }
         decision.route = .work;
@@ -412,4 +421,9 @@ test "finalizeDecision keeps conversation and retrieval read-only and promotes u
     try std.testing.expect(!finalizeDecision(&unresolved_followup, "Yeah but i'm talking about grant applications"));
     try std.testing.expectEqual(Route.work, unresolved_followup.route);
     try std.testing.expectEqual(request_plan.Capability.general_task, unresolved_followup.capability.?);
+
+    var retrieval_browser: Decision = .{ .route = .retrieval, .reason = "choice_threshold_v1" };
+    try std.testing.expect(!finalizeDecision(&retrieval_browser, "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and tell me the page heading."));
+    try std.testing.expectEqual(Route.work, retrieval_browser.route);
+    try std.testing.expectEqualStrings("browser_signal_override_work", retrieval_browser.reason);
 }

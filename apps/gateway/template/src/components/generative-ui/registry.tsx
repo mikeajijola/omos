@@ -79,7 +79,7 @@ export function GenerativeUI({
                 className={`tool-indicator ${tool.status === "running" ? "tool-running" : ""}`}
                 aria-hidden="true"
               />
-              <span>{label}</span>
+              <span title={label}>{label}</span>
               <small>{tool.status || "completed"}</small>
             </summary>
             {tool.data?.summary && (

@@ -11,12 +11,151 @@ const execFileAsync = promisify(execFile);
 const INHERITED_FX_FILES = Object.freeze([
   "settings.json",
   "classifier.json",
-  "mcp.json",
   "auth.json",
   "chatgpt-auth.json",
   "grok-auth.json",
   "api-key",
 ]);
+
+const STALE_LOOPBACK_NEO_URL_RE =
+  /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):9010(?:\/|$)/i;
+const ACTOR_PROXY_MCP_URL_RE =
+  /^http:\/\/127\.0\.0\.1:\d+\/internal\/actor-browser-mcp\//i;
+
+export function resolveGatewayPort(env = process.env) {
+  const raw = env?.OMOS_GATEWAY_PORT || env?.PORT || 3220;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= 65535
+    ? parsed
+    : 3220;
+}
+
+export function buildActorBrowserMcpProxyUrl(actorId, env = process.env) {
+  const cleanActorId = typeof actorId === "string" ? actorId.trim() : "";
+  if (!isScopedActorId(cleanActorId)) return null;
+  const port = resolveGatewayPort(env);
+  return `http://127.0.0.1:${port}/internal/actor-browser-mcp/${encodeURIComponent(cleanActorId)}`;
+}
+
+function readJsonObjectSync(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function shouldRewriteActorBrowserUrl(url, proxyUrl) {
+  if (typeof url !== "string" || !url.trim()) return true;
+  const trimmed = url.trim();
+  if (trimmed === proxyUrl) return false;
+  if (STALE_LOOPBACK_NEO_URL_RE.test(trimmed)) return true;
+  if (ACTOR_PROXY_MCP_URL_RE.test(trimmed)) return true;
+  return false;
+}
+
+export function syncActorMcpConfigSync({
+  actorId,
+  baseHomeDir = null,
+  env = process.env,
+} = {}) {
+  const paths = resolveActorHomePaths({ actorId, baseHomeDir });
+  if (!paths.scoped) return { updated: false, path: null, url: null };
+
+  const proxyUrl = buildActorBrowserMcpProxyUrl(paths.actorId, env);
+  if (!proxyUrl) return { updated: false, path: null, url: null };
+
+  const baseMcpPath = path.join(paths.baseHomeDir, ".fx", "mcp.json");
+  const actorMcpPath = path.join(paths.fxDir, "mcp.json");
+  const baseJson = readJsonObjectSync(baseMcpPath);
+  const existingRaw = fs.existsSync(actorMcpPath)
+    ? fs.readFileSync(actorMcpPath, "utf8")
+    : null;
+  const actorJson = readJsonObjectSync(actorMcpPath);
+
+  if (!baseJson && !actorJson) {
+    return { updated: false, path: actorMcpPath, url: null };
+  }
+
+  const merged = actorJson
+    ? structuredClone(actorJson)
+    : structuredClone(baseJson);
+
+  for (const key of ["mcp", "mcpServers"]) {
+    const baseServers =
+      baseJson &&
+      baseJson[key] &&
+      typeof baseJson[key] === "object" &&
+      !Array.isArray(baseJson[key])
+        ? baseJson[key]
+        : null;
+    if (baseServers) {
+      if (
+        !merged[key] ||
+        typeof merged[key] !== "object" ||
+        Array.isArray(merged[key])
+      ) {
+        merged[key] = {};
+      }
+      for (const [serverName, baseServer] of Object.entries(baseServers)) {
+        if (!merged[key][serverName] && baseServer && typeof baseServer === "object") {
+          merged[key][serverName] = structuredClone(baseServer);
+        }
+      }
+    }
+    const targetServers =
+      merged[key] &&
+      typeof merged[key] === "object" &&
+      !Array.isArray(merged[key])
+        ? merged[key]
+        : null;
+    if (
+      targetServers &&
+      targetServers["browseros-neo"] &&
+      typeof targetServers["browseros-neo"] === "object"
+    ) {
+      const entry = targetServers["browseros-neo"];
+      if (!actorJson || shouldRewriteActorBrowserUrl(entry.url, proxyUrl)) {
+        entry.url = proxyUrl;
+      }
+    }
+  }
+
+  const nextRaw = JSON.stringify(merged, null, 2) + "\n";
+  if (existingRaw === nextRaw) {
+    try {
+      const stat = fs.statSync(actorMcpPath);
+      if ((stat.mode & 0o777) !== 0o600) {
+        fs.chmodSync(actorMcpPath, 0o600);
+      }
+    } catch {}
+    return { updated: false, path: actorMcpPath, url: proxyUrl };
+  }
+
+  writeFileAtomicSync(actorMcpPath, nextRaw, 0o600);
+  return { updated: true, path: actorMcpPath, url: proxyUrl };
+}
+
+export function refreshProvisionedActorMcpConfigs({
+  baseHomeDir = null,
+  env = process.env,
+} = {}) {
+  const homes = listProvisionedActorHomes(baseHomeDir);
+  let updated = 0;
+  for (const homeDir of homes) {
+    const actorId = path.basename(homeDir);
+    if (!isScopedActorId(actorId)) continue;
+    try {
+      const result = syncActorMcpConfigSync({ actorId, baseHomeDir, env });
+      if (result.updated) updated += 1;
+    } catch {}
+  }
+  return { scanned: homes.length, updated };
+}
 
 const activeActorInits = new Map();
 
@@ -313,6 +452,14 @@ export async function ensureActorNativeHome({
       }
     }
 
+    // Sync per-actor MCP config pointing browseros-neo at the loopback proxy
+    // route so each employee's native runner reaches their dedicated Neo pod.
+    syncActorMcpConfigSync({
+      actorId: paths.actorId,
+      baseHomeDir: paths.baseHomeDir,
+      env,
+    });
+
     const settingsLock = path.join(paths.fxDir, "settings.lock");
     if (fs.existsSync(settingsLock)) {
       try {
@@ -326,10 +473,18 @@ export async function ensureActorNativeHome({
       baseHomeDir: paths.baseHomeDir,
     });
 
-    // Mirror any portable skills materialized in the host ~/.fx/skills/ tree.
+    // Mirror any portable skills materialized in the host ~/.fx/skills/ and
+    // ~/.agents/skills/ trees so bundled skills resolve in scoped actor homes.
     const hostSkillsDir = path.join(baseFxDir, "skills");
     if (fs.existsSync(hostSkillsDir)) {
       mirrorDirectoryFilesSync(hostSkillsDir, paths.skillsDir);
+    }
+    const hostAgentSkillsDir = path.join(paths.baseHomeDir, ".agents", "skills");
+    if (fs.existsSync(hostAgentSkillsDir)) {
+      mirrorDirectoryFilesSync(
+        hostAgentSkillsDir,
+        path.join(paths.homeDir, ".agents", "skills"),
+      );
     }
 
     const realBinary = resolveRealBinary(binary, companyControlPlane);

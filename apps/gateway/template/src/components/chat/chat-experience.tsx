@@ -1709,7 +1709,13 @@ export function ChatExperience({
                                     border: "1px solid var(--border)",
                                     background: "var(--card, var(--secondary))",
                                     display: "grid",
+                                    gridTemplateColumns: "minmax(0, 1fr)",
                                     gap: "8px",
+                                    width: "100%",
+                                    maxWidth: "100%",
+                                    minWidth: 0,
+                                    overflow: "hidden",
+                                    boxSizing: "border-box",
                                   }}
                                 >
                                   <div
@@ -1719,6 +1725,8 @@ export function ChatExperience({
                                       justifyContent: "space-between",
                                       gap: "10px",
                                       flexWrap: "wrap",
+                                      minWidth: 0,
+                                      maxWidth: "100%",
                                     }}
                                   >
                                     <ProjectedElement
@@ -1728,7 +1736,14 @@ export function ChatExperience({
                                       element={
                                         <div
                                           role="status"
-                                          style={{ margin: 0 }}
+                                          style={{
+                                            margin: 0,
+                                            minWidth: 0,
+                                            maxWidth: "100%",
+                                            flex: "1 1 200px",
+                                            overflowWrap: "anywhere",
+                                            wordBreak: "break-word",
+                                          }}
                                         >
                                           <ProjectedElement
                                             template="template.chat.chat-experience"
@@ -1826,7 +1841,10 @@ export function ChatExperience({
                                         style={{
                                           marginTop: "8px",
                                           display: "grid",
+                                          gridTemplateColumns: "minmax(0, 1fr)",
                                           gap: "5px",
+                                          minWidth: 0,
+                                          maxWidth: "100%",
                                         }}
                                       >
                                         {liveProgress.steps.map((step) => (
@@ -1836,6 +1854,8 @@ export function ChatExperience({
                                               display: "flex",
                                               alignItems: "center",
                                               gap: "7px",
+                                              minWidth: 0,
+                                              maxWidth: "100%",
                                               color:
                                                 step.state === "failed"
                                                   ? "var(--destructive)"
@@ -1861,7 +1881,14 @@ export function ChatExperience({
                                                 aria-hidden="true"
                                               />
                                             )}
-                                            <span>
+                                            <span
+                                              style={{
+                                                minWidth: 0,
+                                                flex: "1 1 auto",
+                                                overflowWrap: "anywhere",
+                                                wordBreak: "break-word",
+                                              }}
+                                            >
                                               {step.label}
                                               {step.detail
                                                 ? ` · ${step.detail}`

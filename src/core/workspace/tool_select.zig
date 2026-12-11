@@ -97,13 +97,26 @@ fn capabilityIdHasCodingToken(capability_id: []const u8) bool {
     return false;
 }
 
+fn asciiStartsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+pub fn isBrowserToolName(name: []const u8) bool {
+    return asciiStartsWithIgnoreCase(name, "mcp_browser") or
+        asciiStartsWithIgnoreCase(name, "mcp__browser") or
+        asciiStartsWithIgnoreCase(name, "browseros-neo") or
+        asciiStartsWithIgnoreCase(name, "browseros_neo");
+}
+
 fn requiresCodingOrBrowserTool(required_tools: []const []const u8) bool {
     for (required_tools) |raw| {
         const canonical = selection.canonicalToolName(raw);
         if (std.mem.eql(u8, canonical, "shell") or
             std.mem.eql(u8, canonical, "edit_file") or
             std.mem.eql(u8, canonical, "subagent") or
-            std.mem.startsWith(u8, canonical, "mcp_browser"))
+            isBrowserToolName(canonical) or
+            isBrowserToolName(raw))
         {
             return true;
         }
@@ -138,7 +151,8 @@ pub fn isToolAllowedForRoute(
 ) bool {
     return switch (route) {
         .conversation => false,
-        .retrieval => routing.readTool(tool_name),
+        .retrieval => routing.readTool(tool_name) or
+            (selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name)),
         .work => if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
             isCoreAdvisoryTool(tool_name) or isRequiredTool(required_tools, tool_name)
         else
@@ -155,7 +169,8 @@ pub fn shouldKeepDynamicTool(
     tool_name: []const u8,
 ) bool {
     return switch (route) {
-        .conversation, .retrieval => false,
+        .conversation => false,
+        .retrieval => selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name),
         .work => if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
             isRequiredTool(required_tools, tool_name)
         else
@@ -379,4 +394,69 @@ test "tool_select prunes heavy unrelated tools on non-coding advisory work while
     try std.testing.expect(restricted.pruned);
     try std.testing.expectEqual(@as(usize, 1), restricted.advertised_names.len);
     try std.testing.expectEqualStrings("read_file", restricted.advertised_names[0]);
+}
+
+test "tool_select preserves browseros-neo MCP tools on work and retrieval browser requests" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const browser_tools = [_][]const u8{
+        "mcp_browseros-neo_run",
+        "mcp__browseros-neo__run",
+        "mcp_browseros-neo_tabs",
+        "mcp_browseros-neo_snapshot",
+        "mcp_browseros-neo_act",
+        "mcp_browseros-neo_read",
+        "mcp_browseros-neo_screenshot",
+    };
+
+    const all_names = [_][]const u8{
+        "classify",
+        "workspace_content",
+        "read_tool_result",
+        "capability_search",
+        "skill",
+        "read_file",
+        "shell",
+        "mcp_browseros-neo_run",
+        "mcp__browseros-neo__run",
+    };
+    var all_funcs: [all_names.len]schemas.FunctionSchema = undefined;
+    for (all_names, 0..) |name, i| {
+        all_funcs[i] = .{ .name = name, .description = name, .input_schema = .{} };
+    }
+
+    const work_prompt = "open gov.uk in my browser";
+    const work_res = try pruneForRoute(
+        alloc,
+        .work,
+        "commercial_contract_review",
+        work_prompt,
+        &.{},
+        &all_names,
+        &all_funcs,
+    );
+    try std.testing.expect(!work_res.pruned);
+    for (browser_tools) |tool| {
+        try std.testing.expect(shouldKeepDynamicTool(.work, "commercial_contract_review", work_prompt, &.{}, tool));
+    }
+
+    const ret_prompt = "open https://www.gov.uk/skilled-worker-visa in my browser and read the heading";
+    const ret_res = try pruneForRoute(
+        alloc,
+        .retrieval,
+        null,
+        ret_prompt,
+        &.{},
+        &all_names,
+        &all_funcs,
+    );
+    try std.testing.expect(containsName(ret_res.advertised_names, "mcp_browseros-neo_run"));
+    try std.testing.expect(containsName(ret_res.advertised_names, "mcp__browseros-neo__run"));
+    try std.testing.expect(!containsName(ret_res.advertised_names, "shell"));
+    for (browser_tools) |tool| {
+        try std.testing.expect(shouldKeepDynamicTool(.retrieval, null, ret_prompt, &.{}, tool));
+    }
+    try std.testing.expect(!shouldKeepDynamicTool(.retrieval, null, ret_prompt, &.{}, "mcp_unrelated_tool"));
 }

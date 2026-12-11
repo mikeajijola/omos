@@ -1138,6 +1138,13 @@ export class SurfaceLifecycleManager {
     return { ...record };
   }
 
+  async wakeBrowserSurface(actorId, options = {}) {
+    return this.wakeSurface(actorId, "browser", {
+      autoProvision: true,
+      ...options,
+    });
+  }
+
   async sleepSurface(
     actorId,
     type,

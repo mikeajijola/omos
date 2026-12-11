@@ -1,4 +1,5 @@
 import http from "node:http";
+import net from "node:net";
 import { execFile } from "node:child_process";
 import { hostDocument, welcomeDocument } from "./host-document.mjs";
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
@@ -30,11 +31,218 @@ import {
 import { handlePersonalDocumentsRequest } from "./gateway/personal-documents.mjs";
 import { handleWorkspaceExportRequest } from "./gateway/workspace-export.mjs";
 import { buildActorContractsPayload } from "./gateway/contracts-catalog.mjs";
+import { refreshProvisionedActorMcpConfigs } from "./gateway/actor-workspace.mjs";
 const execFileAsync = promisify(execFile);
 const root = path.resolve(import.meta.dirname, "..");
 const TRUSTED_ACTOR_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const ACTOR_BROWSER_MCP_ROUTE_RE =
+  /^\/internal\/actor-browser-mcp\/([^/]+)(\/.*)?$/;
+const LOOPBACK_REMOTE_ADDRESSES = new Set([
+  "127.0.0.1",
+  "::1",
+  "::ffff:127.0.0.1",
+]);
 const HOST_UI_TEMPLATE_COMMIT_RE =
   /^(Install verified workspace UI source|Auto-upgrade workspace UI template|Upgrade (UI template|Fleet Admin Console))/i;
+
+export function isLoopbackRemoteAddress(remoteAddress) {
+  if (typeof remoteAddress !== "string") return false;
+  return LOOPBACK_REMOTE_ADDRESSES.has(remoteAddress.trim());
+}
+
+function waitForTcpReady(host, port, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  return new Promise((resolve) => {
+    const attempt = () => {
+      const socket = net.connect({ host, port });
+      const retry = () => {
+        socket.destroy();
+        if (Date.now() >= deadline) {
+          resolve(false);
+          return;
+        }
+        setTimeout(attempt, 350).unref?.();
+      };
+      socket.setTimeout(1200);
+      socket.once("connect", () => {
+        socket.end();
+        resolve(true);
+      });
+      socket.once("timeout", retry);
+      socket.once("error", retry);
+    };
+    attempt();
+  });
+}
+
+export async function handleActorBrowserMcpProxy(
+  req,
+  res,
+  url,
+  {
+    workspaceBrowser = null,
+    surfaces = null,
+    resolveUpstream = null,
+    wakeReadyTimeoutMs = 20_000,
+  } = {},
+) {
+  const remoteAddress =
+    req?.socket?.remoteAddress || req?.connection?.remoteAddress || "";
+  const hasForwardedHeader = Boolean(
+    req?.headers?.["x-forwarded-for"] || req?.headers?.forwarded,
+  );
+  if (!isLoopbackRemoteAddress(remoteAddress) || hasForwardedHeader) {
+    return send(res, 403, {
+      error: "Actor browser MCP proxy is restricted to loopback requests",
+    });
+  }
+
+  const match = ACTOR_BROWSER_MCP_ROUTE_RE.exec(url.pathname);
+  if (!match) {
+    return send(res, 404, { error: "Unknown actor browser MCP route" });
+  }
+
+  let actorId;
+  try {
+    actorId = decodeURIComponent(match[1]).trim();
+  } catch {
+    return send(res, 400, { error: "Invalid actorId" });
+  }
+  if (
+    !actorId ||
+    actorId === "local-owner" ||
+    actorId.includes("..") ||
+    !TRUSTED_ACTOR_ID_RE.test(actorId)
+  ) {
+    return send(res, 400, { error: "Invalid actorId" });
+  }
+
+  const upstreamRaw =
+    typeof resolveUpstream === "function"
+      ? resolveUpstream(actorId)
+      : workspaceBrowser?.resolveActorBrowserMcpUrl?.(actorId) || null;
+  if (!upstreamRaw) {
+    return send(res, 503, {
+      error:
+        "Dedicated BrowserOS neo MCP endpoint is not provisioned for this actor",
+    });
+  }
+
+  let upstreamUrl;
+  try {
+    upstreamUrl = new URL(upstreamRaw);
+    if (upstreamUrl.protocol !== "http:") {
+      throw Error("Unsupported upstream protocol");
+    }
+  } catch {
+    return send(res, 502, { error: "Invalid actor browser MCP upstream URL" });
+  }
+
+  const surfaceRecord = surfaces?.getSurface?.(actorId, "browser") || null;
+  if (surfaceRecord && surfaceRecord.replicas === 0) {
+    try {
+      if (typeof surfaces.wakeBrowserSurface === "function") {
+        await surfaces.wakeBrowserSurface(actorId);
+      } else if (typeof surfaces.wakeSurface === "function") {
+        await surfaces.wakeSurface(actorId, "browser", { autoProvision: true });
+      }
+      const ready = await waitForTcpReady(
+        upstreamUrl.hostname,
+        Number(upstreamUrl.port || 9010),
+        wakeReadyTimeoutMs,
+      );
+      if (!ready) {
+        return send(res, 503, {
+          error:
+            "Dedicated BrowserOS neo pod is waking up; retry in a few seconds",
+        });
+      }
+    } catch (wakeError) {
+      return send(res, 503, {
+        error:
+          wakeError?.message ||
+          "Dedicated BrowserOS neo pod could not be woken",
+      });
+    }
+  } else if (surfaceRecord && typeof surfaces?.touchActivity === "function") {
+    try {
+      surfaces.touchActivity(actorId, "browser");
+    } catch {}
+  }
+
+  const subpath = match[2] && match[2] !== "/" ? match[2] : "";
+  const basePathName = upstreamUrl.pathname.replace(/\/+$/, "") || "/mcp";
+  const upstreamPath = `${basePathName}${subpath}${url.search}`;
+
+  const headers = { ...req.headers };
+  delete headers["x-forwarded-for"];
+  delete headers["x-forwarded-host"];
+  delete headers["x-forwarded-proto"];
+  delete headers.forwarded;
+  // BrowserOS neo enforces a loopback Host header (localhost:9010).
+  headers.host = "localhost:9010";
+
+  req.setTimeout?.(0);
+  res.setTimeout?.(0);
+
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (!settled) {
+        settled = true;
+        resolve();
+      }
+    };
+
+    const upstreamReq = http.request(
+      {
+        hostname: upstreamUrl.hostname,
+        port: Number(upstreamUrl.port || 9010),
+        path: upstreamPath,
+        method: req.method,
+        headers,
+      },
+      (upstreamRes) => {
+        res.writeHead(upstreamRes.statusCode || 502, upstreamRes.headers);
+        if (typeof res.flushHeaders === "function") {
+          res.flushHeaders();
+        }
+        upstreamRes.on("end", finish);
+        upstreamRes.on("close", finish);
+        upstreamRes.on("error", () => {
+          if (!res.writableEnded) res.end();
+          finish();
+        });
+        upstreamRes.pipe(res);
+      },
+    );
+
+    upstreamReq.setTimeout(0);
+    upstreamReq.on("error", (err) => {
+      if (!res.headersSent) {
+        send(res, 502, {
+          error: `Actor browser MCP proxy error: ${err.message}`,
+        });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+      finish();
+    });
+
+    req.on("aborted", () => {
+      upstreamReq.destroy();
+      finish();
+    });
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        upstreamReq.destroy();
+      }
+      finish();
+    });
+
+    req.pipe(upstreamReq);
+  });
+}
 
 export function computeUiInventoryHash(files) {
   const inventory = (files || [])
@@ -549,7 +757,16 @@ export async function createApplication({
   maxBranchRunners = undefined,
   idleTimeoutMs = undefined,
   busyRetryDelayMs = null,
+  actorBrowserMcpResolver = null,
 }) {
+  // Ensure existing scoped actor homes point browseros-neo at this gateway's
+  // loopback per-actor MCP proxy instead of a stale localhost:9010 endpoint.
+  try {
+    refreshProvisionedActorMcpConfigs({
+      baseHomeDir: env.HOME || os.homedir(),
+      env,
+    });
+  } catch {}
   // The browser UI is one channel adapter in front of the shared gateway. All
   // native services come from it so every channel sees the same conversations.
   const gateway = await createGateway({
@@ -1283,6 +1500,17 @@ export async function createApplication({
   const server = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, "http://127.0.0.1");
+      // Strictly loopback-only per-actor BrowserOS neo MCP Streamable HTTP proxy.
+      if (url.pathname.startsWith("/internal/actor-browser-mcp/")) {
+        return await handleActorBrowserMcpProxy(req, res, url, {
+          workspaceBrowser,
+          surfaces: gateway?.surfaces || null,
+          resolveUpstream:
+            typeof actorBrowserMcpResolver === "function"
+              ? actorBrowserMcpResolver
+              : (actorId) => workspaceBrowser.resolveActorBrowserMcpUrl(actorId),
+        });
+      }
       // Kubernetes liveness/readiness probe: fast, zero native IPC, works from
       // kubelet pod IP or loopback without browser host/cookie/CSRF checks.
       if (req.method === "GET" && url.pathname === "/api/host/health") {

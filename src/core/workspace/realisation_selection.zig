@@ -1018,14 +1018,18 @@ pub fn hasBrowserTaskSignal(prompt: []const u8) bool {
         "browser neo",
         "use the browser",
         "in the browser",
+        "in my browser",
         "http://",
         "https://",
+        "www.",
         "browser",
         "linkedin",
         "easy apply",
         "job board",
         "website",
         "webpage",
+        "web page",
+        "open url",
     });
 }
 

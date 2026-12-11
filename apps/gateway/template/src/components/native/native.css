@@ -187,8 +187,13 @@
 
 .tool-activity {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   margin-block: 8px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 .tool-activity-pill {
   display: inline-flex;
@@ -196,14 +201,29 @@
   gap: 8px;
   margin-block: 8px;
   padding: 6px 12px;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: 14px;
   background: var(--soft, var(--secondary));
   color: var(--green, var(--primary));
   font-size: 11px;
   line-height: 1.4;
 }
+.tool-activity-pill > span:not(.tool-indicator) {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tool-card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 9px 12px;
@@ -213,24 +233,75 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   cursor: pointer;
   list-style: none;
 }
+.tool-card summary::-webkit-details-marker {
+  display: none;
+}
 .tool-card summary > span:nth-child(2) {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   overflow-wrap: anywhere;
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
 }
 .tool-card small {
+  flex-shrink: 0;
+  white-space: nowrap;
   color: var(--muted-foreground);
 }
+.tool-card p {
+  margin: 8px 0 0;
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .tool-card pre {
+  margin: 8px 0 0;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   max-height: 260px;
   overflow: auto;
 }
 .tool-card code {
+  display: inline-block;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.live-task-activity-panel {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+  grid-template-columns: minmax(0, 1fr);
+}
+.live-task-activity-panel > *,
+.live-task-activity-panel details,
+.live-task-activity-panel summary,
+.live-task-activity-panel .stream-status {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .tool-failed {
   border-color: var(--destructive);

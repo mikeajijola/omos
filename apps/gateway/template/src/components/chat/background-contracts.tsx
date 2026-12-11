@@ -411,7 +411,15 @@ export function BackgroundContracts({ session }: { session?: string }) {
                   <i aria-hidden="true" />
                   {workerStateLabel(record.state, hasPending)}
                 </span>
-                <span style={{ fontSize: "12px", fontWeight: 500 }}>
+                <span
+                  style={{
+                    fontSize: "12px",
+                    fontWeight: 500,
+                    minWidth: 0,
+                    overflowWrap: "anywhere",
+                    wordBreak: "break-word",
+                  }}
+                >
                   {isActive || hasPending
                     ? summary.headline
                     : `Background task · ${summary.total > 0 ? `${summary.completedCount} of ${summary.total} steps done` : record.task.slice(0, 8)}`}
@@ -489,8 +497,11 @@ export function BackgroundContracts({ session }: { session?: string }) {
                 style={{
                   margin: "8px 0",
                   display: "grid",
+                  gridTemplateColumns: "minmax(0, 1fr)",
                   gap: "5px",
                   fontSize: "12px",
+                  minWidth: 0,
+                  maxWidth: "100%",
                 }}
               >
                 {summary.steps.slice(-6).map((step) => (
@@ -500,6 +511,8 @@ export function BackgroundContracts({ session }: { session?: string }) {
                       display: "flex",
                       alignItems: "center",
                       gap: "7px",
+                      minWidth: 0,
+                      maxWidth: "100%",
                       color:
                         step.state === "failed"
                           ? "var(--destructive)"
@@ -519,7 +532,14 @@ export function BackgroundContracts({ session }: { session?: string }) {
                     ) : (
                       <Check size={13} aria-hidden="true" />
                     )}
-                    <span>
+                    <span
+                      style={{
+                        minWidth: 0,
+                        flex: "1 1 auto",
+                        overflowWrap: "anywhere",
+                        wordBreak: "break-word",
+                      }}
+                    >
                       {step.label}
                       {step.detail ? ` · ${step.detail}` : ""}
                     </span>

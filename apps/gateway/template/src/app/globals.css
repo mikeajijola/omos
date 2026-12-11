@@ -393,11 +393,12 @@ textarea {
   height: 100dvh;
 }
 .chat-layout.rail-hidden {
-  grid-template-columns: 1fr;
+  grid-template-columns: minmax(0, 1fr);
 }
 .conversation-pane {
   display: flex;
   min-width: 0;
+  max-width: 100%;
   flex-direction: column;
   height: 100dvh;
 }
@@ -496,6 +497,9 @@ textarea {
 .conversation-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
   scrollbar-width: thin;
   scrollbar-color: var(--border) transparent;
@@ -1025,13 +1029,18 @@ textarea {
 }
 .message-list {
   padding: 36px 38px 28px;
+  width: 100%;
+  min-width: 0;
   max-width: 830px;
   margin: auto;
+  box-sizing: border-box;
 }
 .chat-message {
   margin-bottom: 30px;
   font-size: 13px;
   line-height: 1.8;
+  min-width: 0;
+  max-width: 100%;
 }
 .message-user {
   margin-left: auto;
@@ -1040,6 +1049,8 @@ textarea {
   background: var(--secondary);
   padding: 11px 17px;
   border-radius: 14px 14px 3px 14px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .message-author {
   display: flex;
@@ -1059,6 +1070,10 @@ textarea {
 .message-body {
   font-size: 12px;
   line-height: 1.9;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .message-actions {
   display: flex;
@@ -1083,6 +1098,10 @@ textarea {
   font-size: 11px;
   color: var(--green);
   margin: 12px 0 22px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .working-dot {
   width: 7px;
@@ -1505,7 +1524,7 @@ tbody tr:last-child td {
 }
 @media (max-width: 1024px) {
   .chat-layout {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .context-rail {
     display: none;
@@ -1883,10 +1902,24 @@ tbody tr:last-child td {
   border-radius: 12px;
   padding: 12px;
   background: var(--card);
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+.background-contracts details {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 .background-contracts summary {
   cursor: pointer;
   font-weight: 600;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .background-contracts details + details {
   margin-top: 12px;
@@ -1902,6 +1935,7 @@ tbody tr:last-child td {
   display: grid;
   gap: 4px;
   flex: 1;
+  min-width: 0;
 }
 .background-contracts input,
 .background-contracts button {
@@ -1912,9 +1946,21 @@ tbody tr:last-child td {
 .background-contracts button:disabled {
   opacity: 0.5;
 }
+.background-contracts p {
+  max-width: 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
 .background-contracts pre {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
   white-space: pre-wrap;
-  max-height: 160px;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  max-height: 260px;
   overflow: auto;
 }
 .background-contracts small {
