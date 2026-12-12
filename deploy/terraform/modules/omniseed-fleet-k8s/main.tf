@@ -328,23 +328,24 @@ locals {
 
   litestream_yml = <<-YAML
     dbs:
-      - path: /data/workspace/omos/omos.fossil
+      - path: /data/omos-home/.fx/instances/company.fossil
+        meta-path: /tmp/litestream-meta/company
         replicas:
           - type: s3
             bucket: $${LITESTREAM_S3_BUCKET}
-            path: omos/omos.fossil
+            path: omos/instances/company.fossil
             endpoint: $${LITESTREAM_S3_ENDPOINT}
             region: $${LITESTREAM_S3_REGION}
             force-path-style: true
             sync-interval: 1s
             retention: 168h
             snapshot-interval: 6h
-      - path: /data/omos-home/thread-repos/threads.sqlite
-        meta-path: /data/omos-home/thread-repos/.litestream
+      - path: /data/omos-home/.fx/instances/personal.fossil
+        meta-path: /tmp/litestream-meta/personal
         replicas:
           - type: s3
             bucket: $${LITESTREAM_S3_BUCKET}
-            path: omos/thread-repos/threads.sqlite
+            path: omos/instances/personal.fossil
             endpoint: $${LITESTREAM_S3_ENDPOINT}
             region: $${LITESTREAM_S3_REGION}
             force-path-style: true
@@ -841,9 +842,17 @@ resource "kubernetes_stateful_set_v1" "gateway" {
           image_pull_policy = "IfNotPresent"
           command           = ["/bin/sh", "-ec"]
           args = [<<-SH
-            mkdir -p /data/workspace/omos /data/omos-home/thread-repos /data/omos-home/.fx
+            mkdir -p /data/workspace/omos /data/omos-home/.fx/instances /tmp/litestream-meta
+            if [ -n "$${LITESTREAM_S3_BUCKET:-}" ]; then
+              litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/omos-home/.fx/instances/company.fossil
+              litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/omos-home/.fx/instances/personal.fossil
+            else
+              echo "LITESTREAM_S3_BUCKET not set; skipping automatic restore."
+            fi
             chmod g-s /data/omos-home/.fx 2>/dev/null || true
             chmod 0700 /data/omos-home/.fx 2>/dev/null || true
+            chmod g-s /data/omos-home/.fx/instances 2>/dev/null || true
+            chmod 0700 /data/omos-home/.fx/instances 2>/dev/null || true
             [ -f /data/omos-home/.fx/settings.json ] && chmod 0600 /data/omos-home/.fx/settings.json 2>/dev/null || true
             [ -f /data/omos-home/.fx/settings.lock ] && chmod 0600 /data/omos-home/.fx/settings.lock 2>/dev/null || true
             for fx_root in /data/omos-home/.fx /data/omos-home/actors/*/.fx; do
@@ -858,10 +867,6 @@ resource "kubernetes_stateful_set_v1" "gateway" {
                 find "$fx_root" -type f -exec chmod 0600 {} + 2>/dev/null || true
               fi
             done
-            if [ -n "$${LITESTREAM_S3_BUCKET:-}" ]; then
-              litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/workspace/omos/omos.fossil
-              litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/omos-home/thread-repos/threads.sqlite
-            fi
           SH
           ]
 
@@ -904,6 +909,10 @@ resource "kubernetes_stateful_set_v1" "gateway" {
             mount_path = "/etc/litestream/litestream.yml"
             sub_path   = "litestream.yml"
             read_only  = true
+          }
+          volume_mount {
+            name       = "tmp"
+            mount_path = "/tmp"
           }
         }
 
@@ -1158,11 +1167,92 @@ resource "kubernetes_stateful_set_v1" "gateway" {
           image_pull_policy = "IfNotPresent"
           command           = ["/bin/sh", "-ec"]
           args = [<<-SH
-            if [ -n "$${LITESTREAM_S3_BUCKET:-}" ]; then
-              exec litestream replicate -config /etc/litestream/litestream.yml
-            else
+            if [ -z "$${LITESTREAM_S3_BUCKET:-}" ]; then
+              echo "LITESTREAM_S3_BUCKET not set; Litestream sidecar idle."
               exec sleep infinity
             fi
+
+            BASE_CFG="/etc/litestream/litestream.yml"
+            RUNTIME_CFG="/tmp/litestream-runtime.yml"
+            mkdir -p /tmp/litestream-meta
+
+            list_actor_dbs() {
+              for db in /data/omos-home/actors/*/.fx/instances/personal.fossil; do
+                [ -f "$db" ] || continue
+                printf '%s\n' "$db"
+              done | LC_ALL=C sort
+            }
+
+            build_cfg() {
+              tmp_cfg="$${RUNTIME_CFG}.tmp"
+              cat "$BASE_CFG" > "$tmp_cfg"
+              printf '\n' >> "$tmp_cfg"
+              list_actor_dbs | while IFS= read -r db; do
+                [ -n "$db" ] || continue
+                actor_id="$${db#/data/omos-home/actors/}"
+                actor_id="$${actor_id%%/*}"
+                case "$actor_id" in
+                  ""|*[!A-Za-z0-9._-]*) continue ;;
+                esac
+                printf '  - path: %s\n' "$db" >> "$tmp_cfg"
+                printf '    meta-path: /tmp/litestream-meta/actor-%s\n' "$actor_id" >> "$tmp_cfg"
+                printf '    replicas:\n' >> "$tmp_cfg"
+                printf '      - type: s3\n' >> "$tmp_cfg"
+                printf '        bucket: $${LITESTREAM_S3_BUCKET}\n' >> "$tmp_cfg"
+                printf '        path: omos/actors/%s/personal.fossil\n' "$actor_id" >> "$tmp_cfg"
+                printf '        endpoint: $${LITESTREAM_S3_ENDPOINT}\n' >> "$tmp_cfg"
+                printf '        region: $${LITESTREAM_S3_REGION}\n' >> "$tmp_cfg"
+                printf '        force-path-style: true\n' >> "$tmp_cfg"
+                printf '        sync-interval: 1s\n' >> "$tmp_cfg"
+                printf '        retention: 168h\n' >> "$tmp_cfg"
+                printf '        snapshot-interval: 6h\n' >> "$tmp_cfg"
+              done
+              mv "$tmp_cfg" "$RUNTIME_CFG"
+            }
+
+            LS_PID=""
+            SLEEP_PID=""
+            STOPPING=0
+
+            cleanup() {
+              STOPPING=1
+              if [ -n "$SLEEP_PID" ]; then
+                kill "$SLEEP_PID" 2>/dev/null || true
+              fi
+              if [ -n "$LS_PID" ]; then
+                kill -TERM "$LS_PID" 2>/dev/null || true
+                wait "$LS_PID" 2>/dev/null || true
+              fi
+              exit 0
+            }
+            trap cleanup TERM INT
+
+            cur_fp="$(list_actor_dbs)"
+            build_cfg
+            litestream replicate -config "$RUNTIME_CFG" &
+            LS_PID=$!
+
+            while [ "$STOPPING" -eq 0 ]; do
+              sleep 30 &
+              SLEEP_PID=$!
+              wait "$SLEEP_PID" 2>/dev/null || true
+              SLEEP_PID=""
+              [ "$STOPPING" -eq 0 ] || break
+              if ! kill -0 "$LS_PID" 2>/dev/null; then
+                wait "$LS_PID" || exit $?
+                exit 1
+              fi
+              next_fp="$(list_actor_dbs)"
+              if [ "$next_fp" != "$cur_fp" ]; then
+                echo "Detected actor Fossil inventory change; reloading Litestream."
+                kill -TERM "$LS_PID" 2>/dev/null || true
+                wait "$LS_PID" 2>/dev/null || true
+                cur_fp="$next_fp"
+                build_cfg
+                litestream replicate -config "$RUNTIME_CFG" &
+                LS_PID=$!
+              fi
+            done
           SH
           ]
 
@@ -1205,6 +1295,10 @@ resource "kubernetes_stateful_set_v1" "gateway" {
             mount_path = "/etc/litestream/litestream.yml"
             sub_path   = "litestream.yml"
             read_only  = true
+          }
+          volume_mount {
+            name       = "tmp"
+            mount_path = "/tmp"
           }
         }
 

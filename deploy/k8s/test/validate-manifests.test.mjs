@@ -612,8 +612,27 @@ describe("Control Plane & Litestream configuration", () => {
     assert.ok(initRestore, "Missing litestream-restore initContainer");
     const initArgs = initRestore.args.join("\n");
     assert.ok(initArgs.includes("-if-replica-exists -if-db-not-exists"));
+    assert.ok(
+      initArgs.includes("/data/omos-home/.fx/instances/company.fossil") &&
+        initArgs.includes("/data/omos-home/.fx/instances/personal.fossil"),
+      "initContainer must restore live company.fossil and personal.fossil instances"
+    );
+    assert.equal(
+      initArgs.includes("/data/workspace/omos/omos.fossil") || initArgs.includes("threads.sqlite"),
+      false,
+      "initContainer must not reference stale omos.fossil or threads.sqlite paths"
+    );
+    assert.ok(
+      initArgs.indexOf("/data/omos-home/.fx/instances/company.fossil") <
+        initArgs.indexOf("chmod 0700 /data/omos-home/.fx/instances"),
+      "initContainer must restore Fossil DBs before locking 0700/0600 permissions"
+    );
     assert.ok(initArgs.includes("chmod g-s /data/omos-home/.fx"), "initContainer must clear setgid on .fx");
     assert.ok(initArgs.includes("chmod 0700 /data/omos-home/.fx"), "initContainer must lock .fx to 0700");
+    assert.ok(
+      initArgs.includes("chmod 0700 /data/omos-home/.fx/instances"),
+      "initContainer must lock .fx/instances to 0700"
+    );
     assert.ok(
       initArgs.includes("chmod 0600 /data/omos-home/.fx/settings.json"),
       "initContainer must lock settings.json to 0600"
@@ -628,6 +647,10 @@ describe("Control Plane & Litestream configuration", () => {
         initArgs.includes('find "$fx_root" -type f -exec chmod 0600 {} +'),
       "initContainer must recursively apply g-s, 0700, and 0600 across .fx trees"
     );
+    assert.ok(
+      (initRestore.volumeMounts || []).some((m) => m.name === "tmp" && m.mountPath === "/tmp"),
+      "initContainer must mount /tmp"
+    );
 
     const tmpVol = gw.spec.template.spec.volumes.find((v) => v.name === "tmp");
     assert.ok(tmpVol, "gateway must declare tmp emptyDir volume");
@@ -635,7 +658,21 @@ describe("Control Plane & Litestream configuration", () => {
 
     const sidecar = gw.spec.template.spec.containers.find((c) => c.name === "litestream");
     assert.ok(sidecar, "Missing litestream sidecar container");
-    assert.ok(sidecar.args.join("\n").includes("litestream replicate"));
+    const sidecarArgs = sidecar.args.join("\n");
+    assert.ok(sidecarArgs.includes('litestream replicate -config "$RUNTIME_CFG"'));
+    assert.ok(
+      sidecarArgs.includes("/data/omos-home/actors/*/.fx/instances/personal.fossil"),
+      "litestream sidecar must dynamically discover per-actor personal.fossil DBs"
+    );
+    assert.ok(
+      sidecarArgs.includes("meta-path: /tmp/litestream-meta/actor-%s") &&
+        sidecarArgs.includes("path: omos/actors/%s/personal.fossil"),
+      "litestream sidecar must isolate per-actor meta-path under /tmp/litestream-meta/ and replicate to omos/actors/<actorId>/personal.fossil"
+    );
+    assert.ok(
+      (sidecar.volumeMounts || []).some((m) => m.name === "tmp" && m.mountPath === "/tmp"),
+      "litestream sidecar must mount /tmp"
+    );
 
     const main = gw.spec.template.spec.containers.find((c) => c.name === "gateway");
     assert.equal(main.readinessProbe.httpGet.path, "/api/host/health");
@@ -704,9 +741,17 @@ describe("Control Plane & Litestream configuration", () => {
     // Litestream config
     const { docs: [lsCm] } = readDocs("base/litestream-config.yaml");
     const lsCfg = lsCm.data["litestream.yml"];
-    assert.ok(lsCfg.includes("/data/workspace/omos/omos.fossil"));
-    assert.ok(lsCfg.includes("/data/omos-home/thread-repos"));
+    assert.ok(lsCfg.includes("/data/omos-home/.fx/instances/company.fossil"));
+    assert.ok(lsCfg.includes("/data/omos-home/.fx/instances/personal.fossil"));
+    assert.ok(lsCfg.includes("path: omos/instances/company.fossil"));
+    assert.ok(lsCfg.includes("path: omos/instances/personal.fossil"));
+    assert.ok(lsCfg.includes("meta-path: /tmp/litestream-meta/company"));
+    assert.ok(lsCfg.includes("meta-path: /tmp/litestream-meta/personal"));
+    assert.equal(lsCfg.includes("/data/workspace/omos/omos.fossil"), false);
+    assert.equal(lsCfg.includes("threads.sqlite"), false);
     assert.ok(lsCfg.includes("sync-interval: 1s"));
+    assert.ok(lsCfg.includes("retention: 168h"));
+    assert.ok(lsCfg.includes("snapshot-interval: 6h"));
     assert.ok(lsCfg.includes("${LITESTREAM_S3_BUCKET}"));
     assert.ok(lsCfg.includes("${LITESTREAM_S3_ENDPOINT}"));
   });

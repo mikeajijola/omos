@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - "apps/**"
+      - "src/**"
       - ".github/workflows/publish-images.yml"
 
 permissions:

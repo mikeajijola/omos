@@ -1,5 +1,7 @@
 # Platform-agnostic Litestream SQLite/Fossil WAL replication config.
-# Replicates /data/workspace/omos/omos.fossil and /data/omos-home/thread-repos
+# Replicates host /data/omos-home/.fx/instances/{company,personal}.fossil
+# (and the Litestream sidecar dynamically discovers per-actor
+# /data/omos-home/actors/<actorId>/.fx/instances/personal.fossil databases)
 # every 1s to any S3-compatible object store (MinIO, Cloudflare R2, AWS S3,
 # or GCS S3-interop) using LITESTREAM_S3_BUCKET & LITESTREAM_S3_ENDPOINT.
 ---
@@ -15,23 +17,24 @@ metadata:
 data:
   litestream.yml: |
     dbs:
-      - path: /data/workspace/omos/omos.fossil
+      - path: /data/omos-home/.fx/instances/company.fossil
+        meta-path: /tmp/litestream-meta/company
         replicas:
           - type: s3
             bucket: ${LITESTREAM_S3_BUCKET}
-            path: omos/omos.fossil
+            path: omos/instances/company.fossil
             endpoint: ${LITESTREAM_S3_ENDPOINT}
             region: ${LITESTREAM_S3_REGION}
             force-path-style: true
             sync-interval: 1s
             retention: 168h
             snapshot-interval: 6h
-      - path: /data/omos-home/thread-repos/threads.sqlite
-        meta-path: /data/omos-home/thread-repos/.litestream
+      - path: /data/omos-home/.fx/instances/personal.fossil
+        meta-path: /tmp/litestream-meta/personal
         replicas:
           - type: s3
             bucket: ${LITESTREAM_S3_BUCKET}
-            path: omos/thread-repos/threads.sqlite
+            path: omos/instances/personal.fossil
             endpoint: ${LITESTREAM_S3_ENDPOINT}
             region: ${LITESTREAM_S3_REGION}
             force-path-style: true

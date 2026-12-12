@@ -260,19 +260,23 @@ Verify continuous SQLite WAL replication and < 5s RPO recovery on a clean volume
 
 ```bash
 # 1. Inspect available Litestream generations/snapshots from the Litestream sidecar or backup host
-litestream snapshots -config /etc/litestream.yml /data/workspace/omos/omos.fossil
+litestream snapshots -config /tmp/litestream-runtime.yml /data/omos-home/.fx/instances/company.fossil
+litestream snapshots -config /tmp/litestream-runtime.yml /data/omos-home/.fx/instances/personal.fossil
 
 # 2. Restore into an isolated scratch path and validate SQLite integrity
 RESTORE_DIR="$(mktemp -d /tmp/omos-litestream-drill.XXXXXX)"
-litestream restore -config /etc/litestream.yml \
-  -o "${RESTORE_DIR}/omos.fossil" \
-  /data/workspace/omos/omos.fossil
+litestream restore -config /tmp/litestream-runtime.yml \
+  -o "${RESTORE_DIR}/company.fossil" \
+  /data/omos-home/.fx/instances/company.fossil
+litestream restore -config /tmp/litestream-runtime.yml \
+  -o "${RESTORE_DIR}/personal.fossil" \
+  /data/omos-home/.fx/instances/personal.fossil
 
-sqlite3 "${RESTORE_DIR}/omos.fossil" "PRAGMA integrity_check;"
-fossil status -R "${RESTORE_DIR}/omos.fossil" 2>/dev/null || sqlite3 "${RESTORE_DIR}/omos.fossil" "SELECT count(*) FROM event;"
+sqlite3 "${RESTORE_DIR}/company.fossil" "PRAGMA integrity_check;"
+fossil status -R "${RESTORE_DIR}/company.fossil" 2>/dev/null || sqlite3 "${RESTORE_DIR}/company.fossil" "SELECT count(*) FROM event;"
 
 # 3. Clean up scratch directory after verifying integrity
 rm -rf "${RESTORE_DIR}"
 ```
 
-To verify full Control Plane pod recovery end-to-end, delete the Control Plane pod onto a fresh PVC (in staging), confirm the init container restores `omos.fossil` and `thread-repos` automatically via Litestream, and confirm `GET /api/host/health` returns `200 OK` with active contracts reconciled.
+To verify full Control Plane pod recovery end-to-end, delete the Control Plane pod onto a fresh PVC (in staging), confirm the init container restores `company.fossil` and `personal.fossil` automatically via Litestream and enforces `0700`/`0600` permissions on `/data/omos-home/.fx/instances`, and confirm `GET /api/host/health` returns `200 OK` with active contracts reconciled. Per-actor `/data/omos-home/actors/<actorId>/.fx/instances/personal.fossil` databases are discovered automatically by the Litestream sidecar and replicated to `omos/actors/<actorId>/personal.fossil`.

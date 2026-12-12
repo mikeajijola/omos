@@ -476,10 +476,49 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
       assert.ok(mainTf.includes(envKey), `omniseed-fleet-k8s missing classifier env ${envKey}`);
     }
 
-    // Gateway /tmp EmptyDir >= 2Gi and recursive actors/*/.fx initContainer perms
+    // Gateway /tmp EmptyDir >= 2Gi, live Fossil Litestream replication, and recursive actors/*/.fx initContainer perms
     assert.ok(
       /name\s*=\s*"tmp"[\s\S]{0,120}size_limit\s*=\s*"2Gi"/.test(mainTf),
       "omniseed-fleet-k8s gateway /tmp EmptyDir must use size_limit = 2Gi",
+    );
+    assert.ok(
+      mainTf.includes("/data/omos-home/.fx/instances/company.fossil") &&
+        mainTf.includes("/data/omos-home/.fx/instances/personal.fossil"),
+      "omniseed-fleet-k8s must replicate live company.fossil and personal.fossil instances",
+    );
+    assert.ok(
+      mainTf.includes("path: omos/instances/company.fossil") &&
+        mainTf.includes("path: omos/instances/personal.fossil"),
+      "omniseed-fleet-k8s must target omos/instances/{company,personal}.fossil in object storage",
+    );
+    assert.ok(
+      mainTf.includes("meta-path: /tmp/litestream-meta/company") &&
+        mainTf.includes("meta-path: /tmp/litestream-meta/personal") &&
+        mainTf.includes("meta-path: /tmp/litestream-meta/actor-%s"),
+      "omniseed-fleet-k8s must keep Litestream meta-path under /tmp/litestream-meta/",
+    );
+    assert.equal(
+      mainTf.includes("/data/workspace/omos/omos.fossil") || mainTf.includes("threads.sqlite"),
+      false,
+      "omniseed-fleet-k8s must not reference stale omos.fossil or threads.sqlite paths",
+    );
+    assert.ok(
+      mainTf.includes("/data/omos-home/actors/*/.fx/instances/personal.fossil") &&
+        mainTf.includes("/tmp/litestream-runtime.yml") &&
+        mainTf.includes("path: omos/actors/%s/personal.fossil"),
+      "omniseed-fleet-k8s litestream sidecar must dynamically discover per-actor personal.fossil DBs",
+    );
+    assert.ok(
+      /name\s*=\s*"litestream"[\s\S]*?mount_path\s*=\s*"\/tmp"/.test(mainTf),
+      "omniseed-fleet-k8s litestream sidecar must mount /tmp",
+    );
+    const tfRestoreIdx = mainTf.indexOf(
+      "litestream restore -config /etc/litestream/litestream.yml -if-replica-exists -if-db-not-exists /data/omos-home/.fx/instances/company.fossil",
+    );
+    const tfChmodIdx = mainTf.indexOf("chmod 0700 /data/omos-home/.fx/instances");
+    assert.ok(
+      tfRestoreIdx > 0 && tfChmodIdx > tfRestoreIdx,
+      "omniseed-fleet-k8s litestream-restore must restore company.fossil before locking 0700/0600 permissions",
     );
     assert.ok(
       mainTf.includes("/data/omos-home/actors/*/.fx"),
@@ -750,12 +789,37 @@ describe("Terraform Modules & Examples (infra/terraform/)", () => {
     }
     const gwTmpVol = (gwWorkload.spec.template.spec.volumes || []).find((v) => v.name === "tmp");
     assert.equal(gwTmpVol?.emptyDir?.sizeLimit, "2Gi", "control-plane.yaml gateway /tmp emptyDir sizeLimit must be 2Gi");
-    const gwInitArgs = gwWorkload.spec.template.spec.initContainers
-      .find((c) => c.name === "litestream-restore")
-      .args.join("\n");
+    const gwInitContainer = gwWorkload.spec.template.spec.initContainers.find((c) => c.name === "litestream-restore");
+    const gwInitArgs = gwInitContainer.args.join("\n");
     assert.ok(
       gwInitArgs.includes("/data/omos-home/actors/*/.fx"),
       "control-plane.yaml gateway initContainer must lock /data/omos-home/actors/*/.fx",
+    );
+    assert.ok(
+      gwInitArgs.includes("/data/omos-home/.fx/instances/company.fossil") &&
+        gwInitArgs.includes("/data/omos-home/.fx/instances/personal.fossil"),
+      "control-plane.yaml gateway initContainer must restore live company.fossil and personal.fossil",
+    );
+    assert.equal(
+      gwInitArgs.includes("/data/workspace/omos/omos.fossil") || gwInitArgs.includes("threads.sqlite"),
+      false,
+      "control-plane.yaml gateway initContainer must not restore stale legacy DB paths",
+    );
+    assert.ok(
+      (gwInitContainer.volumeMounts || []).some((m) => m.name === "tmp" && m.mountPath === "/tmp"),
+      "control-plane.yaml litestream-restore must mount /tmp",
+    );
+    const gwLitestream = gwWorkload.spec.template.spec.containers.find((c) => c.name === "litestream");
+    const gwLitestreamArgs = gwLitestream.args.join("\n");
+    assert.ok(
+      gwLitestreamArgs.includes("/data/omos-home/actors/*/.fx/instances/personal.fossil") &&
+        gwLitestreamArgs.includes("/tmp/litestream-runtime.yml") &&
+        gwLitestreamArgs.includes("meta-path: /tmp/litestream-meta/actor-%s"),
+      "control-plane.yaml litestream sidecar must dynamically discover per-actor personal.fossil DBs",
+    );
+    assert.ok(
+      (gwLitestream.volumeMounts || []).some((m) => m.name === "tmp" && m.mountPath === "/tmp"),
+      "control-plane.yaml litestream sidecar must mount /tmp",
     );
   });
 

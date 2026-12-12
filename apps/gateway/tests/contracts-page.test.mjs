@@ -621,11 +621,58 @@ test("2. ContractsPage SSR renders Company Contracts, My Local Drafts, Run in Ch
   assert.match(html, /Submit to Company/);
   assert.match(html, /Filter by contributor/);
 
+  // Desktop side-by-side columns and mobile segmented tab switcher markup
+  assert.match(html, /class="contracts-columns"/);
+  assert.match(html, /class="contracts-grid contracts-grid-company"/);
+  assert.match(html, /class="contracts-drafts-stack"/);
+  assert.match(html, /class="contracts-mobile-tabs"[^>]*role="tablist"/);
+  assert.match(
+    html,
+    /id="contracts-tab-company"[^>]*aria-selected="true"[^>]*aria-controls="company-contracts-panel"[^>]*>[\s\S]*?Company Contracts[\s\S]*?\(2\)/,
+  );
+  assert.match(
+    html,
+    /id="contracts-tab-drafts"[^>]*aria-selected="false"[^>]*aria-controls="local-drafts-panel"[^>]*>[\s\S]*?My Local Drafts[\s\S]*?\(1\)/,
+  );
+  assert.match(
+    html,
+    /id="company-contracts-panel"[^>]*contracts-section-company is-mobile-active/,
+  );
+  assert.match(
+    html,
+    /id="local-drafts-panel"[^>]*contracts-section-drafts is-mobile-hidden/,
+  );
+
+  // Verify CSS implements side-by-side desktop grid, sticky drafts panel, and <=900px mobile switcher
+  const nativeCss = await fs.readFile(
+    path.join(root, "template/src/components/native/native.css"),
+    "utf8",
+  );
+  assert.match(nativeCss, /\.contracts-page\s*\{[\s\S]*?max-width:\s*1360px;/);
+  assert.match(
+    nativeCss,
+    /\.contracts-columns\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1\.75fr\)\s+minmax\(300px,\s*1fr\);/,
+  );
+  assert.match(
+    nativeCss,
+    /\.contracts-grid\s*\{[\s\S]*?grid-template-columns:\s*repeat\(auto-fill,\s*minmax\(260px,\s*1fr\)\);/,
+  );
+  assert.match(
+    nativeCss,
+    /\.contracts-section-drafts\s*\{[\s\S]*?position:\s*sticky;[\s\S]*?top:\s*20px;[\s\S]*?align-self:\s*start;/,
+  );
+  assert.match(nativeCss, /\.contracts-mobile-tabs\s*\{[\s\S]*?display:\s*none;/);
+  assert.match(
+    nativeCss,
+    /@media \(max-width: 900px\)\s*\{[\s\S]*?\.contracts-mobile-tabs\s*\{[\s\S]*?display:\s*grid;[\s\S]*?\.contracts-section\.is-mobile-hidden\s*\{[\s\S]*?display:\s*none;/,
+  );
+
   // ZERO raw Skills or Memory headings, and ZERO em dashes
   assert.doesNotMatch(html, /<h[1-6][^>]*>\s*Skills\s*<\/h[1-6]>/i);
   assert.doesNotMatch(html, /<h[1-6][^>]*>\s*Memory\s*<\/h[1-6]>/i);
   assert.doesNotMatch(html, /\bSkills\b/);
   assert.doesNotMatch(html, /\u2014/);
+  assert.doesNotMatch(nativeCss, /\u2014/);
 });
 
 test("3. ProfileSettings SSR renders quiet collapsible 'What your assistant remembers' section collapsed by default", async () => {

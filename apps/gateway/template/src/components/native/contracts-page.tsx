@@ -315,6 +315,7 @@ export function ContractsPage({
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [selectedContributor, setSelectedContributor] = useState<string>("All");
+  const [mobileTab, setMobileTab] = useState<"company" | "drafts">("company");
   const [inspected, setInspected] = useState<InspectableContract | null>(null);
 
   useEffect(() => {
@@ -410,36 +411,48 @@ export function ContractsPage({
           />
           <input
             type="search"
-            aria-label="Search company contracts"
-            placeholder="Search company contracts..."
+            aria-label="Search contracts and drafts"
+            placeholder="Search contracts and drafts..."
             value={query}
             onChange={(event) => setQuery(event.target.value)}
           />
         </div>
       </header>
 
-      {contributors.length > 1 && (
-        <div
-          className="contracts-filter-row"
-          role="group"
-          aria-label="Filter by contributor"
+      <div
+        className="contracts-mobile-tabs"
+        role="tablist"
+        aria-label="Contract sections"
+      >
+        <button
+          type="button"
+          role="tab"
+          id="contracts-tab-company"
+          aria-selected={mobileTab === "company"}
+          aria-controls="company-contracts-panel"
+          className={`contracts-mobile-tab ${mobileTab === "company" ? "is-active" : ""}`}
+          onClick={() => setMobileTab("company")}
         >
-          {["All", ...contributors].map((name) => {
-            const active = selectedContributor === name;
-            return (
-              <button
-                key={name}
-                type="button"
-                className={`contracts-filter-pill ${active ? "is-active" : ""}`}
-                aria-pressed={active}
-                onClick={() => setSelectedContributor(name)}
-              >
-                {name}
-              </button>
-            );
-          })}
-        </div>
-      )}
+          <span>Company Contracts</span>{" "}
+          <span className="contracts-mobile-tab-count">
+            ({filteredCompanyContracts.length})
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="contracts-tab-drafts"
+          aria-selected={mobileTab === "drafts"}
+          aria-controls="local-drafts-panel"
+          className={`contracts-mobile-tab ${mobileTab === "drafts" ? "is-active" : ""}`}
+          onClick={() => setMobileTab("drafts")}
+        >
+          <span>My Local Drafts</span>{" "}
+          <span className="contracts-mobile-tab-count">
+            ({filteredLocalDrafts.length})
+          </span>
+        </button>
+      </div>
 
       {error && (
         <p role="alert" className="contracts-alert">
@@ -447,78 +460,190 @@ export function ContractsPage({
         </p>
       )}
 
-      <section
-        className="contracts-section"
-        aria-labelledby="company-contracts-heading"
-      >
-        <div className="contracts-section-header">
-          <div className="contracts-section-title-group">
-            <h2 id="company-contracts-heading">Company Contracts</h2>
-            <span
-              className="contracts-count-badge"
-              aria-label={`${filteredCompanyContracts.length} company contracts`}
-            >
-              {filteredCompanyContracts.length}
-            </span>
-            <span className="contracts-pill contracts-pill-canonical">
-              <ShieldCheck size={12} aria-hidden="true" />
-              Canonical Company Truth
-            </span>
+      <div className="contracts-columns" data-mobile-tab={mobileTab}>
+        <section
+          id="company-contracts-panel"
+          className={`contracts-section contracts-section-company ${mobileTab === "company" ? "is-mobile-active" : "is-mobile-hidden"}`}
+          aria-labelledby="company-contracts-heading"
+        >
+          <div className="contracts-section-header">
+            <div className="contracts-section-title-group">
+              <h2 id="company-contracts-heading">Company Contracts</h2>
+              <span
+                className="contracts-count-badge"
+                aria-label={`${filteredCompanyContracts.length} company contracts`}
+              >
+                {filteredCompanyContracts.length}
+              </span>
+              <span className="contracts-pill contracts-pill-canonical">
+                <ShieldCheck size={12} aria-hidden="true" />
+                Canonical Company Truth
+              </span>
+            </div>
           </div>
-        </div>
 
-        {!data ? (
-          <div className="contracts-empty-state">
-            <p>Loading company contracts...</p>
+          {contributors.length > 1 && (
+            <div
+              className="contracts-filter-row"
+              role="group"
+              aria-label="Filter by contributor"
+            >
+              {["All", ...contributors].map((name) => {
+                const active = selectedContributor === name;
+                return (
+                  <button
+                    key={name}
+                    type="button"
+                    className={`contracts-filter-pill ${active ? "is-active" : ""}`}
+                    aria-pressed={active}
+                    onClick={() => setSelectedContributor(name)}
+                  >
+                    {name}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {!data ? (
+            <div className="contracts-empty-state">
+              <p>Loading company contracts...</p>
+            </div>
+          ) : filteredCompanyContracts.length === 0 ? (
+            <div className="contracts-empty-state">
+              <FileCheck2 size={20} aria-hidden="true" />
+              <p>
+                {normalizedQuery || selectedContributor !== "All"
+                  ? "No company contracts match your current search or filter."
+                  : "No approved company contracts are published yet. Approved team workflows promoted through Fleet Admin will appear here automatically."}
+              </p>
+            </div>
+          ) : (
+            <div className="contracts-grid contracts-grid-company">
+              {filteredCompanyContracts.map((contract) => {
+                const shortRev = contract.trunkRevision
+                  ? contract.trunkRevision.slice(0, 8)
+                  : "";
+                const approvedDate = formatShortDate(contract.approvedAt);
+                return (
+                  <article
+                    key={contract.id}
+                    className="contracts-card contracts-card-company"
+                  >
+                    <div className="contracts-card-top">
+                      <h3 className="contracts-card-title">{contract.title}</h3>
+                      <span className="contracts-pill contracts-pill-approved">
+                        <CheckCircle2 size={11} aria-hidden="true" />
+                        Approved
+                      </span>
+                    </div>
+                    <p className="contracts-card-desc">
+                      {contract.description ||
+                        "Verified company contract ready to run in chat."}
+                    </p>
+                    <div className="contracts-card-meta">
+                      <span>
+                        Contributed by {contract.contributedBy || "Company"}
+                      </span>
+                      {shortRev && (
+                        <span
+                          className="contracts-rev-tag"
+                          title={contract.trunkRevision}
+                        >
+                          rev {shortRev}
+                        </span>
+                      )}
+                      {approvedDate && <span>{approvedDate}</span>}
+                    </div>
+                    <div className="contracts-card-actions">
+                      <button
+                        type="button"
+                        className="contracts-btn contracts-btn-secondary"
+                        onClick={() => setInspected(contract)}
+                      >
+                        <Eye size={14} aria-hidden="true" />
+                        Inspect
+                      </button>
+                      <button
+                        type="button"
+                        className="contracts-btn contracts-btn-primary"
+                        onClick={() =>
+                          dispatchPrefillToChat(
+                            buildRunContractPrompt(contract),
+                          )
+                        }
+                      >
+                        <Play size={14} aria-hidden="true" />
+                        Run in Chat
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        <section
+          id="local-drafts-panel"
+          className={`contracts-section contracts-section-drafts ${mobileTab === "drafts" ? "is-mobile-active" : "is-mobile-hidden"}`}
+          aria-labelledby="local-drafts-heading"
+        >
+          <div className="contracts-section-header">
+            <div className="contracts-section-title-group">
+              <h2 id="local-drafts-heading">My Local Drafts</h2>
+              <span
+                className="contracts-count-badge"
+                aria-label={`${filteredLocalDrafts.length} local drafts`}
+              >
+                {filteredLocalDrafts.length}
+              </span>
+              <span className="contracts-pill contracts-pill-private">
+                <Lock size={11} aria-hidden="true" />
+                Private to you · Local-First
+              </span>
+            </div>
           </div>
-        ) : filteredCompanyContracts.length === 0 ? (
-          <div className="contracts-empty-state">
-            <FileCheck2 size={20} aria-hidden="true" />
-            <p>
-              {normalizedQuery || selectedContributor !== "All"
-                ? "No company contracts match your current search or filter."
-                : "No approved company contracts are published yet. Approved team workflows promoted through Fleet Admin will appear here automatically."}
-            </p>
-          </div>
-        ) : (
-          <div className="contracts-grid">
-            {filteredCompanyContracts.map((contract) => {
-              const shortRev = contract.trunkRevision
-                ? contract.trunkRevision.slice(0, 8)
-                : "";
-              const approvedDate = formatShortDate(contract.approvedAt);
-              return (
+
+          {!data ? (
+            <div className="contracts-empty-state">
+              <p>Loading your private drafts...</p>
+            </div>
+          ) : filteredLocalDrafts.length === 0 ? (
+            <div className="contracts-empty-state">
+              <Lock size={18} aria-hidden="true" />
+              <p>
+                {normalizedQuery
+                  ? "No local drafts match your search."
+                  : "No private local drafts yet. Workflows you refine in your own workspace appear here until you submit them for company approval."}
+              </p>
+            </div>
+          ) : (
+            <div className="contracts-drafts-stack">
+              {filteredLocalDrafts.map((draft) => (
                 <article
-                  key={contract.id}
-                  className="contracts-card contracts-card-company"
+                  key={draft.id}
+                  className="contracts-card contracts-card-draft"
                 >
                   <div className="contracts-card-top">
-                    <h3 className="contracts-card-title">{contract.title}</h3>
-                    <span className="contracts-pill contracts-pill-approved">
-                      <CheckCircle2 size={11} aria-hidden="true" />
-                      Approved
+                    <h3 className="contracts-card-title">{draft.title}</h3>
+                    <span className="contracts-pill contracts-pill-draft">
+                      Local Draft
                     </span>
                   </div>
                   <p className="contracts-card-desc">
-                    {contract.description ||
-                      "Verified company contract ready to run in chat."}
+                    {draft.description ||
+                      "Private draft workflow stored only in your workspace."}
                   </p>
                   <div className="contracts-card-meta">
-                    <span>
-                      Contributed by {contract.contributedBy || "Company"}
-                    </span>
-                    {shortRev && (
-                      <span className="contracts-rev-tag" title={contract.trunkRevision}>
-                        rev {shortRev}
-                      </span>
-                    )}
-                    {approvedDate && <span>{approvedDate}</span>}
+                    <span>Private workspace</span>
+                    <span className="contracts-rev-tag">{draft.id}</span>
                   </div>
                   <div className="contracts-card-actions">
                     <button
                       type="button"
                       className="contracts-btn contracts-btn-secondary"
-                      onClick={() => setInspected(contract)}
+                      onClick={() => setInspected(draft)}
                     >
                       <Eye size={14} aria-hidden="true" />
                       Inspect
@@ -527,99 +652,19 @@ export function ContractsPage({
                       type="button"
                       className="contracts-btn contracts-btn-primary"
                       onClick={() =>
-                        dispatchPrefillToChat(buildRunContractPrompt(contract))
+                        dispatchPrefillToChat(buildSubmitDraftPrompt(draft))
                       }
                     >
-                      <Play size={14} aria-hidden="true" />
-                      Run in Chat
+                      <Send size={14} aria-hidden="true" />
+                      Submit to Company
                     </button>
                   </div>
                 </article>
-              );
-            })}
-          </div>
-        )}
-      </section>
-
-      <section
-        className="contracts-section contracts-section-drafts"
-        aria-labelledby="local-drafts-heading"
-      >
-        <div className="contracts-section-header">
-          <div className="contracts-section-title-group">
-            <h2 id="local-drafts-heading">My Local Drafts</h2>
-            <span
-              className="contracts-count-badge"
-              aria-label={`${filteredLocalDrafts.length} local drafts`}
-            >
-              {filteredLocalDrafts.length}
-            </span>
-            <span className="contracts-pill contracts-pill-private">
-              <Lock size={11} aria-hidden="true" />
-              Private to you · Local-First
-            </span>
-          </div>
-        </div>
-
-        {!data ? (
-          <div className="contracts-empty-state">
-            <p>Loading your private drafts...</p>
-          </div>
-        ) : filteredLocalDrafts.length === 0 ? (
-          <div className="contracts-empty-state">
-            <Lock size={18} aria-hidden="true" />
-            <p>
-              {normalizedQuery
-                ? "No local drafts match your search."
-                : "No private local drafts yet. Workflows you refine in your own workspace appear here until you submit them for company approval."}
-            </p>
-          </div>
-        ) : (
-          <div className="contracts-grid">
-            {filteredLocalDrafts.map((draft) => (
-              <article
-                key={draft.id}
-                className="contracts-card contracts-card-draft"
-              >
-                <div className="contracts-card-top">
-                  <h3 className="contracts-card-title">{draft.title}</h3>
-                  <span className="contracts-pill contracts-pill-draft">
-                    Local Draft
-                  </span>
-                </div>
-                <p className="contracts-card-desc">
-                  {draft.description ||
-                    "Private draft workflow stored only in your workspace."}
-                </p>
-                <div className="contracts-card-meta">
-                  <span>Private workspace</span>
-                  <span className="contracts-rev-tag">{draft.id}</span>
-                </div>
-                <div className="contracts-card-actions">
-                  <button
-                    type="button"
-                    className="contracts-btn contracts-btn-secondary"
-                    onClick={() => setInspected(draft)}
-                  >
-                    <Eye size={14} aria-hidden="true" />
-                    Inspect
-                  </button>
-                  <button
-                    type="button"
-                    className="contracts-btn contracts-btn-primary"
-                    onClick={() =>
-                      dispatchPrefillToChat(buildSubmitDraftPrompt(draft))
-                    }
-                  >
-                    <Send size={14} aria-hidden="true" />
-                    Submit to Company
-                  </button>
-                </div>
-              </article>
-            ))}
-          </div>
-        )}
-      </section>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
 
       {inspected &&
         (() => {

@@ -853,4 +853,58 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
     assert.equal(disabledEnv.has("OMOS_CONTRACT_REVIEW_MODEL"), false);
     assert.equal(disabledEnv.get("OMOS_TRUNK_CONTRACT_REVIEW"), "0");
   });
+
+  it("replicates live company.fossil, personal.fossil, and dynamically discovered per-actor personal.fossil DBs with /tmp meta-path", () => {
+    for (const cloud of ["gcp", "hetzner", "kubernetes"]) {
+      const fleet = new OmniSeedFleet(`ls-${cloud}`, {
+        cloud,
+        publicHost: "app.acme.example.com",
+      });
+
+      const lsCm = findK8s(fleet.resources, "ConfigMap", "litestream-config");
+      assert.ok(lsCm, `Missing litestream-config ConfigMap for ${cloud}`);
+      const lsCfg = String(lsCm.properties.data["litestream.yml"]);
+      assert.ok(lsCfg.includes("/data/omos-home/.fx/instances/company.fossil"));
+      assert.ok(lsCfg.includes("/data/omos-home/.fx/instances/personal.fossil"));
+      assert.ok(lsCfg.includes("path: omos/instances/company.fossil"));
+      assert.ok(lsCfg.includes("path: omos/instances/personal.fossil"));
+      assert.ok(lsCfg.includes("meta-path: /tmp/litestream-meta/company"));
+      assert.ok(lsCfg.includes("meta-path: /tmp/litestream-meta/personal"));
+      assert.ok(lsCfg.includes("retention: 168h"));
+      assert.ok(lsCfg.includes("snapshot-interval: 6h"));
+      assert.equal(lsCfg.includes("/data/workspace/omos/omos.fossil"), false);
+      assert.equal(lsCfg.includes("threads.sqlite"), false);
+
+      const gw = findK8s(fleet.resources, "StatefulSet", "gateway");
+      assert.ok(gw, `Missing gateway StatefulSet for ${cloud}`);
+      const podSpec = gw.properties.spec.template.spec;
+
+      const tmpVol = (podSpec.volumes || []).find((v) => v.name === "tmp");
+      assert.equal(tmpVol?.emptyDir?.sizeLimit, "2Gi");
+
+      const initRestore = (podSpec.initContainers || []).find((c) => c.name === "litestream-restore");
+      assert.ok(initRestore, `Missing litestream-restore initContainer for ${cloud}`);
+      const initScript = initRestore.args.join("\n");
+      assert.ok(initScript.includes("/data/omos-home/.fx/instances/company.fossil"));
+      assert.ok(initScript.includes("/data/omos-home/.fx/instances/personal.fossil"));
+      assert.ok(
+        initScript.indexOf("/data/omos-home/.fx/instances/company.fossil") <
+          initScript.indexOf("chmod 0700 /data/omos-home/.fx/instances"),
+        `litestream-restore must restore DBs before locking 0700/0600 permissions (${cloud})`,
+      );
+      assert.equal(initScript.includes("/data/workspace/omos/omos.fossil"), false);
+      assert.equal(initScript.includes("threads.sqlite"), false);
+      assert.ok((initRestore.volumeMounts || []).some((m) => m.name === "tmp" && m.mountPath === "/tmp"));
+
+      const sidecar = (podSpec.containers || []).find((c) => c.name === "litestream");
+      assert.ok(sidecar, `Missing litestream sidecar for ${cloud}`);
+      const sidecarScript = sidecar.args.join("\n");
+      assert.ok(sidecarScript.includes("/data/omos-home/actors/*/.fx/instances/personal.fossil"));
+      assert.ok(sidecarScript.includes("/tmp/litestream-runtime.yml"));
+      assert.ok(sidecarScript.includes("meta-path: /tmp/litestream-meta/actor-%s"));
+      assert.ok(sidecarScript.includes("path: omos/actors/%s/personal.fossil"));
+      assert.ok(sidecarScript.includes("trap cleanup TERM INT"));
+      assert.ok((sidecar.volumeMounts || []).some((m) => m.name === "tmp" && m.mountPath === "/tmp"));
+    }
+  });
 });
