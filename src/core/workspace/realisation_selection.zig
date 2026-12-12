@@ -66,7 +66,8 @@ const PrecedentStats = struct {
 /// Classify whether a work prompt requests software changes (`coding_task`) or
 /// operational, browser, research, and document delivery (`general_task`).
 pub fn classifyDeliverable(prompt: []const u8) ?request_plan.Capability {
-    const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
+    const clean = @import("request_routing.zig").userRequestText(prompt);
+    const trimmed = std.mem.trim(u8, clean, " \t\r\n");
     if (trimmed.len == 0) return null;
 
     const has_browser_signal = containsAnyIgnoreCase(trimmed, &.{
@@ -230,7 +231,9 @@ pub const ExistingRealisation = struct {
 /// A plain first chat message never contains one of these, so it stays direct
 /// and conversational by default.
 pub fn hasExplicitBackgroundIntent(prompt: []const u8) bool {
-    return containsAnyIgnoreCase(prompt, &.{
+    const clean = @import("request_routing.zig").userRequestText(prompt);
+    if (clean.len == 0) return false;
+    return containsAnyIgnoreCase(clean, &.{
         "in the background",
         "in background",
         "as a background",
@@ -1011,7 +1014,9 @@ pub const browser_execution_guidance =
     "- Strict factual grounding: Every name, job title, company, date, rate, skill, and project claim in outbound messages, prospect tables, and CVs must match the inspected source profile and target page verbatim. In CVs and messages, never claim the candidate 'runs' or 'leads' a business description (such as Example Systems) or list it as a 'Current' employment entry under Experience when no employment title or dates are supplied, and never expand 'Designed ...' into 'Designed and implemented ...'.\n";
 
 pub fn hasBrowserTaskSignal(prompt: []const u8) bool {
-    return containsAnyIgnoreCase(prompt, &.{
+    const clean = @import("request_routing.zig").userRequestText(prompt);
+    if (clean.len == 0) return false;
+    return containsAnyIgnoreCase(clean, &.{
         "browseros",
         "browseros-neo",
         "browseros neo",

@@ -30,7 +30,9 @@ fn saveFocus(manager: workspace.Manager, session: []const u8, task: ?[]const u8,
     try manager.saveCommunications(&.{.{ .key = id, .expected = if (raw) |previous| try workspace.hash(manager.alloc, previous) else null, .content = bytes }});
 }
 pub fn isConversationalGreeting(message: []const u8) bool {
-    const trimmed = std.mem.trim(u8, message, " \t\r\n!?.");
+    const clean = @import("request_routing.zig").userRequestText(message);
+    const effective = if (clean.len > 0) clean else message;
+    const trimmed = std.mem.trim(u8, effective, " \t\r\n!?.");
     for ([_][]const u8{
         "hi",
         "hello",
@@ -50,8 +52,10 @@ pub fn isConversationalGreeting(message: []const u8) bool {
     return false;
 }
 
-fn isBareContinue(message: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, message, " \t\r\n"), "continue");
+pub fn isBareContinue(message: []const u8) bool {
+    const clean = @import("request_routing.zig").userRequestText(message);
+    const effective = if (clean.len > 0) clean else message;
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, effective, " \t\r\n"), "continue");
 }
 
 fn isCompletedAndPublished(manager: workspace.Manager, task: workspace.Task) !bool {
@@ -60,8 +64,11 @@ fn isCompletedAndPublished(manager: workspace.Manager, task: workspace.Task) !bo
 
 fn sameRequest(a: []const u8, b: []const u8) bool {
     if (isConversationalGreeting(a)) return false;
-    var left = std.mem.tokenizeAny(u8, a, " \t\r\n");
-    var right = std.mem.tokenizeAny(u8, b, " \t\r\n");
+    const routing = @import("request_routing.zig");
+    const clean_a = routing.userRequestText(a);
+    const clean_b = routing.userRequestText(b);
+    var left = std.mem.tokenizeAny(u8, if (clean_a.len > 0) clean_a else a, " \t\r\n");
+    var right = std.mem.tokenizeAny(u8, if (clean_b.len > 0) clean_b else b, " \t\r\n");
     while (left.next()) |word| if (!std.ascii.eqlIgnoreCase(word, right.next() orelse return false)) return false;
     return right.next() == null;
 }
@@ -243,40 +250,84 @@ pub fn findRecyclableContract(
 }
 
 pub fn resolve(manager: workspace.Manager, session: []const u8, message: []const u8, history: []const types.ChatMessage, cancel: *std.atomic.Value(bool)) !Admission {
+    return resolveWithRoute(manager, session, message, history, null, cancel);
+}
+
+pub fn resolveWithRoute(
+    manager: workspace.Manager,
+    session: []const u8,
+    message: []const u8,
+    history: []const types.ChatMessage,
+    precomputed_route: ?@import("request_routing.zig").Route,
+    cancel: *std.atomic.Value(bool),
+) !Admission {
+    const routing = @import("request_routing.zig");
+    const clean_message = routing.userRequestText(message);
+    const effective_message = if (clean_message.len > 0) clean_message else message;
     const active = try manager.active(session);
     const raw = try manager.communication(try focusKey(manager, session));
     const focus = if (raw) |bytes| try std.json.parseFromSliceLeaky(Focus, manager.alloc, bytes, .{}) else Focus{ .task = null };
-    if (isConversationalGreeting(message)) {
+    if (isConversationalGreeting(effective_message)) {
         if (focus.pending) try saveFocus(manager, session, null, false);
         return .{};
     }
+
+    const continuing = isBareContinue(effective_message);
+    const read_only_route = if (precomputed_route) |r| (r == .conversation or r == .retrieval) else false;
+
     var selected: ?workspace.Task = null;
     var duplicate = false;
+    var explicit_id_match = false;
     var matches: usize = 0;
     var choices: std.ArrayList(u8) = .empty;
     // Explicit IDs and exact repeated objectives do not require inference.
     // Multiple matches are genuinely ambiguous, even if one is more recent.
     for (try manager.tasks()) |task| {
         if (task.authority != null or task.parent_task_id != null) continue;
-        const exact = sameRequest(message, task.definition.objective);
-        if (!exact and std.mem.find(u8, message, task.id) == null) continue;
+        const exact = sameRequest(effective_message, task.definition.objective);
+        const has_id = std.mem.find(u8, effective_message, task.id) != null;
+        if (!exact and !has_id) continue;
         selected = task;
         duplicate = exact;
+        explicit_id_match = explicit_id_match or has_id;
         matches += 1;
         if (matches <= 8) try choices.appendSlice(manager.alloc, try manager.alloc.print("\n{s} ({s})", .{ task.id, @tagName(task.state) }));
     }
-    if (duplicate and classification.configured()) {
-        const routed = @import("request_routing.zig").decide(manager.alloc, message, history, cancel) catch null;
-        if (routed) |decision| {
-            if (decision.route == .conversation or decision.route == .retrieval) {
-                selected = null;
-                duplicate = false;
-                matches = 0;
-                choices.clearRetainingCapacity();
-                if (focus.pending) try saveFocus(manager, session, null, false);
-                return .{};
-            }
+
+    // Read-only conversation or retrieval questions must never attach, resume,
+    // or amend an active execution contract. If the user explicitly named a
+    // single contract ID, bind it only as a read-only lookup_task.
+    if (read_only_route and !continuing) {
+        if (focus.pending) try saveFocus(manager, session, null, false);
+        if (explicit_id_match and matches == 1) {
+            if (selected) |task| return .{ .lookup_task = task.id };
         }
+        return .{};
+    }
+
+    var cached_route: ?routing.Route = precomputed_route;
+    const RouteCheck = struct {
+        fn isReadOnly(
+            mgr: workspace.Manager,
+            msg: []const u8,
+            hist: []const types.ChatMessage,
+            cached: *?routing.Route,
+            cancel_flag: *std.atomic.Value(bool),
+        ) bool {
+            if (cached.*) |r| return r == .conversation or r == .retrieval;
+            if (!classification.configured()) return false;
+            const routed = routing.decide(mgr.alloc, msg, hist, cancel_flag) catch null;
+            if (routed) |decision| {
+                cached.* = decision.route;
+                return decision.route == .conversation or decision.route == .retrieval;
+            }
+            return false;
+        }
+    };
+
+    if (duplicate and RouteCheck.isReadOnly(manager, effective_message, history, &cached_route, cancel)) {
+        if (focus.pending) try saveFocus(manager, session, null, false);
+        return .{};
     }
     if (matches > 1) {
         try saveFocus(manager, session, null, true);
@@ -299,13 +350,9 @@ pub fn resolve(manager: workspace.Manager, session: []const u8, message: []const
                 matches += 1;
             }
             if (matches > 1) {
-                if (classification.configured()) {
-                    if (@import("request_routing.zig").decide(manager.alloc, message, history, cancel) catch null) |decision| {
-                        if (decision.route == .conversation or decision.route == .retrieval) {
-                            if (focus.pending) try saveFocus(manager, session, null, false);
-                            return .{};
-                        }
-                    }
+                if (RouteCheck.isReadOnly(manager, effective_message, history, &cached_route, cancel)) {
+                    if (focus.pending) try saveFocus(manager, session, null, false);
+                    return .{};
                 }
                 return .{ .response = "The previous answer mentioned several contracts. Specify which contract you want to continue." };
             }
@@ -313,13 +360,9 @@ pub fn resolve(manager: workspace.Manager, session: []const u8, message: []const
         }
     }
     if (selected == null and focus.pending) {
-        if (classification.configured()) {
-            if (@import("request_routing.zig").decide(manager.alloc, message, history, cancel) catch null) |decision| {
-                if (decision.route == .conversation or decision.route == .retrieval) {
-                    try saveFocus(manager, session, null, false);
-                    return .{};
-                }
-            }
+        if (RouteCheck.isReadOnly(manager, effective_message, history, &cached_route, cancel)) {
+            try saveFocus(manager, session, null, false);
+            return .{};
         }
         return .{ .response = "Several contracts were in scope. Specify a contract ID, or use /task new to start separate work." };
     }
@@ -330,8 +373,7 @@ pub fn resolve(manager: workspace.Manager, session: []const u8, message: []const
         const state = try channels.status(manager, task);
         return .{ .response = try manager.alloc.print("This request already has contract {s}.\n{s}\nYou can continue this contract, ask for its status, change its requirements, or explicitly start separate work.", .{ task.id, model.text(state, "text") }) };
     }
-    const continuing = isBareContinue(message);
-    const explicit_id_ref = std.mem.find(u8, message, task.id) != null;
+    const explicit_id_ref = std.mem.find(u8, effective_message, task.id) != null;
     if (try isCompletedAndPublished(manager, task)) {
         // Completed contracts are immutable. Unless the user explicitly typed
         // bare "continue" or referenced the completed contract ID, clear the
@@ -341,9 +383,14 @@ pub fn resolve(manager: workspace.Manager, session: []const u8, message: []const
             return .{ .independent = true };
         }
     }
-    const choice: Intent = if (continuing) .@"resume" else if (classification.configured()) try channels.interpretIntent(manager, task, message, cancel) else return .{};
+    if (!continuing and RouteCheck.isReadOnly(manager, effective_message, history, &cached_route, cancel)) {
+        if (focus.pending) try saveFocus(manager, session, null, false);
+        if (explicit_id_ref) return .{ .lookup_task = task.id };
+        return .{};
+    }
+    const choice: Intent = if (continuing) .@"resume" else if (classification.configured()) try channels.interpretIntent(manager, task, effective_message, cancel) else return .{};
     if (choice == .clarify) return .{ .unresolved_task = task.id };
-    return apply(manager, session, message, task.id, choice);
+    return apply(manager, session, effective_message, task.id, choice);
 }
 
 pub fn apply(manager: workspace.Manager, session: []const u8, message: []const u8, id: []const u8, choice: Intent) !Admission {
@@ -656,4 +703,92 @@ test "natural follow-up after an accepted published contract clears stale focus 
     try std.testing.expect(!bare_continue.independent);
     try std.testing.expect(bare_continue.response != null);
     try std.testing.expect(std.mem.find(u8, bare_continue.response.?, "is already completed") != null);
+}
+
+test "read-only status questions never attach an active execution contract while explicit continuation resumes it" {
+    const io = @import("../shared/io.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, project_dir);
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "omos.fossil" });
+
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io.environMap();
+    io.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io.setEnvironMap(prev);
+
+    var writer_queue: workspace.WriterQueue = .{};
+    defer writer_queue.deinit();
+
+    var manager = try workspace.Manager.init(alloc, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    const session = "session-active-stale-contract";
+    const task = try manager.start(session, project_dir, "Apply to 200 more contract roles", null);
+    try std.testing.expectEqual(.active, (try manager.loadTask(task.id)).state);
+    try saveFocus(manager, session, task.id, false);
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // 1. Read-only retrieval/conversation questions never attach or resume the active contract.
+    const wrapped_question =
+        "<thread_repo_status repo=\"actor:example\" current_branch=\"main\" trust=\"private\">\n" ++
+        "Branches (git status):\n" ++
+        "- stream/apply-more-contract-roles [completed] - Completed request: Apply to 200 more contract roles\n" ++
+        "- stream/open-page [completed] - Opened https://example.com in your browser\n" ++
+        "</thread_repo_status>\n\nAre there any outstanding applications?";
+    const outstanding = try resolveWithRoute(manager, session, wrapped_question, &.{}, .retrieval, &cancel);
+    try std.testing.expect(outstanding.task == null);
+    try std.testing.expect(!outstanding.continuing);
+    try std.testing.expect(outstanding.unresolved_task == null);
+    try std.testing.expect(outstanding.new_goal == null);
+    try std.testing.expect(outstanding.response == null);
+
+    const remaining = try resolveWithRoute(manager, session, "What is left to do?", &.{}, .retrieval, &cancel);
+    try std.testing.expect(remaining.task == null);
+    try std.testing.expect(!remaining.continuing);
+    try std.testing.expect(remaining.unresolved_task == null);
+    try std.testing.expect(remaining.response == null);
+
+    const chat = try resolveWithRoute(manager, session, "Explain how retrieval works", &.{}, .conversation, &cancel);
+    try std.testing.expect(chat.task == null);
+    try std.testing.expect(!chat.continuing);
+    try std.testing.expect(chat.unresolved_task == null);
+
+    // 2. Explicit .status intent returns lookup_task only, never attaching or resuming the contract.
+    const status_only = try apply(manager, session, "Are there any outstanding applications?", task.id, .status);
+    try std.testing.expectEqualStrings(task.id, status_only.lookup_task.?);
+    try std.testing.expect(status_only.task == null);
+    try std.testing.expect(!status_only.continuing);
+    try std.testing.expect(status_only.new_goal == null);
+
+    // 3. Explicit continuation ("continue" and explicit resume) still resumes the active contract cleanly.
+    const bare_continue = try resolveWithRoute(manager, session, "continue", &.{}, .work, &cancel);
+    try std.testing.expectEqualStrings(task.id, bare_continue.task.?);
+    try std.testing.expect(bare_continue.continuing);
+    try std.testing.expect(bare_continue.lookup_task == null);
+    try std.testing.expect(bare_continue.response == null);
+
+    const wrapped_continue = try resolveWithRoute(
+        manager,
+        session,
+        "<thread_repo_status repo=\"actor:example\" current_branch=\"main\">status</thread_repo_status>\n\ncontinue",
+        &.{},
+        .work,
+        &cancel,
+    );
+    try std.testing.expectEqualStrings(task.id, wrapped_continue.task.?);
+    try std.testing.expect(wrapped_continue.continuing);
+
+    const explicit_resume = try apply(manager, session, "keep applying to the remaining roles", task.id, .@"resume");
+    try std.testing.expectEqualStrings(task.id, explicit_resume.task.?);
+    try std.testing.expect(explicit_resume.continuing);
+    try std.testing.expect(explicit_resume.lookup_task == null);
 }
