@@ -369,9 +369,25 @@ pub fn resolveWithRoute(
     const task = selected orelse return .{};
     if (task.authority != null or task.parent_task_id != null) return .{};
     if (duplicate) {
+        const completed = try isCompletedAndPublished(manager, task);
+        const active_worker = try manager.backgroundRecord(task.id);
+        const worker_running = if (active_worker) |worker|
+            (worker.state == .queued or worker.state == .starting or worker.state == .running)
+        else
+            false;
+        if (!completed and !worker_running) {
+            try saveFocus(manager, session, task.id, false);
+            return .{ .task = task.id, .continuing = true };
+        }
         try saveFocus(manager, session, task.id, true);
         const state = try channels.status(manager, task);
-        return .{ .response = try manager.alloc.print("This request already has contract {s}.\n{s}\nYou can continue this contract, ask for its status, change its requirements, or explicitly start separate work.", .{ task.id, model.text(state, "text") }) };
+        const raw_status = model.text(state, "text");
+        const clean_status = routing.userRequestText(raw_status);
+        const display_status = if (clean_status.len > 0) clean_status else raw_status;
+        if (worker_running) {
+            return .{ .response = try manager.alloc.print("Contract {s} is already running in the background.\n{s}", .{ task.id, display_status }) };
+        }
+        return .{ .response = try manager.alloc.print("This request already has completed contract {s}.\n{s}\nYou can ask for its results or explicitly start separate work.", .{ task.id, display_status }) };
     }
     const explicit_id_ref = std.mem.find(u8, effective_message, task.id) != null;
     if (try isCompletedAndPublished(manager, task)) {
@@ -791,4 +807,57 @@ test "read-only status questions never attach an active execution contract while
     try std.testing.expectEqualStrings(task.id, explicit_resume.task.?);
     try std.testing.expect(explicit_resume.continuing);
     try std.testing.expect(explicit_resume.lookup_task == null);
+}
+
+test "retrying a paused or interrupted duplicate contract auto-resumes cleanly and never emits internal XML" {
+    const io = @import("../shared/io.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, project_dir);
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "omos.fossil" });
+
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io.environMap();
+    io.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io.setEnvironMap(prev);
+
+    var writer_queue: workspace.WriterQueue = .{};
+    defer writer_queue.deinit();
+
+    var manager = try workspace.Manager.init(alloc, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    const session = "session-retry-interrupted";
+    const wrapped_goal =
+        "<branch_handoff repo=\"dm:123\" branch=\"stream/uk-visa\">Prior turn interrupted</branch_handoff>\n\n" ++
+        "Draft UK Skilled Worker visa sponsorship checklist";
+    const task = try manager.start(session, project_dir, wrapped_goal, null);
+
+    // Objective stored in Fossil must never bake internal XML envelopes.
+    try std.testing.expect(std.mem.find(u8, task.definition.objective, "<branch_handoff") == null);
+    try std.testing.expectEqualStrings("Draft UK Skilled Worker visa sponsorship checklist", task.definition.objective);
+
+    // Pause the task (simulating an interrupted/paused turn with no background worker).
+    _ = try manager.setState(task.id, .paused);
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // Retrying the exact same request (even wrapped in <branch_handoff>) auto-resumes seamlessly.
+    const retried = try resolveWithRoute(manager, session, wrapped_goal, &.{}, .work, &cancel);
+    try std.testing.expect(retried.response == null);
+    try std.testing.expectEqualStrings(task.id, retried.task.?);
+    try std.testing.expect(retried.continuing);
+
+    // Also verify status() text never leaks <branch_handoff> XML.
+    const status_val = try channels.status(manager, try manager.loadTask(task.id));
+    const status_text = model.text(status_val, "text");
+    try std.testing.expect(std.mem.find(u8, status_text, "<branch_handoff") == null);
+    try std.testing.expect(std.mem.find(u8, status_text, "Draft UK Skilled Worker visa sponsorship checklist") != null);
 }

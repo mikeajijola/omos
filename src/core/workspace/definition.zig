@@ -214,6 +214,61 @@ pub fn validate(alloc: Allocator, bytes: []const u8) !Report {
     return .{ .valid = true, .hash = declaration.hash };
 }
 
+fn isCapabilityRubricExtensionKey(key: []const u8) bool {
+    return std.mem.eql(u8, key, "outcome") or
+        std.mem.eql(u8, key, "autonomy_tier") or
+        std.mem.eql(u8, key, "rubric_path") or
+        std.mem.eql(u8, key, "rubric_summary");
+}
+
+fn validRubricPath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 240 or !std.unicode.utf8ValidateSlice(path)) return false;
+    if (!std.mem.startsWith(u8, path, "rubrics/") or !std.mem.endsWith(u8, path, ".json")) return false;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or part[0] == '.') return false;
+        for (part) |ch| if (ch < 32 or ch == 127 or ch == '\\') return false;
+    }
+    return true;
+}
+
+fn validateCapabilityRubricExtensions(value: Value) !void {
+    for (items(spec(value), "capabilities")) |cap| {
+        if (field(cap, "outcome")) |raw_outcome| {
+            if (raw_outcome != .string) return error.InvalidOmniformDeclaration;
+            const s = raw_outcome.string;
+            if (s.len == 0 or s.len > 280 or !std.unicode.utf8ValidateSlice(s) or std.mem.trim(u8, s, " \t").len == 0) return error.InvalidOmniformDeclaration;
+            for (s) |ch| if (ch < 32 or ch == 127) return error.InvalidOmniformDeclaration;
+        }
+        if (field(cap, "autonomy_tier")) |raw_tier| {
+            if (raw_tier != .string) return error.InvalidOmniformDeclaration;
+            const s = raw_tier.string;
+            if (!std.mem.eql(u8, s, "autonomous") and !std.mem.eql(u8, s, "online_gated") and !std.mem.eql(u8, s, "draft_only")) {
+                return error.InvalidOmniformDeclaration;
+            }
+        }
+        if (field(cap, "rubric_path")) |raw_path| {
+            if (raw_path != .string or !validRubricPath(raw_path.string)) return error.InvalidOmniformDeclaration;
+        }
+        if (field(cap, "rubric_summary")) |raw_summary| {
+            if (raw_summary != .object or raw_summary.object.count() != 4) return error.InvalidOmniformDeclaration;
+            for ([_][]const u8{ "hard_gates", "quality_criteria", "approval_gates" }) |count_key| {
+                const count_val = raw_summary.object.get(count_key) orelse return error.InvalidOmniformDeclaration;
+                if (count_val != .integer or count_val.integer < 0) return error.InvalidOmniformDeclaration;
+            }
+            const thresh_val = raw_summary.object.get("pass_threshold") orelse return error.InvalidOmniformDeclaration;
+            const thresh: f64 = switch (thresh_val) {
+                .float => |f| f,
+                .integer => |i| @floatFromInt(i),
+                else => return error.InvalidOmniformDeclaration,
+            };
+            if (std.math.isNan(thresh) or std.math.isInf(thresh) or thresh < 0.5 or thresh > 1.0) {
+                return error.InvalidOmniformDeclaration;
+            }
+        }
+    }
+}
+
 pub fn parse(alloc: Allocator, bytes: []const u8) !Declaration {
     if (bytes.len > 1_000_000) return error.DeclarationTooLarge;
     const value = (try std.json.parseFromSlice(Value, alloc, bytes, .{ .allocate = .alloc_always })).value;
@@ -225,10 +280,32 @@ pub fn parse(alloc: Allocator, bytes: []const u8) !Declaration {
     var declaration_spec: std.json.ObjectMap = .empty;
     if (value != .object or spec(value) != .object) return error.InvalidWorkspaceDefinition;
     var iterator = spec(value).object.iterator();
-    while (iterator.next()) |entry| if (!std.mem.eql(u8, entry.key_ptr.*, "semantic")) try declaration_spec.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+    while (iterator.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, "semantic")) continue;
+        if (std.mem.eql(u8, entry.key_ptr.*, "capabilities") and entry.value_ptr.* == .array) {
+            var stripped_caps = std.json.Array.init(alloc);
+            for (entry.value_ptr.array.items) |cap| {
+                if (cap == .object) {
+                    var cap_copy: std.json.ObjectMap = .empty;
+                    var cap_it = cap.object.iterator();
+                    while (cap_it.next()) |cap_entry| {
+                        if (isCapabilityRubricExtensionKey(cap_entry.key_ptr.*)) continue;
+                        try cap_copy.put(alloc, cap_entry.key_ptr.*, cap_entry.value_ptr.*);
+                    }
+                    try stripped_caps.append(.{ .object = cap_copy });
+                } else {
+                    try stripped_caps.append(cap);
+                }
+            }
+            try declaration_spec.put(alloc, entry.key_ptr.*, .{ .array = stripped_caps });
+            continue;
+        }
+        try declaration_spec.put(alloc, entry.key_ptr.*, entry.value_ptr.*);
+    }
     iterator = value.object.iterator();
     while (iterator.next()) |entry| try source.put(alloc, entry.key_ptr.*, if (std.mem.eql(u8, entry.key_ptr.*, "spec")) .{ .object = declaration_spec } else entry.value_ptr.*);
     if (!(try schema.validate(alloc, upstream_schema, .{ .object = source })).valid) return error.InvalidOmniformDeclaration;
+    try validateCapabilityRubricExtensions(value);
     if (field(spec(value), "governance") != null) return error.UnsupportedGitGovernance;
     if (field(spec(value), "stewardship")) |stewardship| if (field(stewardship, "autonomy") != null) return error.UnsupportedGitStewardship;
     try references(alloc, value);

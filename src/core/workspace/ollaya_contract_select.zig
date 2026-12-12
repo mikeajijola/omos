@@ -439,7 +439,8 @@ pub fn prefilterCandidates(
         const id = definition.text(capability, "id");
         if (id.len == 0) continue;
         const name = definition.text(capability, "name");
-        const description = definition.text(capability, "description");
+        const outcome = std.mem.trim(u8, definition.text(capability, "outcome"), " \t\r\n");
+        const description = if (outcome.len > 0) outcome else definition.text(capability, "description");
 
         var starter_slot: ?usize = null;
         for (starter_ids, 0..) |starter_id, idx| {
@@ -662,6 +663,7 @@ const TestPromotedSpec = struct {
     id: []const u8,
     name: []const u8,
     description: []const u8,
+    outcome: ?[]const u8 = null,
     realisation_id: []const u8,
 };
 
@@ -688,6 +690,9 @@ fn buildTestDeclarationWithPromoted(
         try cap_obj.put(alloc, "id", .{ .string = extra.id });
         try cap_obj.put(alloc, "name", .{ .string = extra.name });
         try cap_obj.put(alloc, "description", .{ .string = extra.description });
+        if (extra.outcome) |outcome| {
+            try cap_obj.put(alloc, "outcome", .{ .string = outcome });
+        }
         try cap_obj.put(alloc, "requires", .{ .array = reqs });
         try cap_obj.put(alloc, "realisations", .{ .array = real_refs });
         try caps.array.append(.{ .object = cap_obj });
@@ -867,4 +872,39 @@ test "ollaya prefilterCandidates enforces Top-12 dynamic cap, deterministic orde
     const q = try buildQuestionForPrompt(alloc, decl, prompt);
     try std.testing.expectEqual(@as(usize, MAX_DYNAMIC_CANDIDATES + 3 + 2), q.choices.len);
     try classification.validate(.{ .state = .{ .string = prompt }, .questions = (&q)[0..1] });
+}
+
+test "ollaya prefilterCandidates prefers capability outcome over description in scoring and summaries" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const extras = [_]TestPromotedSpec{
+        .{
+            .id = "tribunal_assessment",
+            .name = "Tribunal Assessment",
+            .description = "Author a generic markdown playbook at skills/tribunal/SKILL.md.",
+            .outcome = "Assess unfair dismissal claims, limitation deadlines, and ACAS conciliation certificates.",
+            .realisation_id = "tribunal_assessment_skill",
+        },
+        .{
+            .id = "legacy_notes",
+            .name = "Legacy Notes",
+            .description = "Summarize routine meeting notes.",
+            .realisation_id = "legacy_notes_skill",
+        },
+    };
+
+    const decl = try buildTestDeclarationWithPromoted(alloc, &extras);
+    const candidates = try prefilterCandidates(alloc, decl, "Check unfair dismissal limitation deadline and ACAS certificate.");
+
+    try std.testing.expectEqualStrings("tribunal_assessment", candidates[0].id);
+    try std.testing.expect(candidates[0].score > candidates[1].score);
+    try std.testing.expect(std.mem.find(u8, candidates[0].summary, "unfair dismissal") != null);
+    try std.testing.expect(std.mem.find(u8, candidates[0].summary, "skills/tribunal") == null);
+    try std.testing.expect(candidates[0].summary.len <= MAX_DESCRIPTION_CHARS);
+
+    // Fallback to description when outcome is absent.
+    try std.testing.expectEqualStrings("legacy_notes", candidates[1].id);
+    try std.testing.expect(std.mem.find(u8, candidates[1].summary, "Summarize routine meeting notes.") != null);
 }

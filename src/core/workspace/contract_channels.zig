@@ -116,11 +116,16 @@ pub fn execute(manager: workspace.Manager, request: Request, trusted: bool) !std
     };
 }
 
+fn cleanObjectiveText(raw: []const u8) []const u8 {
+    const clean = @import("request_routing.zig").userRequestText(raw);
+    return if (clean.len > 0) clean else raw;
+}
+
 fn list(manager: workspace.Manager, offset: usize) !std.json.Value {
     var items: std.ArrayList(std.json.Value) = .empty;
     for (try manager.tasks()) |task| {
         if (task.authority != null or task.parent_task_id != null) continue;
-        try items.append(manager.alloc, try value(manager.alloc, .{ .task = task.id, .objective = task.definition.objective, .state = @tagName(task.state), .created_ms = task.created_at_ms }));
+        try items.append(manager.alloc, try value(manager.alloc, .{ .task = task.id, .objective = cleanObjectiveText(task.definition.objective), .state = @tagName(task.state), .created_ms = task.created_at_ms }));
     }
     std.mem.sort(std.json.Value, items.items, {}, struct {
         fn less(_: void, a: std.json.Value, b: std.json.Value) bool {
@@ -159,13 +164,13 @@ pub fn status(manager: workspace.Manager, task: workspace.Task) !std.json.Value 
         const review = model.field(accepted, "review") orelse break :blk "";
         break :blk prefix(model.text(review, "candidate"), 3000);
     } else "";
-    const text = try a.print("{s}\nStatus: {s}. {s}{s}{s}{s}{s}", .{ task.definition.objective, state, description, if (reason.len > 0) "\nRecorded reason: " else "", reason, if (outcome.len > 0) "\nReviewed outcome: " else "", outcome });
+    const text = try a.print("{s}\nStatus: {s}. {s}{s}{s}{s}{s}", .{ cleanObjectiveText(task.definition.objective), state, description, if (reason.len > 0) "\nRecorded reason: " else "", reason, if (outcome.len > 0) "\nReviewed outcome: " else "", outcome });
     return value(a, .{ .task = task.id, .contract_version = task.definition.version, .state = state, .text = text, .published = published, .publication = publication, .revision = revision, .worker = worker, .execution = execution, .activity = if (worker) |entry| try @import("background_api.zig").activity(manager, entry) else @as(?std.json.Value, null), .outcome_counts = @as(?usize, null), .outcome_count_status = "unknown", .evidence_note = "Null outcome counts mean unknown, not zero. No outcome count is inferred from activity or publication state. Inspect contract evidence and submission receipts.", .history_prefix = try a.print("history/{s}/", .{task.id}) });
 }
 
 fn sameRequest(a: []const u8, b: []const u8) bool {
     if (@import("contract_admission.zig").isConversationalGreeting(a)) return false;
-    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, a, " \t\r\n"), std.mem.trim(u8, b, " \t\r\n"));
+    return std.ascii.eqlIgnoreCase(std.mem.trim(u8, cleanObjectiveText(a), " \t\r\n"), std.mem.trim(u8, cleanObjectiveText(b), " \t\r\n"));
 }
 
 fn sameOptional(a: ?[]const u8, b: ?[]const u8) bool {

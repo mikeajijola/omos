@@ -1297,12 +1297,61 @@ export class ThreadRepoStore {
     this.save(repo);
   }
 
+  interruptTurn({
+    repoId,
+    turnId,
+    status = "interrupted",
+    reason = "Turn interrupted",
+    assistantText = "",
+  }) {
+    if (!repoId || !turnId) return;
+    const repo = this.load(repoId);
+    const entry = repo.turnIndex[turnId];
+    const branch = entry?.branch || "main";
+    const now = new Date().toISOString();
+    const branchStatus = status === "paused" ? "paused" : "interrupted";
+    const reasonClean = compactSingleLine(
+      reason || (branchStatus === "paused" ? "Turn paused" : "Turn interrupted"),
+      240,
+    );
+    const boundedAssistant = compactSingleLine(
+      assistantText,
+      MAX_BRANCH_ASSISTANT_MSG_CHARS,
+    );
+
+    const inbound = repo.commits.findLast(
+      (c) => c.turnId === turnId && c.kind === "inbound",
+    );
+    if (inbound) inbound.status = branchStatus;
+
+    if (branch !== "main" && repo.branches[branch]) {
+      repo.branches[branch].status = branchStatus;
+      repo.branches[branch].error = reasonClean;
+      if (boundedAssistant) {
+        repo.branches[branch].lastAssistantMessage = boundedAssistant;
+      }
+      repo.branches[branch].updatedAt = now;
+    }
+
+    repo.commits.push({
+      id: "cmt-" + randomUUID().slice(0, 8),
+      turnId,
+      branch,
+      kind: branchStatus,
+      text: inbound?.text || "",
+      summary: reasonClean,
+      status: branchStatus,
+      at: now,
+    });
+    this.save(repo);
+  }
+
   sortedBranches(repoId) {
     const repo = this.load(repoId);
     const orderRank = (status) => {
       if (status === "running") return 0;
       if (status === "waiting") return 1;
-      if (status === "failed") return 2;
+      if (status === "failed" || status === "interrupted") return 2;
       if (status === "paused") return 3;
       return 4;
     };
@@ -1390,8 +1439,8 @@ export class ThreadRepoStore {
           (c) => c.branch === b.name && c.kind === "inbound",
         );
         const detail =
-          b.status === "failed" && b.error
-            ? `error: ${compactSingleLine(b.error, 120)}${b.lastAssistantMessage ? ` (last reply: ${compactSingleLine(b.lastAssistantMessage, 90)})` : ""}`
+          (b.status === "failed" || b.status === "interrupted" || b.status === "paused") && b.error
+            ? `${b.status === "failed" ? "error" : b.status}: ${compactSingleLine(b.error, 120)}${b.lastAssistantMessage ? ` (last reply: ${compactSingleLine(b.lastAssistantMessage, 90)})` : ""}`
             : b.summary && b.status === "completed"
               ? compactSingleLine(b.summary, 140)
               : b.lastAssistantMessage
@@ -1427,7 +1476,7 @@ export class ThreadRepoStore {
       .filter(
         (c) =>
           isCommitVisible(c) &&
-          (["squash_merge", "failed", "waiting"].includes(c.kind) ||
+          (["squash_merge", "failed", "interrupted", "paused", "waiting"].includes(c.kind) ||
             (c.kind === "inbound" && c.status === "running")),
       )
       .slice(-6)

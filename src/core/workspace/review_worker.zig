@@ -37,6 +37,7 @@ pub fn perform(original: workspace.Manager, original_job: jobs.Job, model: Model
     job = try manager.loadReviewJob(task, job.id);
     try @import("company_authority.zig").authorizeTask(manager, task);
     var turn: managed.Turn = .{ .manager = manager, .task = task };
+    try turn.loadContractRubric(manager.alloc);
     const policy = if (task.model_basis) |basis| basis.execution.review else @import("definition.zig").ReviewPolicy.legacy;
     const remaining_ms = @max(1, @as(i64, policy.total_timeout_ms) - @max(0, io.milliTimestamp() - job.started_ms));
     const deadline = std.Io.Clock.Timestamp.fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(remaining_ms) });
@@ -75,6 +76,7 @@ pub fn perform(original: workspace.Manager, original_job: jobs.Job, model: Model
             .policy = policy,
             .token_spent = &token_spent,
             .managed_evidence = true,
+            .contract_rubric_section = if (turn.contract_rubric_review.len > 0) turn.contract_rubric_review else null,
             .request = .{
                 .credential = model.credential,
                 .model = model.model,

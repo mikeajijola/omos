@@ -226,6 +226,47 @@ interface UsageSummary {
   recentAudit: AuditEntry[];
 }
 
+interface ProposalHardGate {
+  id: string;
+  kind: string;
+  grader: string;
+  statement: string;
+}
+
+interface ProposalApprovalGate {
+  id: string;
+  role: string;
+  trigger: string;
+}
+
+interface ProposalRubric {
+  version?: string;
+  capability_id?: string;
+  outcome?: string;
+  autonomy_tier?: string;
+  pass_threshold?: number | null;
+  hard_gates?: ProposalHardGate[];
+  quality_criteria?: Array<{
+    id: string;
+    axis: string;
+    weight: number;
+    allow_unknown: boolean;
+    statement: string;
+  }>;
+  approval_gates?: ProposalApprovalGate[];
+}
+
+interface ProposalRubricSummary {
+  outcome?: string;
+  autonomyTier?: string;
+  hardGatesCount: number;
+  qualityCriteriaCount: number;
+  approvalGatesCount: number;
+  passThreshold?: number | null;
+  hardGates?: ProposalHardGate[];
+  approvalGates?: ProposalApprovalGate[];
+}
+
 interface ProposalRecord {
   id: string;
   kind?: string;
@@ -238,6 +279,8 @@ interface ProposalRecord {
   graphHash?: string;
   actorId?: string;
   files?: string[];
+  rubric?: ProposalRubric | null;
+  rubricSummary?: ProposalRubricSummary | null;
   trunkRevision?: string | null;
   repoId?: string;
   fromBranch?: string;
@@ -438,6 +481,54 @@ function formatRequester(requester: ProposalRecord["requestedBy"]): string {
   return "Workspace agent";
 }
 
+function formatProposalAutonomyTier(
+  raw?: string | null,
+): { label: string; className: string } | null {
+  const norm = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (norm === "online_gated") {
+    return {
+      label: "Online Gated",
+      className: "contracts-pill-tier-online-gated",
+    };
+  }
+  if (norm === "draft_only") {
+    return {
+      label: "Draft Only",
+      className: "contracts-pill-tier-draft-only",
+    };
+  }
+  if (norm === "autonomous") {
+    return {
+      label: "Autonomous",
+      className: "contracts-pill-tier-autonomous",
+    };
+  }
+  return null;
+}
+
+function formatProposalThresholdPct(raw?: number | null): number | null {
+  if (raw === null || raw === undefined || !Number.isFinite(Number(raw))) {
+    return null;
+  }
+  const num = Number(raw);
+  if (num < 0) return null;
+  return Math.round(num <= 1 ? num * 100 : num);
+}
+
+function formatProposalGrader(raw?: string | null): string {
+  const norm = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (norm === "deterministic") return "Deterministic";
+  if (norm === "evidence_judge") return "Evidence Judge";
+  if (norm === "human_approval") return "Human Approval";
+  return norm ? norm.replace(/_/g, " ") : "Evidence Judge";
+}
+
 function currentMonthKey(): string {
   const now = new Date();
   return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
@@ -446,9 +537,11 @@ function currentMonthKey(): string {
 export function AdminConsole({
   initialTab,
   standalone = false,
+  initialProposals,
 }: {
   initialTab?: string;
   standalone?: boolean;
+  initialProposals?: ProposalRecord[];
 }) {
   const contextSession = useSessionIdentity();
   const [standaloneSession, setStandaloneSession] =
@@ -590,7 +683,9 @@ export function AdminConsole({
   });
 
   // Tab 4: Approvals state
-  const [proposals, setProposals] = useState<ProposalRecord[]>([]);
+  const [proposals, setProposals] = useState<ProposalRecord[]>(
+    () => initialProposals ?? [],
+  );
   const [proposalsRepoId, setProposalsRepoId] = useState<string>("");
   const [proposalsMeta, setProposalsMeta] = useState({
     unavailable: false,
@@ -2837,7 +2932,7 @@ export function AdminConsole({
             <div>
               <h2>Pending Cross-Tier Approvals</h2>
               <p>
-                Review cross-tier PR escalations and company skill promotions
+                Review cross-tier PR escalations and company contract promotions
                 before they affect private or company-truth state.
               </p>
             </div>
@@ -2868,7 +2963,7 @@ export function AdminConsole({
               <CheckCircle2 size={26} />
               <h3>All Clear</h3>
               <p>
-                No pending approvals. All cross-tier escalations and skill
+                No pending approvals. All cross-tier escalations and contract
                 promotions are up to date.
               </p>
             </div>
@@ -2880,6 +2975,50 @@ export function AdminConsole({
                   ? proposal.files
                   : [];
                 const isBusy = busyActionId === `proposal:${proposal.id}`;
+                const rubric = proposal.rubric || null;
+                const rubricSummary = proposal.rubricSummary || null;
+                const tierBadge = formatProposalAutonomyTier(
+                  rubricSummary?.autonomyTier || rubric?.autonomy_tier || "",
+                );
+                const rubricOutcome = (
+                  rubricSummary?.outcome ||
+                  rubric?.outcome ||
+                  ""
+                ).trim();
+                const thresholdPct = formatProposalThresholdPct(
+                  rubricSummary?.passThreshold ?? rubric?.pass_threshold ?? null,
+                );
+                const hardGates =
+                  Array.isArray(rubricSummary?.hardGates) &&
+                  rubricSummary.hardGates.length > 0
+                    ? rubricSummary.hardGates
+                    : Array.isArray(rubric?.hard_gates)
+                      ? rubric.hard_gates
+                      : [];
+                const approvalGates =
+                  Array.isArray(rubricSummary?.approvalGates) &&
+                  rubricSummary.approvalGates.length > 0
+                    ? rubricSummary.approvalGates
+                    : Array.isArray(rubric?.approval_gates)
+                      ? rubric.approval_gates
+                      : [];
+                const hardCount =
+                  rubricSummary?.hardGatesCount ?? hardGates.length;
+                const criteriaCount =
+                  rubricSummary?.qualityCriteriaCount ??
+                  (Array.isArray(rubric?.quality_criteria)
+                    ? rubric.quality_criteria.length
+                    : 0);
+                const approvalCount =
+                  rubricSummary?.approvalGatesCount ?? approvalGates.length;
+                const hasRubricPreview = Boolean(
+                  rubric ||
+                    rubricSummary ||
+                    tierBadge ||
+                    rubricOutcome ||
+                    hardGates.length > 0 ||
+                    approvalGates.length > 0,
+                );
                 return (
                   <article
                     key={proposal.id}
@@ -2891,6 +3030,18 @@ export function AdminConsole({
                         {isPromotion && (
                           <span className="admin-tag connected">
                             Capability Promotion
+                          </span>
+                        )}
+                        {isPromotion && tierBadge && (
+                          <span
+                            className={`contracts-pill ${tierBadge.className}`}
+                          >
+                            {tierBadge.label}
+                          </span>
+                        )}
+                        {isPromotion && thresholdPct !== null && (
+                          <span className="contracts-pill contracts-pill-threshold">
+                            Pass {thresholdPct}%
                           </span>
                         )}
                         <span className="admin-count">{proposal.id}</span>
@@ -2912,6 +3063,99 @@ export function AdminConsole({
                     <h3>{proposal.summary}</h3>
                     {isPromotion ? (
                       <div className="admin-console-promo-details">
+                        {hasRubricPreview && (
+                          <div className="admin-console-promo-rubric">
+                            {rubricOutcome && (
+                              <div className="admin-console-promo-outcome">
+                                <span className="admin-console-field-label">
+                                  Operational Outcome
+                                </span>
+                                <p>{rubricOutcome}</p>
+                              </div>
+                            )}
+                            <div className="contracts-rubric-chips">
+                              <span className="contracts-rubric-chip">
+                                {hardCount}{" "}
+                                {hardCount === 1 ? "Hard Gate" : "Hard Gates"}
+                              </span>
+                              <span
+                                className="contracts-rubric-chip-sep"
+                                aria-hidden="true"
+                              >
+                                ·
+                              </span>
+                              <span className="contracts-rubric-chip">
+                                {criteriaCount}{" "}
+                                {criteriaCount === 1 ? "Criterion" : "Criteria"}
+                                {thresholdPct !== null
+                                  ? ` (${thresholdPct}%)`
+                                  : ""}
+                              </span>
+                              <span
+                                className="contracts-rubric-chip-sep"
+                                aria-hidden="true"
+                              >
+                                ·
+                              </span>
+                              <span className="contracts-rubric-chip">
+                                {approvalCount}{" "}
+                                {approvalCount === 1
+                                  ? "Approval Gate"
+                                  : "Approval Gates"}
+                              </span>
+                            </div>
+                            {hardGates.length > 0 && (
+                              <div className="admin-console-promo-gates">
+                                <span className="admin-console-field-label">
+                                  Hard Gates &amp; Pitfall Vetoes (
+                                  {hardGates.length})
+                                </span>
+                                <ul className="admin-console-promo-gate-list">
+                                  {hardGates.map((gate, idx) => {
+                                    const isVeto = gate.kind === "pitfall_veto";
+                                    return (
+                                      <li key={`${gate.id}-${idx}`}>
+                                        <span
+                                          className={`contracts-pill ${
+                                            isVeto
+                                              ? "contracts-gate-pill-veto"
+                                              : "contracts-gate-pill-req"
+                                          }`}
+                                        >
+                                          {isVeto
+                                            ? "Pitfall Veto"
+                                            : "Hard Gate"}
+                                        </span>
+                                        <span className="contracts-grader-badge">
+                                          {formatProposalGrader(gate.grader)}
+                                        </span>
+                                        <span>{gate.statement}</span>
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              </div>
+                            )}
+                            {approvalGates.length > 0 && (
+                              <div className="admin-console-promo-gates">
+                                <span className="admin-console-field-label">
+                                  Mandatory Human Approval Gates (
+                                  {approvalGates.length})
+                                </span>
+                                <ul className="admin-console-promo-gate-list">
+                                  {approvalGates.map((gate, idx) => (
+                                    <li key={`${gate.id}-${idx}`}>
+                                      <span className="contracts-pill contracts-approval-role-pill">
+                                        {gate.role}
+                                      </span>
+                                      <span>{gate.trigger}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              </div>
+                            )}
+                          </div>
+                        )}
                         <div className="admin-console-promo-grid">
                           <div>
                             <span className="admin-console-field-label">

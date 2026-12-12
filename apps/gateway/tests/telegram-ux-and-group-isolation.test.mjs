@@ -14,6 +14,7 @@ import {
 import { createGateway } from "../src/gateway/index.mjs";
 import { createApplication } from "../src/application.mjs";
 import { ensureActorNativeHome } from "../src/gateway/actor-workspace.mjs";
+import { ThreadRepoStore } from "../src/gateway/thread-repo.mjs";
 import http from "node:http";
 
 class MockNativeClient extends EventEmitter {
@@ -552,6 +553,60 @@ test("6. Employee origin CSP permits Telegram Web Mini App framing while Admin o
     assert.equal(adminRes.headers["x-frame-options"], "DENY");
   } finally {
     if (app) await app.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("7. Cancelled or interrupted branch turns are recorded as interrupted and never falsely marked completed", async () => {
+  const tmp = await fsp.mkdtemp(path.join("/tmp/opencode", "gw-interrupted-branch-"));
+  try {
+    const native = new MockNativeClient();
+    const repos = new ThreadRepoStore({ repoDir: path.join(tmp, "thread-repos") });
+    const sessions = new SessionService(native, {
+      workspace: tmp,
+      repos,
+      busyRetryDelayMs: 0,
+    });
+    sessions.setNativeCapabilities(native.capabilities);
+
+    // Simulate a branch turn that runs 1 tool step, gets cancelled, and finishes with empty text + exit_code 0
+    let capturedOpts = null;
+    native.onPrompt = (client, _params, opts) => {
+      capturedOpts = { client, opts };
+      client.emitNativeEvent(opts.id, { type: "session", id: "sess-cancel-branch-1" }, "c1");
+      client.emitNativeEvent(opts.id, { type: "tool_start", call_id: "t1", name: "read_file" }, "c2");
+      client.emitNativeEvent(opts.id, { type: "tool_end", call_id: "t1", outcome: { kind: "completed" } }, "c3");
+    };
+
+    const turn = await sessions.prompt({
+      text: "Draft an immigration advisory memorandum",
+      repoId: "dm:cancel-test",
+      branch: "stream/visa-memo",
+      branchTitle: "Visa Memo",
+      requestId: "req-cancel-branch-1",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // User cancels mid-turn
+    await sessions.cancel(turn.session, turn.owner, turn.id);
+    // Native emits turn_end with exit_code 0 and no assistant text
+    capturedOpts.client.emitNativeEvent(capturedOpts.opts.id, { type: "turn_end", exit_code: 0 }, "c4");
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(turn.status, "failed");
+    const repo = repos.load("dm:cancel-test");
+    const branch = repo.branches["stream/visa-memo"];
+    assert.ok(branch, "Expected branch record");
+    assert.equal(branch.status, "interrupted");
+    assert.notEqual(branch.status, "completed");
+    assert.doesNotMatch(String(branch.summary || ""), /Completed request/);
+    assert.doesNotMatch(String(branch.lastAssistantMessage || ""), /Completed request/);
+
+    const preamble = repos.buildMainStatusPreamble("dm:cancel-test", { force: true });
+    assert.match(preamble, /stream\/visa-memo \[interrupted\]/);
+    assert.doesNotMatch(preamble, /stream\/visa-memo \[completed\]/);
+    assert.doesNotMatch(preamble, /Completed request \(1 tool step\)/);
+  } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

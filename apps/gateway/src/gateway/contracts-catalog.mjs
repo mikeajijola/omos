@@ -8,6 +8,13 @@ import {
   resolveActorHomePaths,
   toCompanySafeActorIdentity,
 } from "./actor-workspace.mjs";
+import {
+  buildRubricSummary,
+  isLegacyAuthorPlaybookDescription,
+  normalizeAutonomyTier,
+  normalizeInlineRubricSummary,
+  parseContractRubric,
+} from "./contract-rubric.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -241,12 +248,24 @@ function chooseContractTitle({ id, name, rubricMarkdown }) {
   return titleCaseContractId(cleanName || id);
 }
 
-function chooseContractDescription({ description, rubricMarkdown }) {
-  const explicit = typeof description === "string"
-    ? description.trim().replace(/\s+/g, " ")
-    : "";
-  if (explicit) return explicit.slice(0, 220);
-  return extractMarkdownDescription(rubricMarkdown);
+function chooseContractDescription({ description, outcome, rubricMarkdown }) {
+  const cleanOutcome =
+    typeof outcome === "string" ? outcome.trim().replace(/\s+/g, " ") : "";
+  const explicit =
+    typeof description === "string"
+      ? description.trim().replace(/\s+/g, " ")
+      : "";
+  if (explicit && !isLegacyAuthorPlaybookDescription(explicit)) {
+    return explicit.slice(0, 260);
+  }
+  if (cleanOutcome) {
+    return cleanOutcome.slice(0, 260);
+  }
+  const mdDesc = extractMarkdownDescription(rubricMarkdown);
+  if (mdDesc && !isLegacyAuthorPlaybookDescription(mdDesc)) {
+    return mdDesc.slice(0, 260);
+  }
+  return (explicit || mdDesc).slice(0, 260);
 }
 
 function resolveActorDisplayName(rawActorId, actorMint) {
@@ -359,6 +378,102 @@ async function listSkillMarkdownFilesOnDisk(skillsDir) {
   return results;
 }
 
+async function listRubricJsonFilesOnDisk(rubricsDir) {
+  const results = [];
+  if (!rubricsDir) return results;
+  let entries;
+  try {
+    entries = await fsp.readdir(rubricsDir, { withFileTypes: true });
+  } catch {
+    return results;
+  }
+  for (const entry of entries) {
+    if (entry.isSymbolicLink() || !entry.isFile()) continue;
+    if (!entry.name.toLowerCase().endsWith(".json")) continue;
+    const slug = entry.name.replace(/\.json$/i, "");
+    results.push({
+      slug,
+      relPath: `rubrics/${entry.name}`,
+      absPath: path.join(rubricsDir, entry.name),
+    });
+  }
+  return results;
+}
+
+function isSafeRubricRelPath(relPath) {
+  if (typeof relPath !== "string" || !relPath.trim()) return false;
+  const clean = relPath.trim().replace(/\\/g, "/");
+  if (clean.startsWith("/") || clean.includes("..")) return false;
+  return clean.startsWith("rubrics/") && clean.toLowerCase().endsWith(".json");
+}
+
+function matchRubricPathForCapability({
+  capId,
+  explicitRubricPath,
+  resourceRubricPaths = [],
+  availableRubricFiles = [],
+}) {
+  if (isSafeRubricRelPath(explicitRubricPath)) {
+    return explicitRubricPath.trim().replace(/\\/g, "/");
+  }
+  for (const p of resourceRubricPaths) {
+    if (isSafeRubricRelPath(p)) return p.trim().replace(/\\/g, "/");
+  }
+  const exact = capId ? `rubrics/${capId}.json` : "";
+  if (exact && availableRubricFiles.includes(exact)) {
+    return exact;
+  }
+  const normCap = normalizeContractSlug(capId);
+  if (!normCap) return null;
+  for (const relPath of availableRubricFiles) {
+    if (!isSafeRubricRelPath(relPath)) continue;
+    const slug = path.posix.basename(relPath, ".json");
+    if (normalizeContractSlug(slug) === normCap) {
+      return relPath;
+    }
+  }
+  return null;
+}
+
+async function loadRubricFromSources({
+  repoPath,
+  fxDir,
+  matchedRubricPath,
+  capId,
+  fossilOpts,
+  allowDiskFallback = true,
+}) {
+  const candidates = [];
+  const addCandidate = (p) => {
+    if (!isSafeRubricRelPath(p)) return;
+    const clean = p.trim().replace(/\\/g, "/");
+    if (!candidates.includes(clean)) candidates.push(clean);
+  };
+  addCandidate(matchedRubricPath);
+  if (capId) addCandidate(`rubrics/${capId}.json`);
+
+  for (const relPath of candidates) {
+    if (repoPath && fs.existsSync(repoPath)) {
+      const fromFossil = await fossilCat(repoPath, "trunk", relPath, fossilOpts);
+      if (fromFossil) {
+        const parsed = parseContractRubric(fromFossil);
+        if (parsed) return { rubric: parsed, rubricPath: relPath };
+      }
+    }
+    if (allowDiskFallback && fxDir) {
+      const onDisk = path.resolve(fxDir, relPath);
+      if (onDisk.startsWith(fxDir + path.sep)) {
+        const raw = await readTextFileSafe(onDisk);
+        if (raw) {
+          const parsed = parseContractRubric(raw);
+          if (parsed) return { rubric: parsed, rubricPath: relPath };
+        }
+      }
+    }
+  }
+  return { rubric: null, rubricPath: "" };
+}
+
 function matchSkillPathForCapability({
   capId,
   realisationId,
@@ -440,6 +555,19 @@ async function readCompanyContracts({
           id,
           name: cap.name || "",
           description: cap.description || "",
+          outcome: typeof cap.outcome === "string" ? cap.outcome.trim() : "",
+          autonomyTier: normalizeAutonomyTier(
+            cap.autonomy_tier || cap.autonomyTier || "",
+          ),
+          rubricPath:
+            typeof cap.rubric_path === "string"
+              ? cap.rubric_path.trim()
+              : typeof cap.rubricPath === "string"
+                ? cap.rubricPath.trim()
+                : "",
+          inlineRubricSummary: normalizeInlineRubricSummary(
+            cap.rubric_summary || cap.rubricSummary || null,
+          ),
           realisationId:
             (typeof cap.realisationId === "string" && cap.realisationId) ||
             (typeof firstReal?.id === "string" ? firstReal.id : ""),
@@ -450,6 +578,14 @@ async function readCompanyContracts({
           skillPaths: Array.isArray(cap.files)
             ? cap.files.filter((f) => typeof f === "string" && f.startsWith("skills/"))
             : [],
+          rubricPaths: Array.isArray(cap.files)
+            ? cap.files.filter(
+                (f) =>
+                  typeof f === "string" &&
+                  f.startsWith("rubrics/") &&
+                  f.endsWith(".json"),
+              )
+            : [],
           rubricMarkdown:
             typeof cap.rubricMarkdown === "string" ? cap.rubricMarkdown : "",
         });
@@ -457,8 +593,9 @@ async function readCompanyContracts({
     } catch {}
   }
 
-  // 2. Merge company.fossil trunk (omniform/company.json + records/omos_capability_promotion/*.json + skills/).
+  // 2. Merge company.fossil trunk (omniform/company.json + records/omos_capability_promotion/*.json + rubrics/ + skills/).
   let trunkSkillFiles = [];
+  let trunkRubricFiles = [];
   if (fs.existsSync(companyRepoPath)) {
     const [trunkFiles, trunkRev, rawCompanyDef] = await Promise.all([
       fossilLs(companyRepoPath, "trunk", fossilOpts),
@@ -467,6 +604,9 @@ async function readCompanyContracts({
     ]);
     if (trunkRev) defaultTrunkRevision = trunkRev;
     trunkSkillFiles = trunkFiles.filter((f) => f.startsWith("skills/"));
+    trunkRubricFiles = trunkFiles.filter(
+      (f) => f.startsWith("rubrics/") && f.endsWith(".json"),
+    );
 
     // Read optional decisions & omos-company views/approvals for contributor + approval timestamps.
     const taskMetaByTaskId = new Map();
@@ -591,6 +731,14 @@ async function readCompanyContracts({
               (f) => typeof f === "string" && f.startsWith("skills/"),
             )
           : [];
+        const promoRubricFiles = Array.isArray(rec?.data?.files)
+          ? rec.data.files.filter(
+              (f) =>
+                typeof f === "string" &&
+                f.startsWith("rubrics/") &&
+                f.endsWith(".json"),
+            )
+          : [];
         for (const c of caps) {
           const id = typeof c === "string" ? c.trim() : "";
           if (!id || STARTER_CAPABILITY_IDS.has(id)) continue;
@@ -600,6 +748,7 @@ async function readCompanyContracts({
             approvedAt,
             trunkRevision: pathRev,
             files: promoFiles,
+            rubricFiles: promoRubricFiles,
           });
         }
       } catch {}
@@ -641,17 +790,39 @@ async function readCompanyContracts({
             id,
             name: "",
             description: "",
+            outcome: "",
+            autonomyTier: "",
+            rubricPath: "",
+            inlineRubricSummary: null,
             realisationId: "",
             contributedByRaw: "",
             approvedAt: null,
             trunkRevision: "",
             skillPaths: [],
+            rubricPaths: [],
             rubricMarkdown: "",
           };
           byId.set(id, {
             id,
             name: cap.name || existing.name || "",
             description: cap.description || existing.description || "",
+            outcome:
+              (typeof cap.outcome === "string" && cap.outcome.trim()) ||
+              existing.outcome ||
+              "",
+            autonomyTier:
+              normalizeAutonomyTier(cap.autonomy_tier || cap.autonomyTier || "") ||
+              existing.autonomyTier ||
+              "",
+            rubricPath:
+              (typeof cap.rubric_path === "string" && cap.rubric_path.trim()) ||
+              (typeof cap.rubricPath === "string" && cap.rubricPath.trim()) ||
+              existing.rubricPath ||
+              "",
+            inlineRubricSummary:
+              normalizeInlineRubricSummary(
+                cap.rubric_summary || cap.rubricSummary || null,
+              ) || existing.inlineRubricSummary,
             realisationId:
               primaryReal?.id || existing.realisationId || "",
             contributedByRaw:
@@ -672,6 +843,10 @@ async function readCompanyContracts({
               ...(promoMeta?.files || []),
               ...existing.skillPaths,
             ],
+            rubricPaths: [
+              ...(promoMeta?.rubricFiles || []),
+              ...(existing.rubricPaths || []),
+            ],
             rubricMarkdown: existing.rubricMarkdown || "",
           });
         }
@@ -685,20 +860,26 @@ async function readCompanyContracts({
         id,
         name: "",
         description: "",
+        outcome: "",
+        autonomyTier: "",
+        rubricPath: "",
+        inlineRubricSummary: null,
         realisationId: "",
         contributedByRaw: promoMeta.actorRaw || "",
         approvedAt: promoMeta.approvedAt || defaultSyncedAt,
         trunkRevision: promoMeta.trunkRevision || defaultTrunkRevision,
         skillPaths: promoMeta.files || [],
+        rubricPaths: promoMeta.rubricFiles || [],
         rubricMarkdown: "",
       });
     }
   }
 
-  // 3. Resolve playbook markdown for each company contract.
-  const diskSkills = await listSkillMarkdownFilesOnDisk(
-    path.join(fxDir, "skills"),
-  );
+  // 3. Resolve structured rubrics and reference playbook markdown for each company contract.
+  const [diskSkills, diskRubrics] = await Promise.all([
+    listSkillMarkdownFilesOnDisk(path.join(fxDir, "skills")),
+    listRubricJsonFilesOnDisk(path.join(fxDir, "rubrics")),
+  ]);
   const allSkillPaths = [
     ...new Set([
       ...trunkSkillFiles,
@@ -706,15 +887,46 @@ async function readCompanyContracts({
       ...diskSkills.map((s) => s.relPath),
     ]),
   ];
+  const allRubricPaths = [
+    ...new Set([
+      ...trunkRubricFiles,
+      ...catalogFiles.filter(
+        (f) => f.startsWith("rubrics/") && f.endsWith(".json"),
+      ),
+      ...diskRubrics.map((r) => r.relPath),
+    ]),
+  ];
 
   const contracts = [];
   for (const entry of byId.values()) {
     if (STARTER_CAPABILITY_IDS.has(entry.id)) continue;
+
+    const matchedRubricPath = matchRubricPathForCapability({
+      capId: entry.id,
+      explicitRubricPath: entry.rubricPath,
+      resourceRubricPaths: entry.rubricPaths || [],
+      availableRubricFiles: allRubricPaths,
+    });
+    const { rubric, rubricPath: loadedRubricPath } =
+      await loadRubricFromSources({
+        repoPath: companyRepoPath,
+        fxDir,
+        matchedRubricPath,
+        capId: entry.id,
+        fossilOpts,
+      });
+
+    const optionalPlaybook =
+      rubric?.reference_guidance?.optional_playbook_path || "";
+    const skillCandidates = optionalPlaybook
+      ? [optionalPlaybook, ...entry.skillPaths]
+      : entry.skillPaths;
+
     let rubricMarkdown = entry.rubricMarkdown || "";
     const matchedSkillPath = matchSkillPathForCapability({
       capId: entry.id,
       realisationId: entry.realisationId,
-      resourceSkillPaths: entry.skillPaths,
+      resourceSkillPaths: skillCandidates,
       availableSkillFiles: allSkillPaths,
     });
     if (!rubricMarkdown && matchedSkillPath) {
@@ -735,6 +947,16 @@ async function readCompanyContracts({
       }
     }
 
+    const outcome = rubric?.outcome || entry.outcome || "";
+    const autonomyTier =
+      rubric?.autonomy_tier || normalizeAutonomyTier(entry.autonomyTier) || "";
+    const rubricSummary = buildRubricSummary({
+      rubric,
+      inlineSummary: entry.inlineRubricSummary,
+      outcome,
+      autonomyTier,
+    });
+
     const contributor = resolveActorDisplayName(
       entry.contributedByRaw,
       actorMint,
@@ -746,6 +968,7 @@ async function readCompanyContracts({
     });
     const description = chooseContractDescription({
       description: entry.description,
+      outcome,
       rubricMarkdown,
     });
 
@@ -763,29 +986,41 @@ async function readCompanyContracts({
         : rest.replace(/\.md$/i, "");
       if (slug) companyNormSlugs.add(normalizeContractSlug(slug));
     }
+    if (loadedRubricPath && loadedRubricPath.startsWith("rubrics/")) {
+      const slug = path.posix.basename(loadedRubricPath, ".json");
+      if (slug) companyNormSlugs.add(normalizeContractSlug(slug));
+    }
 
     contracts.push({
       id: entry.id,
       title,
       description,
+      outcome,
+      autonomyTier,
       realisationId: entry.realisationId || "",
       contributedBy: contributor.displayName,
       contributedByActorId: contributor.actorId,
       approvedAt: entry.approvedAt || null,
       trunkRevision: entry.trunkRevision || defaultTrunkRevision || "",
       scope: "company",
+      rubric,
+      rubricSummary,
       rubricMarkdown,
     });
   }
 
-  // Also record any synced company skill slugs from catalogFiles so they never show up as local drafts.
-  for (const rel of [...trunkSkillFiles, ...catalogFiles]) {
-    if (!rel.startsWith("skills/")) continue;
-    const rest = rel.slice("skills/".length);
-    const slug = rest.includes("/")
-      ? rest.split("/")[0]
-      : rest.replace(/\.md$/i, "");
-    if (slug) companyNormSlugs.add(normalizeContractSlug(slug));
+  // Also record any synced company skill and rubric slugs from catalogFiles so they never show up as local drafts.
+  for (const rel of [...trunkSkillFiles, ...trunkRubricFiles, ...catalogFiles]) {
+    if (rel.startsWith("skills/")) {
+      const rest = rel.slice("skills/".length);
+      const slug = rest.includes("/")
+        ? rest.split("/")[0]
+        : rest.replace(/\.md$/i, "");
+      if (slug) companyNormSlugs.add(normalizeContractSlug(slug));
+    } else if (rel.startsWith("rubrics/") && rel.endsWith(".json")) {
+      const slug = path.posix.basename(rel, ".json");
+      if (slug) companyNormSlugs.add(normalizeContractSlug(slug));
+    }
   }
 
   contracts.sort((a, b) => {
@@ -852,12 +1087,40 @@ async function readLocalDrafts({
   );
   let personalTrunkFiles = [];
 
-  // 1. Read locally distilled capabilities & skill playbooks from THIS actor's personal.fossil.
+  // 1. Read locally distilled capabilities, rubrics & reference playbooks from THIS actor's personal.fossil.
+  const baseHostSkillsDir = path.join(homeDir, ".fx", "skills");
+  const baseHostRubricsDir = path.join(homeDir, ".fx", "rubrics");
+  const diskRubrics = await listRubricJsonFilesOnDisk(actorPaths.rubricsDir);
+  const diskRubricPaths = diskRubrics.map((r) => r.relPath);
+
+  const isIdenticalToHostRubric = async (relPath, rawContent) => {
+    if (!actorPaths.scoped || !relPath.startsWith("rubrics/")) return false;
+    const hostCopyPath = path.resolve(
+      baseHostRubricsDir,
+      relPath.slice("rubrics/".length),
+    );
+    if (
+      hostCopyPath.startsWith(baseHostRubricsDir + path.sep) &&
+      fs.existsSync(hostCopyPath)
+    ) {
+      const hostContent = await readTextFileSafe(hostCopyPath);
+      if (hostContent === rawContent) return true;
+    }
+    return false;
+  };
+
   if (personalRepoPath) {
     personalTrunkFiles = await fossilLs(personalRepoPath, "trunk", fossilOpts);
     const personalSkillFiles = personalTrunkFiles.filter((f) =>
       f.startsWith("skills/"),
     );
+    const personalRubricFiles = personalTrunkFiles.filter(
+      (f) => f.startsWith("rubrics/") && f.endsWith(".json"),
+    );
+    const availablePersonalRubricFiles = [
+      ...new Set([...personalRubricFiles, ...diskRubricPaths]),
+    ];
+
     const rawPersonalDef = await fossilCat(
       personalRepoPath,
       "trunk",
@@ -888,9 +1151,25 @@ async function readLocalDrafts({
           const norm = normalizeContractSlug(id);
           if (draftsByNorm.has(norm)) continue;
 
+          const matchedRubricPath = matchRubricPathForCapability({
+            capId: id,
+            explicitRubricPath: cap.rubric_path || cap.rubricPath || "",
+            availableRubricFiles: availablePersonalRubricFiles,
+          });
+          const { rubric } = await loadRubricFromSources({
+            repoPath: personalRepoPath,
+            fxDir: actorPaths.fxDir,
+            matchedRubricPath,
+            capId: id,
+            fossilOpts,
+          });
+
           const capReals = reals.filter((r) => r?.capability === id);
           const primaryReal = capReals[0] || null;
           const resourceSkillPaths = [];
+          const optionalPlaybook =
+            rubric?.reference_guidance?.optional_playbook_path || "";
+          if (optionalPlaybook) resourceSkillPaths.push(optionalPlaybook);
           for (const real of capReals) {
             for (const part of real?.participants || []) {
               const loc = part?.resource ? skillResById.get(part.resource) : "";
@@ -921,6 +1200,21 @@ async function readLocalDrafts({
             }
           }
 
+          const outcome =
+            rubric?.outcome ||
+            (typeof cap.outcome === "string" ? cap.outcome.trim() : "") ||
+            "";
+          const autonomyTier =
+            rubric?.autonomy_tier ||
+            normalizeAutonomyTier(cap.autonomy_tier || cap.autonomyTier || "") ||
+            "";
+          const rubricSummary = buildRubricSummary({
+            rubric,
+            inlineSummary: cap.rubric_summary || cap.rubricSummary || null,
+            outcome,
+            autonomyTier,
+          });
+
           draftsByNorm.set(norm, {
             id,
             title: chooseContractTitle({
@@ -930,14 +1224,73 @@ async function readLocalDrafts({
             }),
             description: chooseContractDescription({
               description: cap.description,
+              outcome,
               rubricMarkdown,
             }),
+            outcome,
+            autonomyTier,
             scope: "local",
             canPromote: true,
+            rubric,
+            rubricSummary,
             rubricMarkdown,
           });
         }
       } catch {}
+    }
+
+    // Any standalone rubrics/<id>.json in THIS actor's personal.fossil trunk.
+    for (const relPath of personalRubricFiles) {
+      const slug = path.posix.basename(relPath, ".json");
+      if (!slug || isExcluded(slug)) continue;
+      const norm = normalizeContractSlug(slug);
+      if (draftsByNorm.has(norm)) continue;
+      const rawRubric =
+        (await fossilCat(personalRepoPath, "trunk", relPath, fossilOpts)) || "";
+      const rubric = parseContractRubric(rawRubric);
+      if (!rubric) continue;
+      const capId = rubric.capability_id || slug;
+      if (isExcluded(capId)) continue;
+      const capNorm = normalizeContractSlug(capId);
+      if (draftsByNorm.has(capNorm)) continue;
+
+      const optionalPlaybook =
+        rubric.reference_guidance?.optional_playbook_path || "";
+      const matchedSkill = matchSkillPathForCapability({
+        capId,
+        realisationId: "",
+        resourceSkillPaths: optionalPlaybook ? [optionalPlaybook] : [],
+        availableSkillFiles: personalSkillFiles,
+      });
+      let rubricMarkdown = "";
+      if (matchedSkill) {
+        const fromFossil = await fossilCat(
+          personalRepoPath,
+          "trunk",
+          matchedSkill,
+          fossilOpts,
+        );
+        if (fromFossil) rubricMarkdown = fromFossil.slice(0, MAX_PLAYBOOK_BYTES);
+      }
+      const outcome = rubric.outcome || "";
+      const autonomyTier = rubric.autonomy_tier || "";
+      const rubricSummary = buildRubricSummary({ rubric });
+      draftsByNorm.set(capNorm, {
+        id: capId,
+        title: chooseContractTitle({ id: capId, name: "", rubricMarkdown }),
+        description: chooseContractDescription({
+          description: "",
+          outcome,
+          rubricMarkdown,
+        }),
+        outcome,
+        autonomyTier,
+        scope: "local",
+        canPromote: true,
+        rubric,
+        rubricSummary,
+        rubricMarkdown,
+      });
     }
 
     // Any standalone skills/<slug>/SKILL.md in THIS actor's personal.fossil trunk.
@@ -952,22 +1305,82 @@ async function readLocalDrafts({
       if (draftsByNorm.has(norm)) continue;
       const rubricMarkdown =
         (await fossilCat(personalRepoPath, "trunk", relPath, fossilOpts)) || "";
+      const matchedRubricPath = matchRubricPathForCapability({
+        capId: slug,
+        explicitRubricPath: "",
+        availableRubricFiles: availablePersonalRubricFiles,
+      });
+      const { rubric } = await loadRubricFromSources({
+        repoPath: personalRepoPath,
+        fxDir: actorPaths.fxDir,
+        matchedRubricPath,
+        capId: slug,
+        fossilOpts,
+      });
+      const outcome = rubric?.outcome || "";
+      const autonomyTier = rubric?.autonomy_tier || "";
+      const rubricSummary = buildRubricSummary({ rubric });
       draftsByNorm.set(norm, {
         id: slug,
         title: chooseContractTitle({ id: slug, name: "", rubricMarkdown }),
         description: chooseContractDescription({
           description: "",
+          outcome,
           rubricMarkdown,
         }),
+        outcome,
+        autonomyTier,
         scope: "local",
         canPromote: true,
+        rubric,
+        rubricSummary,
         rubricMarkdown: rubricMarkdown.slice(0, MAX_PLAYBOOK_BYTES),
       });
     }
   }
 
-  // 2. Also scan THIS actor's isolated ~/.fx/skills/ directory on disk.
-  const baseHostSkillsDir = path.join(homeDir, ".fx", "skills");
+  // 2. Also scan THIS actor's isolated ~/.fx/rubrics/ and ~/.fx/skills/ directories on disk.
+  for (const item of diskRubrics) {
+    if (isExcluded(item.slug)) continue;
+    const rawRubric = await readTextFileSafe(item.absPath);
+    if (!rawRubric.trim()) continue;
+    if (await isIdenticalToHostRubric(item.relPath, rawRubric)) continue;
+    const rubric = parseContractRubric(rawRubric);
+    if (!rubric) continue;
+    const capId = rubric.capability_id || item.slug;
+    if (isExcluded(capId)) continue;
+    const norm = normalizeContractSlug(capId);
+    if (draftsByNorm.has(norm)) continue;
+    let rubricMarkdown = "";
+    const optionalPlaybook =
+      rubric.reference_guidance?.optional_playbook_path || "";
+    if (optionalPlaybook) {
+      const onDisk = path.resolve(actorPaths.fxDir, optionalPlaybook);
+      if (onDisk.startsWith(actorPaths.fxDir + path.sep)) {
+        rubricMarkdown = await readTextFileSafe(onDisk);
+      }
+    }
+    const outcome = rubric.outcome || "";
+    const autonomyTier = rubric.autonomy_tier || "";
+    const rubricSummary = buildRubricSummary({ rubric });
+    draftsByNorm.set(norm, {
+      id: capId,
+      title: chooseContractTitle({ id: capId, name: "", rubricMarkdown }),
+      description: chooseContractDescription({
+        description: "",
+        outcome,
+        rubricMarkdown,
+      }),
+      outcome,
+      autonomyTier,
+      scope: "local",
+      canPromote: true,
+      rubric,
+      rubricSummary,
+      rubricMarkdown,
+    });
+  }
+
   const diskSkills = await listSkillMarkdownFilesOnDisk(actorPaths.skillsDir);
   for (const item of diskSkills) {
     if (isExcluded(item.slug)) continue;
@@ -990,6 +1403,24 @@ async function readLocalDrafts({
         if (hostContent === rubricMarkdown) continue;
       }
     }
+    const matchedRubricPath = matchRubricPathForCapability({
+      capId: item.slug,
+      explicitRubricPath: "",
+      availableRubricFiles: diskRubricPaths,
+    });
+    let rubric = null;
+    if (matchedRubricPath) {
+      const onDisk = path.resolve(actorPaths.fxDir, matchedRubricPath);
+      if (onDisk.startsWith(actorPaths.fxDir + path.sep)) {
+        const raw = await readTextFileSafe(onDisk);
+        if (raw && !(await isIdenticalToHostRubric(matchedRubricPath, raw))) {
+          rubric = parseContractRubric(raw);
+        }
+      }
+    }
+    const outcome = rubric?.outcome || "";
+    const autonomyTier = rubric?.autonomy_tier || "";
+    const rubricSummary = buildRubricSummary({ rubric });
     draftsByNorm.set(norm, {
       id: item.slug,
       title: chooseContractTitle({
@@ -999,10 +1430,15 @@ async function readLocalDrafts({
       }),
       description: chooseContractDescription({
         description: "",
+        outcome,
         rubricMarkdown,
       }),
+      outcome,
+      autonomyTier,
       scope: "local",
       canPromote: true,
+      rubric,
+      rubricSummary,
       rubricMarkdown,
     });
   }

@@ -90,6 +90,11 @@ pub const AssignedStart = struct {
     recycled: bool = false,
 };
 
+fn cleanUserGoal(raw: []const u8) []const u8 {
+    const clean = @import("request_routing.zig").userRequestText(raw);
+    return if (clean.len > 0) clean else raw;
+}
+
 pub fn startOrRecycleAssignedTask(
     alloc: std.mem.Allocator,
     manager: workspace.Manager,
@@ -103,10 +108,11 @@ pub fn startOrRecycleAssignedTask(
 ) !AssignedStart {
     const selection = @import("realisation_selection.zig");
     const admission = @import("contract_admission.zig");
+    const effective_goal = cleanUserGoal(goal);
     const assignment = selection.assignGoalForManager(
         alloc,
         manager,
-        goal,
+        effective_goal,
         capability_override,
         parent,
         project,
@@ -116,7 +122,7 @@ pub fn startOrRecycleAssignedTask(
         const recyclable = admission.findRecyclableContractWithAssignment(
             manager,
             exclude_id,
-            goal,
+            effective_goal,
             project,
             assignment,
         ) catch null;
@@ -130,7 +136,7 @@ pub fn startOrRecycleAssignedTask(
         }
     }
     return .{
-        .task = try manager.startWithAssignment(session, project, goal, parent, assignment),
+        .task = try manager.startWithAssignment(session, project, effective_goal, parent, assignment),
         .recycled = false,
     };
 }
@@ -141,6 +147,8 @@ pub const Turn = struct {
     recycled: bool = false,
     recovered_recipe: @import("execution_recovery.zig").SpecialistRecipe = .{},
     execution_guidance: @import("realisation_selection.zig").ExecutionGuidance = .{},
+    contract_rubric_guidance: []const u8 = "",
+    contract_rubric_review: []const u8 = "",
     reviewed_revision: ?[]const u8 = null,
     assessment: []const u8 = "",
     review_snapshot: []const u8 = "",
@@ -204,13 +212,14 @@ pub const Turn = struct {
         var invocation: [16]u8 = undefined;
         @import("../shared/io.zig").getIo().random(&invocation);
         turn.invocation_id = try workspace.hash(alloc, &invocation);
+        const clean_prompt = cleanUserGoal(prompt);
         if (task.state == .publication_pending or (task.state == .accepted and try manager.publicationPending(task))) {
-            const steering = !continuing and parent_session == null and !std.ascii.eqlIgnoreCase(std.mem.trim(u8, prompt, " \t\r\n"), "continue") and !std.mem.eql(u8, prompt, task.definition.objective);
+            const steering = !continuing and parent_session == null and !std.ascii.eqlIgnoreCase(std.mem.trim(u8, clean_prompt, " \t\r\n"), "continue") and !std.mem.eql(u8, clean_prompt, task.definition.objective);
             if (steering) {
                 if (try manager.publicationCommitted(task)) {
                     _ = try manager.retryPublication(task);
                     try manager.acknowledge(task);
-                    const started = try startOrRecycleAssignedTask(alloc, manager, session, project, prompt, parent, capability_override, skills, task.id);
+                    const started = try startOrRecycleAssignedTask(alloc, manager, session, project, clean_prompt, parent, capability_override, skills, task.id);
                     task = started.task;
                     turn.recycled = started.recycled;
                     try turn.selectTask(task);
@@ -227,15 +236,15 @@ pub const Turn = struct {
         }
         if (task.state == .conflict) return error.WorkspaceMergeConflict;
         if (task.state == .accepted) {
-            const started = try startOrRecycleAssignedTask(alloc, manager, session, project, prompt, parent, capability_override, skills, task.id);
+            const started = try startOrRecycleAssignedTask(alloc, manager, session, project, clean_prompt, parent, capability_override, skills, task.id);
             task = started.task;
             turn.recycled = started.recycled;
             try turn.selectTask(task);
         }
         turn.task = try manager.setState(task.id, .active);
-        if (continuing or std.ascii.eqlIgnoreCase(std.mem.trim(u8, prompt, " \t\r\n"), "continue")) turn.review_only_candidate = try manager.retainedReviewCandidate(turn.task);
-        if (!continuing and !turn.recycled and parent_session == null and !std.mem.eql(u8, prompt, task.definition.objective)) {
-            turn.task = try manager.amend(task, prompt);
+        if (continuing or std.ascii.eqlIgnoreCase(std.mem.trim(u8, clean_prompt, " \t\r\n"), "continue")) turn.review_only_candidate = try manager.retainedReviewCandidate(turn.task);
+        if (!continuing and !turn.recycled and parent_session == null and !std.mem.eql(u8, clean_prompt, task.definition.objective)) {
+            turn.task = try manager.amend(task, clean_prompt);
         }
         try turn.refreshRecipe(alloc, &.{}, project, skills);
         if (turn.recycled) {
@@ -281,6 +290,27 @@ pub const Turn = struct {
             workspace_root,
             skills,
         );
+        try self.loadContractRubric(alloc);
+    }
+
+    /// Load ONLY the single winning capability's `rubrics/<capability_id>.json`
+    /// from Fossil `trunk` (0 tokens for all other capabilities, and gracefully
+    /// empty when absent for legacy capabilities).
+    pub fn loadContractRubric(self: *Turn, alloc: std.mem.Allocator) !void {
+        self.contract_rubric_guidance = "";
+        self.contract_rubric_review = "";
+        const capability_id = self.recovered_recipe.capability_id orelse
+            (if (self.execution_guidance.capability.len > 0) self.execution_guidance.capability else null) orelse
+            (if (self.task.model_basis) |basis| basis.capability else null);
+        const cap = capability_id orelse return;
+        const contract_rubric = @import("contract_rubric.zig");
+        const loaded = contract_rubric.loadForCapability(alloc, self.manager, "trunk", cap) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return,
+        };
+        const rubric = loaded orelse return;
+        self.contract_rubric_guidance = try contract_rubric.formatGuidance(alloc, rubric);
+        self.contract_rubric_review = try contract_rubric.formatReviewPromptSection(alloc, rubric);
     }
 
     fn selectTask(self: *Turn, task: workspace.Task) !void {
@@ -1366,4 +1396,132 @@ test "managed_task progressStep skips redundant Fossil commits on pure read-only
     try std.testing.expect(seen_read1);
     try std.testing.expect(seen_read2);
     try std.testing.expect(seen_write1);
+}
+
+test "managed_task loads only the winning capability rubric from trunk for guidance and independent review" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const io_mod = @import("../shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "repo.fossil" });
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io_mod.getIo(), project_dir, .fromMode(0o700));
+
+    const EnvFallback = struct {
+        var empty: std.process.Environ.Map = .init(std.heap.page_allocator);
+    };
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.setEnvironMap(&EnvFallback.empty);
+
+    const distill_mod = @import("capability_distill.zig");
+    var queue: workspace.WriterQueue = .{};
+    defer queue.deinit();
+    var manager = try workspace.Manager.init(alloc, repo_path);
+    try manager.use();
+    manager.writer_queue = &queue;
+
+    // Distill capability A ("alpha_audit") with a rubric containing a distinctive pitfall veto.
+    const task_a = try manager.start("seed-alpha", project_dir, "Author a playbook at skills/alpha-audit/SKILL.md for auditing alpha ledger entries", null);
+    try manager.writeContent(task_a, "skills/alpha-audit/SKILL.md",
+        \\---
+        \\name: alpha-audit
+        \\description: Audit alpha ledger entries against source invoices.
+        \\---
+        \\# Alpha Audit
+        \\## Verification Checklist
+        \\- Verify every alpha ledger sum matches source invoice totals
+        \\- Never omit missing tax identifiers
+        \\## Mandatory Partner Sign-Off
+        \\- Partner sign-off required before releasing alpha audit report
+    );
+    {
+        const rev = try manager.currentRevision(task_a);
+        const assess_json = try std.json.Stringify.valueAlloc(alloc, .{
+            .contractId = task_a.id,
+            .version = task_a.definition.version,
+            .obligations = &[_]struct { id: []const u8, status: []const u8, evidence: []const []const u8, note: []const u8 }{.{
+                .id = "request_complete",
+                .status = "met",
+                .evidence = &.{"verified"},
+                .note = "Met",
+            }},
+        }, .{});
+        _ = try manager.publish(task_a, .{
+            .task_id = task_a.id,
+            .revision = rev,
+            .contract_version = task_a.definition.version,
+            .disposition = "fulfilled",
+            .candidate = "Alpha playbook ready.",
+            .assessment = assess_json,
+        });
+    }
+    _ = try distill_mod.distill(manager, .{ .task_id = task_a.id, .capability_id = "alpha_audit", .apply = true });
+
+    // Distill capability B ("beta_check") with a different rubric that must NOT leak into alpha_audit.
+    const task_b = try manager.start("seed-beta", project_dir, "Check beta widgets for defects", null);
+    try manager.writeContent(task_b, "skills/beta-check/SKILL.md", "# Beta Check\n## Verification Checklist\n- Confirm BETA_UNIQUE_TOKEN appears\n");
+    {
+        const rev = try manager.currentRevision(task_b);
+        const assess_json = try std.json.Stringify.valueAlloc(alloc, .{
+            .contractId = task_b.id,
+            .version = task_b.definition.version,
+            .obligations = &[_]struct { id: []const u8, status: []const u8, evidence: []const []const u8, note: []const u8 }{.{
+                .id = "request_complete",
+                .status = "met",
+                .evidence = &.{"verified"},
+                .note = "Met",
+            }},
+        }, .{});
+        _ = try manager.publish(task_b, .{
+            .task_id = task_b.id,
+            .revision = rev,
+            .contract_version = task_b.definition.version,
+            .disposition = "fulfilled",
+            .candidate = "Beta playbook ready.",
+            .assessment = assess_json,
+        });
+    }
+    _ = try distill_mod.distill(manager, .{ .task_id = task_b.id, .capability_id = "beta_check", .apply = true });
+
+    // 1. Bind a new turn to alpha_audit: loads ONLY alpha_audit's rubric!
+    var alpha_turn = (try Turn.beginResolvedWithContext(
+        alloc,
+        "sess-alpha-run",
+        null,
+        project_dir,
+        "Run alpha audit on Q4 ledger",
+        false,
+        "alpha_audit",
+        &.{},
+    )).?;
+    defer alpha_turn.release();
+    try std.testing.expect(alpha_turn.contract_rubric_guidance.len > 0);
+    try std.testing.expect(std.mem.find(u8, alpha_turn.contract_rubric_guidance, "capability=\"alpha_audit\"") != null);
+    try std.testing.expect(std.mem.find(u8, alpha_turn.contract_rubric_guidance, "PITFALL_VETO") != null);
+    try std.testing.expect(std.mem.find(u8, alpha_turn.contract_rubric_guidance, "BETA_UNIQUE_TOKEN") == null);
+    try std.testing.expect(alpha_turn.contract_rubric_review.len > 0);
+    try std.testing.expect(std.mem.find(u8, alpha_turn.contract_rubric_review, "HARD VETO") != null);
+    try std.testing.expect(std.mem.find(u8, alpha_turn.contract_rubric_review, "partner") != null);
+
+    // 2. Legacy capability without a rubric (general_task): 0 tokens loaded!
+    var general_turn = (try Turn.beginResolvedWithContext(
+        alloc,
+        "sess-general-run",
+        null,
+        project_dir,
+        "Summarize these notes",
+        false,
+        "general_task",
+        &.{},
+    )).?;
+    defer general_turn.release();
+    try std.testing.expectEqualStrings("", general_turn.contract_rubric_guidance);
+    try std.testing.expectEqualStrings("", general_turn.contract_rubric_review);
 }

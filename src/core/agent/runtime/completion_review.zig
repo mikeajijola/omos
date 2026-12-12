@@ -339,6 +339,7 @@ pub const Input = struct {
     policy: workspace_model.ReviewPolicy = .{},
     token_spent: ?*u64 = null,
     managed_evidence: bool = false,
+    contract_rubric_section: ?[]const u8 = null,
     usage_out: ?*types.Usage = null,
 };
 
@@ -670,7 +671,14 @@ pub fn assess(alloc: std.mem.Allocator, provider: streams.Provider, input: Input
     var attempts: streams.AttemptEvidence = .{};
     var event_context: u8 = 0;
     request.purpose = .auxiliary;
-    request.instructions = &.{.{ .role = .system, .content = instructions }};
+    var review_instructions: std.ArrayList(types.ChatMessage) = .empty;
+    try review_instructions.append(alloc, .{ .role = .system, .content = instructions });
+    if (input.contract_rubric_section) |rubric_section| {
+        if (rubric_section.len > 0) {
+            try review_instructions.append(alloc, .{ .role = .system, .content = rubric_section });
+        }
+    }
+    request.instructions = review_instructions.items;
     request.messages = messages.items;
     request.tools = .{ .additional_functions = &.{ function_schema, evidence_schema, checkpoint_schema, continuation_schema } };
     request.tool_choice = .required;

@@ -209,6 +209,7 @@ export function resolveActorHomePaths({
       instancesDir: path.join(fxDir, "instances"),
       sessionsDir: path.join(fxDir, "sessions"),
       skillsDir: path.join(fxDir, "skills"),
+      rubricsDir: path.join(fxDir, "rubrics"),
       workspaceDir: path.join(fxDir, "workspace"),
       companyKeysDir: path.join(fxDir, "company-keys"),
       personalFossilPath: path.join(fxDir, "instances", "personal.fossil"),
@@ -230,6 +231,7 @@ export function resolveActorHomePaths({
     instancesDir: path.join(fxDir, "instances"),
     sessionsDir: path.join(fxDir, "sessions"),
     skillsDir: path.join(fxDir, "skills"),
+    rubricsDir: path.join(fxDir, "rubrics"),
     workspaceDir: path.join(fxDir, "workspace"),
     companyKeysDir: path.join(fxDir, "company-keys"),
     personalFossilPath: path.join(fxDir, "instances", "personal.fossil"),
@@ -436,6 +438,7 @@ export async function ensureActorNativeHome({
     lockOwnerOnlyDir(paths.instancesDir);
     lockOwnerOnlyDir(paths.sessionsDir);
     lockOwnerOnlyDir(paths.skillsDir);
+    lockOwnerOnlyDir(paths.rubricsDir);
     lockOwnerOnlyDir(paths.workspaceDir);
     lockOwnerOnlyDir(paths.companyKeysDir);
 
@@ -473,15 +476,23 @@ export async function ensureActorNativeHome({
       baseHomeDir: paths.baseHomeDir,
     });
 
-    // Mirror any portable skills materialized in the host ~/.fx/skills/ and
-    // ~/.agents/skills/ trees so bundled skills resolve in scoped actor homes
-    // both under ~/.fx/skills/ and relative to cwd (~/.fx/workspace/skills/).
+    // Mirror any portable playbooks and contract rubrics materialized in the
+    // host ~/.fx/skills/, ~/.fx/rubrics/, and ~/.agents/skills/ trees so
+    // approved contracts resolve cleanly in scoped actor homes.
     const hostSkillsDir = path.join(baseFxDir, "skills");
     if (fs.existsSync(hostSkillsDir)) {
       mirrorDirectoryFilesSync(hostSkillsDir, paths.skillsDir);
       mirrorDirectoryFilesSync(
         hostSkillsDir,
         path.join(paths.workspaceDir, "skills"),
+      );
+    }
+    const hostRubricsDir = path.join(baseFxDir, "rubrics");
+    if (fs.existsSync(hostRubricsDir)) {
+      mirrorDirectoryFilesSync(hostRubricsDir, paths.rubricsDir);
+      mirrorDirectoryFilesSync(
+        hostRubricsDir,
+        path.join(paths.workspaceDir, "rubrics"),
       );
     }
     const hostAgentSkillsDir = path.join(paths.baseHomeDir, ".agents", "skills");

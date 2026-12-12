@@ -2945,7 +2945,9 @@ pub const Manager = struct {
         const branch = try self.alloc.print("task/{s}", .{id});
         const base = try self.revision(if (parent) |task| task.branch else "trunk");
         if (authority != null) if (self.expected_revision) |expected| if (!try self.sameRevision(base, expected)) return error.WorkspaceRevisionChanged;
-        const request_text = try text_utils.maskSecrets(self.alloc, goal);
+        const clean_goal = @import("request_routing.zig").userRequestText(goal);
+        const effective_goal = if (clean_goal.len > 0) clean_goal else goal;
+        const request_text = try text_utils.maskSecrets(self.alloc, effective_goal);
         var objective_len = @min(request_text.len, 8192);
         while (objective_len > 0 and !std.unicode.utf8ValidateSlice(request_text[0..objective_len])) objective_len -= 1;
         const request_artifact = if (request_text.len > objective_len) try self.alloc.print("artifacts/{s}", .{try hash(self.alloc, request_text)}) else null;
@@ -3264,7 +3266,9 @@ pub const Manager = struct {
     }
 
     pub fn amend(self: Manager, previous: Task, input_text: []const u8) !Task {
-        const text = try text_utils.maskSecrets(self.alloc, input_text);
+        const clean_input = @import("request_routing.zig").userRequestText(input_text);
+        const effective_input = if (clean_input.len > 0) clean_input else input_text;
+        const text = try text_utils.maskSecrets(self.alloc, effective_input);
         if (text.len == 0 or std.ascii.eqlIgnoreCase(std.mem.trim(u8, text, " \t\r\n"), "continue")) return previous;
         const lease = try self.writerLease();
         defer lease.release();
@@ -5828,7 +5832,7 @@ pub const Manager = struct {
                 try seen_lower.put(self.alloc, lower, {});
             }
             for (files) |file| {
-                if (!std.mem.startsWith(u8, file.path, "skills/") or !authority.validPath(file.path, false)) return error.WorkspacePathDenied;
+                if ((!std.mem.startsWith(u8, file.path, "skills/") and !std.mem.startsWith(u8, file.path, "rubrics/")) or !authority.validPath(file.path, false)) return error.WorkspacePathDenied;
                 if (file.content.len > max_bytes) return error.WorkspaceRecordTooLarge;
                 const lower = try std.ascii.allocLowerString(self.alloc, file.path);
                 if ((try seen_lower.getOrPut(self.alloc, lower)).found_existing) return error.DistillSkillPathCollision;
@@ -6278,7 +6282,7 @@ test "workspace paths omit only valid atomic record temporaries" {
 
 fn allowedMutablePath(path: []const u8) bool {
     if (!allowedPath(path)) return false;
-    return std.mem.startsWith(u8, path, "memory/") or std.mem.startsWith(u8, path, "skills/") or std.mem.startsWith(u8, path, "artifacts/") or std.mem.startsWith(u8, path, "ui/") or std.mem.startsWith(u8, path, "documents/");
+    return std.mem.startsWith(u8, path, "memory/") or std.mem.startsWith(u8, path, "skills/") or std.mem.startsWith(u8, path, "rubrics/") or std.mem.startsWith(u8, path, "artifacts/") or std.mem.startsWith(u8, path, "ui/") or std.mem.startsWith(u8, path, "documents/");
 }
 
 fn allowedPath(path: []const u8) bool {
@@ -6290,7 +6294,7 @@ fn allowedPath(path: []const u8) bool {
     while (parts.next()) |part| {
         if (part.len == 0 or std.mem.eql(u8, part, ".") or std.mem.eql(u8, part, "..") or part[0] == '.') return false;
     }
-    for ([_][]const u8{ "memory/", "skills/", "artifacts/", "ui/", "documents/", "history/", "tasks/", "imports/", "acceptances/", "omniform/", "execution/", "records/", "proposals/", "activations/", "jobs/", "schedules/", "authority/", "company/", "runtime/" }) |prefix| {
+    for ([_][]const u8{ "memory/", "skills/", "rubrics/", "artifacts/", "ui/", "documents/", "history/", "tasks/", "imports/", "acceptances/", "omniform/", "execution/", "records/", "proposals/", "activations/", "jobs/", "schedules/", "authority/", "company/", "runtime/" }) |prefix| {
         if (std.mem.startsWith(u8, path, prefix)) return true;
     }
     return std.mem.eql(u8, path, manifest_path);

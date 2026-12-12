@@ -1,28 +1,103 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
+  AlertTriangle,
+  BookOpen,
   CheckCircle2,
+  ChevronRight,
   Eye,
   FileCheck2,
   Lock,
   Play,
+  Scale,
   Search,
   Send,
+  ShieldAlert,
   ShieldCheck,
+  UserCheck,
   X,
 } from "lucide-react";
 import { hostFetch, navigate } from "../../bridge/client";
+
+export type AutonomyTier = "autonomous" | "online_gated" | "draft_only" | "";
+
+export type ContractRubricRequiredInput = {
+  key: string;
+  required: boolean;
+  description: string;
+};
+
+export type ContractRubricHardGate = {
+  id: string;
+  kind: "requirement" | "pitfall_veto" | string;
+  grader: "deterministic" | "evidence_judge" | "human_approval" | string;
+  statement: string;
+};
+
+export type ContractRubricQualityCriterion = {
+  id: string;
+  axis: "accuracy" | "completeness" | "compliance" | "communication" | string;
+  weight: number;
+  allow_unknown: boolean;
+  statement: string;
+};
+
+export type ContractRubricApprovalGate = {
+  id: string;
+  role: string;
+  trigger: string;
+};
+
+export type ContractRubricDeliverable = {
+  kind: string;
+  required: boolean;
+  description: string;
+};
+
+export type ContractRubricReferenceGuidance = {
+  optional_playbook_path?: string;
+  authoritative_sources?: string[];
+};
+
+export type ContractRubric = {
+  version?: string;
+  capability_id?: string;
+  outcome?: string;
+  autonomy_tier?: AutonomyTier;
+  pass_threshold?: number | null;
+  required_inputs?: ContractRubricRequiredInput[];
+  hard_gates?: ContractRubricHardGate[];
+  quality_criteria?: ContractRubricQualityCriterion[];
+  approval_gates?: ContractRubricApprovalGate[];
+  deliverables?: ContractRubricDeliverable[];
+  reference_guidance?: ContractRubricReferenceGuidance;
+};
+
+export type ContractRubricSummary = {
+  outcome?: string;
+  autonomyTier?: AutonomyTier;
+  hardGatesCount: number;
+  qualityCriteriaCount: number;
+  approvalGatesCount: number;
+  passThreshold?: number | null;
+  hardGates?: ContractRubricHardGate[];
+  approvalGates?: ContractRubricApprovalGate[];
+};
 
 export type CompanyContractItem = {
   id: string;
   title: string;
   description: string;
+  outcome?: string;
+  autonomyTier?: AutonomyTier;
   realisationId?: string;
   contributedBy?: string;
   contributedByActorId?: string | null;
   approvedAt?: string | null;
   trunkRevision?: string;
   scope: "company";
+  rubric?: ContractRubric | null;
+  rubricSummary?: ContractRubricSummary | null;
   rubricMarkdown?: string;
 };
 
@@ -30,8 +105,12 @@ export type LocalDraftItem = {
   id: string;
   title: string;
   description: string;
+  outcome?: string;
+  autonomyTier?: AutonomyTier;
   scope: "local";
   canPromote?: boolean;
+  rubric?: ContractRubric | null;
+  rubricSummary?: ContractRubricSummary | null;
   rubricMarkdown?: string;
 };
 
@@ -55,6 +134,131 @@ type InspectableContract = CompanyContractItem | LocalDraftItem;
 
 function stripFrontmatter(markdown: string): string {
   return String(markdown || "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+}
+
+function formatAutonomyTier(
+  raw?: string | null,
+): { label: string; className: string } | null {
+  const norm = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (norm === "online_gated") {
+    return {
+      label: "Online Gated",
+      className: "contracts-pill-tier-online-gated",
+    };
+  }
+  if (norm === "draft_only") {
+    return {
+      label: "Draft Only",
+      className: "contracts-pill-tier-draft-only",
+    };
+  }
+  if (norm === "autonomous") {
+    return {
+      label: "Autonomous",
+      className: "contracts-pill-tier-autonomous",
+    };
+  }
+  return null;
+}
+
+function formatPassThresholdPct(raw?: number | null): number | null {
+  if (raw === null || raw === undefined || !Number.isFinite(Number(raw))) {
+    return null;
+  }
+  const num = Number(raw);
+  if (num < 0) return null;
+  return Math.round(num <= 1 ? num * 100 : num);
+}
+
+function formatGraderLabel(raw?: string | null): string {
+  const norm = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (norm === "deterministic") return "Deterministic";
+  if (norm === "evidence_judge") return "Evidence Judge";
+  if (norm === "human_approval") return "Human Approval";
+  return norm ? norm.replace(/_/g, " ") : "Evidence Judge";
+}
+
+function formatAxisLabel(raw?: string | null): string {
+  const norm = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (norm === "accuracy") return "Accuracy";
+  if (norm === "completeness") return "Completeness";
+  if (norm === "compliance") return "Compliance";
+  if (norm === "communication") return "Communication";
+  return norm
+    ? norm
+        .split("_")
+        .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+        .join(" ")
+    : "Quality";
+}
+
+function resolveContractOutcome(contract: InspectableContract): string {
+  return (
+    contract.outcome ||
+    contract.rubric?.outcome ||
+    contract.rubricSummary?.outcome ||
+    contract.description ||
+    ""
+  ).trim();
+}
+
+function resolveContractAutonomyTier(contract: InspectableContract): string {
+  return (
+    contract.autonomyTier ||
+    contract.rubric?.autonomy_tier ||
+    contract.rubricSummary?.autonomyTier ||
+    ""
+  ).trim();
+}
+
+function resolveRubricStats(contract: InspectableContract): {
+  hardGatesCount: number;
+  qualityCriteriaCount: number;
+  approvalGatesCount: number;
+  passThresholdPct: number | null;
+} | null {
+  const rubric = contract.rubric;
+  const summary = contract.rubricSummary;
+  if (!rubric && !summary) return null;
+
+  const hardGatesCount = rubric
+    ? (rubric.hard_gates || []).length
+    : (summary?.hardGatesCount ?? 0);
+  const qualityCriteriaCount = rubric
+    ? (rubric.quality_criteria || []).length
+    : (summary?.qualityCriteriaCount ?? 0);
+  const approvalGatesCount = rubric
+    ? (rubric.approval_gates || []).length
+    : (summary?.approvalGatesCount ?? 0);
+  const passThresholdPct = formatPassThresholdPct(
+    rubric?.pass_threshold ?? summary?.passThreshold ?? null,
+  );
+
+  if (
+    !rubric &&
+    hardGatesCount === 0 &&
+    qualityCriteriaCount === 0 &&
+    approvalGatesCount === 0 &&
+    passThresholdPct === null
+  ) {
+    return null;
+  }
+
+  return {
+    hardGatesCount,
+    qualityCriteriaCount,
+    approvalGatesCount,
+    passThresholdPct,
+  };
 }
 
 function renderInlineMarkdown(text: string): ReactNode[] {
@@ -88,7 +292,8 @@ function PlaybookMarkdownView({ markdown }: { markdown: string }) {
   if (!body) {
     return (
       <p className="contracts-empty-copy">
-        No structured playbook details are attached to this contract yet.
+        No structured rubric or reference notes are attached to this contract
+        yet.
       </p>
     );
   }
@@ -269,6 +474,397 @@ function PlaybookMarkdownView({ markdown }: { markdown: string }) {
   return <div className="contracts-md-body">{blocks}</div>;
 }
 
+function ContractRubricSummaryChips({
+  contract,
+}: {
+  contract: InspectableContract;
+}) {
+  const stats = resolveRubricStats(contract);
+  if (!stats) return null;
+  return (
+    <div
+      className="contracts-rubric-chips"
+      aria-label="Contract rubric summary"
+    >
+      <span className="contracts-rubric-chip">
+        {stats.hardGatesCount}{" "}
+        {stats.hardGatesCount === 1 ? "Hard Gate" : "Hard Gates"}
+      </span>
+      <span className="contracts-rubric-chip-sep" aria-hidden="true">
+        ·
+      </span>
+      <span className="contracts-rubric-chip">
+        {stats.qualityCriteriaCount}{" "}
+        {stats.qualityCriteriaCount === 1 ? "Criterion" : "Criteria"}
+        {stats.passThresholdPct !== null ? ` (${stats.passThresholdPct}%)` : ""}
+      </span>
+      <span className="contracts-rubric-chip-sep" aria-hidden="true">
+        ·
+      </span>
+      <span className="contracts-rubric-chip">
+        {stats.approvalGatesCount}{" "}
+        {stats.approvalGatesCount === 1 ? "Approval Gate" : "Approval Gates"}
+      </span>
+    </div>
+  );
+}
+
+function ContractRubricDrawerBody({
+  contract,
+}: {
+  contract: InspectableContract;
+}) {
+  const rubric = contract.rubric || null;
+  const tierBadge = formatAutonomyTier(resolveContractAutonomyTier(contract));
+  const outcome = resolveContractOutcome(contract);
+  const stats = resolveRubricStats(contract);
+  const passThresholdPct = stats?.passThresholdPct ?? null;
+
+  if (!rubric) {
+    return (
+      <div className="contracts-rubric-view">
+        {(outcome || tierBadge || passThresholdPct !== null) && (
+          <section className="contracts-rubric-outcome">
+            <div className="contracts-rubric-outcome-head">
+              <span className="contracts-rubric-kicker">
+                Operational Outcome
+              </span>
+              <div className="contracts-rubric-outcome-badges">
+                {tierBadge && (
+                  <span className={`contracts-pill ${tierBadge.className}`}>
+                    {tierBadge.label}
+                  </span>
+                )}
+                {passThresholdPct !== null && (
+                  <span className="contracts-pill contracts-pill-threshold">
+                    Pass Threshold {passThresholdPct}%
+                  </span>
+                )}
+              </div>
+            </div>
+            {outcome && <p className="contracts-rubric-outcome-text">{outcome}</p>}
+            {stats && <ContractRubricSummaryChips contract={contract} />}
+          </section>
+        )}
+        <PlaybookMarkdownView markdown={contract.rubricMarkdown || ""} />
+      </div>
+    );
+  }
+
+  const requiredInputs = rubric.required_inputs || [];
+  const hardGates = rubric.hard_gates || [];
+  const qualityCriteria = rubric.quality_criteria || [];
+  const approvalGates = rubric.approval_gates || [];
+  const deliverables = rubric.deliverables || [];
+  const authoritativeSources =
+    rubric.reference_guidance?.authoritative_sources || [];
+  const optionalPlaybookPath =
+    rubric.reference_guidance?.optional_playbook_path || "";
+  const hasPlaybookMarkdown = Boolean(
+    stripFrontmatter(contract.rubricMarkdown || "").trim(),
+  );
+  const hasReferenceGuidance =
+    authoritativeSources.length > 0 ||
+    Boolean(optionalPlaybookPath) ||
+    hasPlaybookMarkdown;
+
+  return (
+    <div className="contracts-rubric-view">
+      {/* 1. Operational Outcome + Autonomy Tier + Pass Threshold */}
+      <section
+        className="contracts-rubric-outcome"
+        aria-labelledby="rubric-outcome-heading"
+      >
+        <div className="contracts-rubric-outcome-head">
+          <h3 id="rubric-outcome-heading" className="contracts-rubric-kicker">
+            Operational Outcome
+          </h3>
+          <div className="contracts-rubric-outcome-badges">
+            {tierBadge && (
+              <span className={`contracts-pill ${tierBadge.className}`}>
+                {tierBadge.label}
+              </span>
+            )}
+            {passThresholdPct !== null && (
+              <span className="contracts-pill contracts-pill-threshold">
+                Pass Threshold {passThresholdPct}%
+              </span>
+            )}
+          </div>
+        </div>
+        <p className="contracts-rubric-outcome-text">
+          {outcome ||
+            "Complete the requested deliverable against all hard gates and quality criteria."}
+        </p>
+      </section>
+
+      {/* 2. Required Inputs */}
+      {requiredInputs.length > 0 && (
+        <section
+          className="contracts-rubric-section"
+          aria-labelledby="rubric-inputs-heading"
+        >
+          <div className="contracts-rubric-section-head">
+            <h3 id="rubric-inputs-heading">Required Inputs</h3>
+            <span className="contracts-count-badge">{requiredInputs.length}</span>
+          </div>
+          <ul className="contracts-rubric-list">
+            {requiredInputs.map((input, idx) => (
+              <li
+                key={`${input.key}-${idx}`}
+                className="contracts-rubric-item contracts-rubric-input-item"
+              >
+                <div className="contracts-rubric-item-top">
+                  <code className="contracts-rubric-key">{input.key}</code>
+                  <span
+                    className={`contracts-pill ${
+                      input.required
+                        ? "contracts-pill-required"
+                        : "contracts-pill-optional"
+                    }`}
+                  >
+                    {input.required ? "Required" : "Optional"}
+                  </span>
+                </div>
+                {input.description && (
+                  <p className="contracts-rubric-statement">
+                    {input.description}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* 3. Hard Gates & Pitfall Vetoes */}
+      {hardGates.length > 0 && (
+        <section
+          className="contracts-rubric-section"
+          aria-labelledby="rubric-hard-gates-heading"
+        >
+          <div className="contracts-rubric-section-head">
+            <h3 id="rubric-hard-gates-heading">
+              <ShieldAlert size={14} aria-hidden="true" />
+              Hard Gates &amp; Pitfall Vetoes
+            </h3>
+            <span className="contracts-rubric-section-note">
+              All {hardGates.length} must pass
+            </span>
+          </div>
+          <ul className="contracts-rubric-list">
+            {hardGates.map((gate, idx) => {
+              const isVeto = gate.kind === "pitfall_veto";
+              return (
+                <li
+                  key={`${gate.id}-${idx}`}
+                  className={`contracts-rubric-item ${
+                    isVeto ? "is-pitfall-veto" : "is-hard-gate"
+                  }`}
+                >
+                  <div className="contracts-rubric-item-top">
+                    <span
+                      className={`contracts-pill ${
+                        isVeto
+                          ? "contracts-gate-pill-veto"
+                          : "contracts-gate-pill-req"
+                      }`}
+                    >
+                      {isVeto ? (
+                        <AlertTriangle size={11} aria-hidden="true" />
+                      ) : (
+                        <CheckCircle2 size={11} aria-hidden="true" />
+                      )}
+                      {isVeto ? "Pitfall Veto" : "Hard Gate"}
+                    </span>
+                    <span className="contracts-grader-badge">
+                      {formatGraderLabel(gate.grader)}
+                    </span>
+                    {gate.id && (
+                      <code className="contracts-rev-tag">{gate.id}</code>
+                    )}
+                  </div>
+                  <p className="contracts-rubric-statement">{gate.statement}</p>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
+      {/* 4. Weighted Quality Criteria */}
+      {qualityCriteria.length > 0 && (
+        <section
+          className="contracts-rubric-section"
+          aria-labelledby="rubric-criteria-heading"
+        >
+          <div className="contracts-rubric-section-head">
+            <h3 id="rubric-criteria-heading">
+              <Scale size={14} aria-hidden="true" />
+              Weighted Quality Criteria
+            </h3>
+            {passThresholdPct !== null && (
+              <span className="contracts-rubric-section-note">
+                Pass at {passThresholdPct}%+
+              </span>
+            )}
+          </div>
+          <ul className="contracts-rubric-list">
+            {qualityCriteria.map((criterion, idx) => (
+              <li
+                key={`${criterion.id}-${idx}`}
+                className="contracts-rubric-item"
+              >
+                <div className="contracts-rubric-item-top">
+                  <span className="contracts-weight-badge">
+                    Weight {criterion.weight}/10
+                  </span>
+                  <span className="contracts-axis-badge">
+                    {formatAxisLabel(criterion.axis)}
+                  </span>
+                  {criterion.allow_unknown && (
+                    <span className="contracts-unknown-badge">
+                      Escalates on Unknown
+                    </span>
+                  )}
+                </div>
+                <p className="contracts-rubric-statement">
+                  {criterion.statement}
+                </p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* 5. Mandatory Human Approval Gates */}
+      {approvalGates.length > 0 && (
+        <section
+          className="contracts-rubric-section"
+          aria-labelledby="rubric-approval-gates-heading"
+        >
+          <div className="contracts-rubric-section-head">
+            <h3 id="rubric-approval-gates-heading">
+              <UserCheck size={14} aria-hidden="true" />
+              Mandatory Human Approval Gates
+            </h3>
+            <span className="contracts-count-badge">{approvalGates.length}</span>
+          </div>
+          <ul className="contracts-rubric-list">
+            {approvalGates.map((gate, idx) => (
+              <li
+                key={`${gate.id}-${idx}`}
+                className="contracts-rubric-item is-approval-gate"
+              >
+                <div className="contracts-rubric-item-top">
+                  <span className="contracts-pill contracts-approval-role-pill">
+                    {gate.role}
+                  </span>
+                  {gate.id && (
+                    <code className="contracts-rev-tag">{gate.id}</code>
+                  )}
+                </div>
+                <p className="contracts-rubric-statement">{gate.trigger}</p>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* 6. Deliverables */}
+      {deliverables.length > 0 && (
+        <section
+          className="contracts-rubric-section"
+          aria-labelledby="rubric-deliverables-heading"
+        >
+          <div className="contracts-rubric-section-head">
+            <h3 id="rubric-deliverables-heading">Deliverables</h3>
+            <span className="contracts-count-badge">{deliverables.length}</span>
+          </div>
+          <ul className="contracts-rubric-list">
+            {deliverables.map((item, idx) => (
+              <li
+                key={`${item.kind}-${idx}`}
+                className="contracts-rubric-item"
+              >
+                <div className="contracts-rubric-item-top">
+                  <code className="contracts-rubric-key">{item.kind}</code>
+                  <span
+                    className={`contracts-pill ${
+                      item.required
+                        ? "contracts-pill-required"
+                        : "contracts-pill-optional"
+                    }`}
+                  >
+                    {item.required ? "Required" : "Optional"}
+                  </span>
+                </div>
+                {item.description && (
+                  <p className="contracts-rubric-statement">
+                    {item.description}
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {/* 7. Reference Guidance (collapsed accordion at bottom) */}
+      {hasReferenceGuidance && (
+        <details className="contracts-reference-details">
+          <summary className="contracts-reference-summary">
+            <span className="contracts-reference-summary-title">
+              <ChevronRight
+                size={14}
+                className="contracts-reference-chevron"
+                aria-hidden="true"
+              />
+              <BookOpen size={14} aria-hidden="true" />
+              <strong>Reference Guidance</strong>
+            </span>
+            <span className="contracts-reference-summary-meta">
+              {[
+                authoritativeSources.length > 0
+                  ? `${authoritativeSources.length} ${
+                      authoritativeSources.length === 1 ? "source" : "sources"
+                    }`
+                  : null,
+                hasPlaybookMarkdown ? "Optional playbook notes" : null,
+              ]
+                .filter(Boolean)
+                .join(" · ") || "Optional reference"}
+            </span>
+          </summary>
+          <div className="contracts-reference-body">
+            {authoritativeSources.length > 0 && (
+              <div className="contracts-reference-sources">
+                <h4>Authoritative Sources</h4>
+                <ul>
+                  {authoritativeSources.map((src, idx) => (
+                    <li key={idx}>{src}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            {optionalPlaybookPath && (
+              <div className="contracts-reference-path">
+                <span>Reference Playbook:</span>{" "}
+                <code className="contracts-rev-tag">{optionalPlaybookPath}</code>
+              </div>
+            )}
+            {hasPlaybookMarkdown && (
+              <div className="contracts-reference-playbook">
+                <PlaybookMarkdownView markdown={contract.rubricMarkdown || ""} />
+              </div>
+            )}
+          </div>
+        </details>
+      )}
+    </div>
+  );
+}
+
 function formatShortDate(iso?: string | null): string {
   if (!iso) return "";
   const ms = Date.parse(iso);
@@ -299,24 +895,33 @@ function dispatchPrefillToChat(text: string) {
 }
 
 export function buildRunContractPrompt(contract: CompanyContractItem): string {
-  return `Run the approved company contract "${contract.title}" (${contract.id}). Follow every verification gate and mandatory sign-off requirement in the playbook. Ask me for any source material or parameters you need before starting.`;
+  return `Run the approved company contract "${contract.title}" (${contract.id}). Follow every hard gate, quality criterion, and mandatory human approval gate in the contract rubric. Ask me for any required inputs before starting.`;
 }
 
 export function buildSubmitDraftPrompt(draft: LocalDraftItem): string {
-  return `Distill and promote my private local contract "${draft.title}" (${draft.id}) to Company Capabilities for Fleet Admin approval.`;
+  return `Distill and promote my private local contract "${draft.title}" (${draft.id}) with its structured contract rubric to Company Capabilities for Fleet Admin approval.`;
 }
 
 export function ContractsPage({
   initialData = null,
+  initialInspectedId = null,
 }: {
   initialData?: ContractsPayload | null;
+  initialInspectedId?: string | null;
 }) {
   const [data, setData] = useState<ContractsPayload | null>(initialData);
   const [error, setError] = useState("");
   const [query, setQuery] = useState("");
   const [selectedContributor, setSelectedContributor] = useState<string>("All");
   const [mobileTab, setMobileTab] = useState<"company" | "drafts">("company");
-  const [inspected, setInspected] = useState<InspectableContract | null>(null);
+  const [inspected, setInspected] = useState<InspectableContract | null>(() => {
+    if (!initialInspectedId || !initialData) return null;
+    return (
+      initialData.companyContracts?.find((c) => c.id === initialInspectedId) ||
+      initialData.localDrafts?.find((d) => d.id === initialInspectedId) ||
+      null
+    );
+  });
 
   useEffect(() => {
     if (initialData) return;
@@ -382,14 +987,22 @@ export function ContractsPage({
     return matchesQuery([
       item.title,
       item.id,
+      item.outcome,
       item.description,
+      item.autonomyTier,
       item.realisationId,
       item.contributedBy,
     ]);
   });
 
   const filteredLocalDrafts = localDrafts.filter((item) =>
-    matchesQuery([item.title, item.id, item.description]),
+    matchesQuery([
+      item.title,
+      item.id,
+      item.outcome,
+      item.description,
+      item.autonomyTier,
+    ]),
   );
 
   return (
@@ -525,6 +1138,12 @@ export function ContractsPage({
                   ? contract.trunkRevision.slice(0, 8)
                   : "";
                 const approvedDate = formatShortDate(contract.approvedAt);
+                const tierBadge = formatAutonomyTier(
+                  resolveContractAutonomyTier(contract),
+                );
+                const cardSummary =
+                  resolveContractOutcome(contract) ||
+                  "Verified company contract ready to run in chat.";
                 return (
                   <article
                     key={contract.id}
@@ -532,15 +1151,22 @@ export function ContractsPage({
                   >
                     <div className="contracts-card-top">
                       <h3 className="contracts-card-title">{contract.title}</h3>
-                      <span className="contracts-pill contracts-pill-approved">
-                        <CheckCircle2 size={11} aria-hidden="true" />
-                        Approved
-                      </span>
+                      <div className="contracts-card-badges">
+                        <span className="contracts-pill contracts-pill-approved">
+                          <CheckCircle2 size={11} aria-hidden="true" />
+                          Approved
+                        </span>
+                        {tierBadge && (
+                          <span
+                            className={`contracts-pill ${tierBadge.className}`}
+                          >
+                            {tierBadge.label}
+                          </span>
+                        )}
+                      </div>
                     </div>
-                    <p className="contracts-card-desc">
-                      {contract.description ||
-                        "Verified company contract ready to run in chat."}
-                    </p>
+                    <p className="contracts-card-desc">{cardSummary}</p>
+                    <ContractRubricSummaryChips contract={contract} />
                     <div className="contracts-card-meta">
                       <span>
                         Contributed by {contract.contributedBy || "Company"}
@@ -620,47 +1246,62 @@ export function ContractsPage({
             </div>
           ) : (
             <div className="contracts-drafts-stack">
-              {filteredLocalDrafts.map((draft) => (
-                <article
-                  key={draft.id}
-                  className="contracts-card contracts-card-draft"
-                >
-                  <div className="contracts-card-top">
-                    <h3 className="contracts-card-title">{draft.title}</h3>
-                    <span className="contracts-pill contracts-pill-draft">
-                      Local Draft
-                    </span>
-                  </div>
-                  <p className="contracts-card-desc">
-                    {draft.description ||
-                      "Private draft workflow stored only in your workspace."}
-                  </p>
-                  <div className="contracts-card-meta">
-                    <span>Private workspace</span>
-                    <span className="contracts-rev-tag">{draft.id}</span>
-                  </div>
-                  <div className="contracts-card-actions">
-                    <button
-                      type="button"
-                      className="contracts-btn contracts-btn-secondary"
-                      onClick={() => setInspected(draft)}
-                    >
-                      <Eye size={14} aria-hidden="true" />
-                      Inspect
-                    </button>
-                    <button
-                      type="button"
-                      className="contracts-btn contracts-btn-primary"
-                      onClick={() =>
-                        dispatchPrefillToChat(buildSubmitDraftPrompt(draft))
-                      }
-                    >
-                      <Send size={14} aria-hidden="true" />
-                      Submit to Company
-                    </button>
-                  </div>
-                </article>
-              ))}
+              {filteredLocalDrafts.map((draft) => {
+                const tierBadge = formatAutonomyTier(
+                  resolveContractAutonomyTier(draft),
+                );
+                const draftSummary =
+                  resolveContractOutcome(draft) ||
+                  "Private draft workflow stored only in your workspace.";
+                return (
+                  <article
+                    key={draft.id}
+                    className="contracts-card contracts-card-draft"
+                  >
+                    <div className="contracts-card-top">
+                      <h3 className="contracts-card-title">{draft.title}</h3>
+                      <div className="contracts-card-badges">
+                        <span className="contracts-pill contracts-pill-draft">
+                          Local Draft
+                        </span>
+                        {tierBadge && (
+                          <span
+                            className={`contracts-pill ${tierBadge.className}`}
+                          >
+                            {tierBadge.label}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <p className="contracts-card-desc">{draftSummary}</p>
+                    <ContractRubricSummaryChips contract={draft} />
+                    <div className="contracts-card-meta">
+                      <span>Private workspace</span>
+                      <span className="contracts-rev-tag">{draft.id}</span>
+                    </div>
+                    <div className="contracts-card-actions">
+                      <button
+                        type="button"
+                        className="contracts-btn contracts-btn-secondary"
+                        onClick={() => setInspected(draft)}
+                      >
+                        <Eye size={14} aria-hidden="true" />
+                        Inspect
+                      </button>
+                      <button
+                        type="button"
+                        className="contracts-btn contracts-btn-primary"
+                        onClick={() =>
+                          dispatchPrefillToChat(buildSubmitDraftPrompt(draft))
+                        }
+                      >
+                        <Send size={14} aria-hidden="true" />
+                        Submit to Company
+                      </button>
+                    </div>
+                  </article>
+                );
+              })}
             </div>
           )}
         </section>
@@ -668,6 +1309,10 @@ export function ContractsPage({
 
       {inspected &&
         (() => {
+          const inspectedTier = formatAutonomyTier(
+            resolveContractAutonomyTier(inspected),
+          );
+          const hasStructuredRubric = Boolean(inspected.rubric);
           const drawerModal = (
             <div
               className="contracts-modal-backdrop contracts-drawer-backdrop"
@@ -693,10 +1338,17 @@ export function ContractsPage({
                           Private Local Draft
                         </span>
                       )}
+                      {inspectedTier && (
+                        <span
+                          className={`contracts-pill ${inspectedTier.className}`}
+                        >
+                          {inspectedTier.label}
+                        </span>
+                      )}
                       <span className="contracts-rev-tag">{inspected.id}</span>
                     </div>
                     <h2 id="contract-inspect-title">{inspected.title}</h2>
-                    {inspected.description && (
+                    {!hasStructuredRubric && inspected.description && (
                       <p className="contracts-drawer-subtitle">
                         {inspected.description}
                       </p>
@@ -730,7 +1382,7 @@ export function ContractsPage({
                 )}
 
                 <div className="contracts-drawer-content">
-                  <PlaybookMarkdownView markdown={inspected.rubricMarkdown || ""} />
+                  <ContractRubricDrawerBody contract={inspected} />
                 </div>
 
                 <footer className="contracts-drawer-footer">

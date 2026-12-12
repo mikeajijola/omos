@@ -1570,12 +1570,53 @@ export class SessionService extends EventEmitter {
         return;
       }
 
+      const wasInterrupted = Boolean(
+        turn.cancelled ||
+          data.cancelled ||
+          data.interrupted ||
+          data.status === "cancelled" ||
+          data.status === "interrupted" ||
+          turn.result?.cancelled ||
+          turn.result?.interrupted ||
+          (typeof turn.error === "string" &&
+            /\b(cancel(?:led|ed)?|interrupt(?:ed)?|stopped before finishing)\b/i.test(
+              turn.error,
+            )),
+      );
+      const hasIncompleteTools =
+        Array.isArray(turn.tools) &&
+        turn.tools.some(
+          (t) =>
+            t &&
+            (t.status === "running" ||
+              t.status === "cancelled" ||
+              t.status === "interrupted" ||
+              t.status === "failed"),
+        );
+      const emptyUnfinishedTurn =
+        !turn.text.trim() &&
+        !turn.error &&
+        (wasInterrupted || Boolean(data.exit_code) || hasIncompleteTools);
+      if (wasInterrupted && !turn.error) {
+        turn.error = "Interrupted";
+      } else if (emptyUnfinishedTurn && !turn.error) {
+        turn.error = "Interrupted before producing a response";
+      }
+
       turn.status = turn.error ? "failed" : "completed";
       this.invalidateSnapshotCache();
       this._recordTurnUsage(turn, data);
 
       if (turn.repoId && this.repos) {
-        if (turn.error) {
+        if (wasInterrupted || emptyUnfinishedTurn) {
+          this.repos.interruptTurn({
+            repoId: turn.repoId,
+            turnId: turn.id,
+            status: "interrupted",
+            reason: turn.error || "Interrupted",
+            assistantText: turn.text,
+          });
+        } else if (turn.error) {
           this.repos.failTurn({
             repoId: turn.repoId,
             turnId: turn.id,
@@ -3216,10 +3257,11 @@ export class SessionService extends EventEmitter {
       turn.status = "failed";
       turn.error = "Cancelled";
       if (turn.repoId && this.repos) {
-        this.repos.failTurn({
+        this.repos.interruptTurn({
           repoId: turn.repoId,
           turnId: turn.id,
-          error: "Cancelled",
+          status: "interrupted",
+          reason: "Cancelled",
           assistantText: turn.text,
         });
       }

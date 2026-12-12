@@ -779,3 +779,539 @@ test("4. ui.json sidebar contains Contracts (/contracts), aliases /context clean
     assert.doesNotMatch(prompt.text, /\bskills\b/i);
   }
 });
+
+test("5. GET /api/contracts returns omos.contract-rubric/v1 rubric, rubricSummary, outcome, and autonomyTier (preferring outcome over legacy Author playbook description, zero cross-actor leak, Admin origin 404)", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "omos-contracts-rubric-"));
+  after(() => fs.rm(tmp, { recursive: true, force: true }));
+
+  const homeDir = path.join(tmp, "home");
+  const projectDir = path.join(tmp, "project");
+  const fxDir = path.join(homeDir, ".fx");
+  const companyRepoPath = path.join(fxDir, "instances", "company.fossil");
+
+  await fs.mkdir(path.join(fxDir, "instances"), { recursive: true });
+  await fs.mkdir(projectDir, { recursive: true });
+
+  const vendorRubric = {
+    version: "omos.contract-rubric/v1",
+    capability_id: "vendor_dpa_review",
+    outcome:
+      "Produce an evidence-backed UK GDPR DPA redline memo flagging every subprocessor and international transfer gap.",
+    autonomy_tier: "online_gated",
+    pass_threshold: 0.85,
+    required_inputs: [
+      {
+        key: "dpa_document",
+        required: true,
+        description: "Counterparty Data Processing Addendum PDF or DOCX.",
+      },
+      {
+        key: "data_categories",
+        required: false,
+        description: "Optional schedule of personal data categories processed.",
+      },
+    ],
+    hard_gates: [
+      {
+        id: "gate_uk_idta",
+        kind: "requirement",
+        grader: "deterministic",
+        statement:
+          "Confirm UK IDTA or UK Addendum to EU SCCs is incorporated for restricted transfers.",
+      },
+      {
+        id: "veto_unverified_citation",
+        kind: "pitfall_veto",
+        grader: "evidence_judge",
+        statement:
+          "Never cite a clause number or statutory section not verified in the uploaded DPA.",
+      },
+      {
+        id: "gate_partner_signoff",
+        kind: "requirement",
+        grader: "human_approval",
+        statement:
+          "Obtain Data Protection Lead approval before sending redlines externally.",
+      },
+    ],
+    quality_criteria: [
+      {
+        id: "crit_accuracy",
+        axis: "accuracy",
+        weight: 9,
+        allow_unknown: true,
+        statement: "All clause citations match the source DPA verbatim.",
+      },
+      {
+        id: "crit_completeness",
+        axis: "completeness",
+        weight: 8,
+        allow_unknown: false,
+        statement:
+          "Covers breach notification window, audit rights, deletion, and subprocessor notice.",
+      },
+    ],
+    approval_gates: [
+      {
+        id: "approve_dpo",
+        role: "Data Protection Officer",
+        trigger: "Before issuing final redlines to an external vendor.",
+      },
+    ],
+    deliverables: [
+      {
+        kind: "redline_memo",
+        required: true,
+        description: "Structured clause-by-clause risk summary and fallback language.",
+      },
+    ],
+    reference_guidance: {
+      optional_playbook_path: "skills/vendor-dpa-review/SKILL.md",
+      authoritative_sources: ["UK GDPR Article 28", "ICO International Data Transfer Guidance"],
+    },
+  };
+
+  const aliceDraftRubric = {
+    version: "omos.contract-rubric/v1",
+    capability_id: "alice_conflict_check",
+    outcome:
+      "Run an internal conflict-of-interest screening matrix before opening a new client matter.",
+    autonomy_tier: "draft_only",
+    pass_threshold: 0.9,
+    required_inputs: [
+      {
+        key: "party_names",
+        required: true,
+        description: "List of prospective client and adverse party legal names.",
+      },
+    ],
+    hard_gates: [
+      {
+        id: "veto_missing_adverse_check",
+        kind: "pitfall_veto",
+        grader: "deterministic",
+        statement: "Never mark a matter clear when adverse party names are missing.",
+      },
+    ],
+    quality_criteria: [
+      {
+        id: "crit_compliance",
+        axis: "compliance",
+        weight: 10,
+        allow_unknown: true,
+        statement: "Flags indirect parent and subsidiary matches clearly.",
+      },
+    ],
+    approval_gates: [
+      {
+        id: "approve_colp",
+        role: "Compliance Lead",
+        trigger: "Whenever any partial match is detected.",
+      },
+    ],
+    deliverables: [],
+    reference_guidance: {
+      optional_playbook_path: "",
+      authoritative_sources: [],
+    },
+  };
+
+  await seedFossilRepo(companyRepoPath, {
+    "omniform/company.json": JSON.stringify({
+      version: "omniform.company/v1",
+      spec: {
+        capabilities: [
+          { id: "general_task", name: "General Task" },
+          {
+            id: "vendor_dpa_review",
+            name: "Vendor DPA Review",
+            description: "Author vendor DPA review playbook",
+            outcome: vendorRubric.outcome,
+            autonomy_tier: "online_gated",
+            rubric_path: "rubrics/vendor_dpa_review.json",
+            rubric_summary: {
+              hard_gates: 3,
+              quality_criteria: 2,
+              approval_gates: 1,
+              pass_threshold: 0.85,
+            },
+          },
+        ],
+        realisations: [
+          {
+            id: "vendor_dpa_review_specialist",
+            capability: "vendor_dpa_review",
+            participants: [{ resource: "skill_vendor_dpa" }],
+          },
+        ],
+        resources: {
+          skills: [
+            { id: "skill_vendor_dpa", path: "skills/vendor-dpa-review/SKILL.md" },
+          ],
+        },
+      },
+    }),
+    "records/omos_capability_promotion/promo-dpa.json": JSON.stringify({
+      task: "task-dpa-1",
+      actor: "alice",
+      created_at_ms: Date.parse("2026-12-11T10:00:00.000Z"),
+      data: {
+        capabilities: ["vendor_dpa_review"],
+        files: [
+          "rubrics/vendor_dpa_review.json",
+          "skills/vendor-dpa-review/SKILL.md",
+        ],
+      },
+    }),
+    "rubrics/vendor_dpa_review.json": JSON.stringify(vendorRubric, null, 2),
+    "skills/vendor-dpa-review/SKILL.md":
+      "# Vendor DPA Review\n\nOptional reference notes for DPA review.\n",
+  });
+
+  // Alice's isolated personal.fossil contains her private draft rubric AND a synced company rubric
+  const alicePersonalRepo = path.join(
+    homeDir,
+    "actors",
+    "alice",
+    ".fx",
+    "instances",
+    "personal.fossil",
+  );
+  await seedFossilRepo(alicePersonalRepo, {
+    "omniform/company.json": JSON.stringify({
+      version: "omniform.company/v1",
+      spec: {
+        capabilities: [
+          { id: "general_task", name: "General Task" },
+          { id: "vendor_dpa_review", name: "Vendor DPA Review" },
+          {
+            id: "alice_conflict_check",
+            name: "Alice Conflict Check",
+            description: "Author conflict check playbook",
+            rubric_path: "rubrics/alice_conflict_check.json",
+          },
+        ],
+        realisations: [],
+        resources: { skills: [] },
+      },
+    }),
+    "rubrics/vendor_dpa_review.json": JSON.stringify(vendorRubric, null, 2),
+    "rubrics/alice_conflict_check.json": JSON.stringify(
+      aliceDraftRubric,
+      null,
+      2,
+    ),
+  });
+
+  // Bob's isolated personal.fossil has no drafts
+  const bobPersonalRepo = path.join(
+    homeDir,
+    "actors",
+    "bob",
+    ".fx",
+    "instances",
+    "personal.fossil",
+  );
+  await seedFossilRepo(bobPersonalRepo, {
+    "omniform/company.json": JSON.stringify({
+      version: "omniform.company/v1",
+      spec: {
+        capabilities: [{ id: "general_task", name: "General Task" }],
+        realisations: [],
+        resources: { skills: [] },
+      },
+    }),
+  });
+
+  const app = await createApplication({
+    binary: "/nonexistent/fx",
+    project: projectDir,
+    cacheRoot: path.join(tmp, "cache"),
+    repoDir: path.join(tmp, "repos"),
+    install: false,
+    publicOrigin: "https://workspace.example.test",
+    adminOrigin: "https://admin.example.test",
+    env: {
+      ...process.env,
+      HOME: homeDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+    },
+    createClient: () => new FakeNativeClient([]),
+  });
+  after(() => app.close());
+
+  const { bridge, port } = await startBrowserSession(
+    app,
+    "workspace.example.test",
+  );
+
+  const aliceRes = await bridge("/api/contracts", {
+    "x-omos-actor-id": "alice",
+    "x-omos-actor-name": "Alice Morgan",
+    "x-omos-actor-role": "member",
+  });
+  assert.equal(aliceRes.status, 200);
+  const dpa = aliceRes.json.companyContracts.find(
+    (c) => c.id === "vendor_dpa_review",
+  );
+  assert.ok(dpa, "vendor_dpa_review company contract must be returned");
+  assert.equal(dpa.autonomyTier, "online_gated");
+  assert.equal(dpa.outcome, vendorRubric.outcome);
+  // Legacy "Author vendor DPA review playbook" description must be superseded by rubric.outcome
+  assert.equal(dpa.description, vendorRubric.outcome);
+  assert.equal(dpa.rubric.version, "omos.contract-rubric/v1");
+  assert.equal(dpa.rubric.hard_gates.length, 3);
+  assert.equal(dpa.rubric.quality_criteria.length, 2);
+  assert.equal(dpa.rubric.approval_gates.length, 1);
+  assert.equal(dpa.rubricSummary.hardGatesCount, 3);
+  assert.equal(dpa.rubricSummary.qualityCriteriaCount, 2);
+  assert.equal(dpa.rubricSummary.approvalGatesCount, 1);
+  assert.equal(dpa.rubricSummary.passThreshold, 0.85);
+
+  // Alice sees ONLY her own private rubric draft (not synced company rubric)
+  assert.equal(aliceRes.json.localDrafts.length, 1);
+  const aliceDraft = aliceRes.json.localDrafts[0];
+  assert.equal(aliceDraft.id, "alice_conflict_check");
+  assert.equal(aliceDraft.autonomyTier, "draft_only");
+  assert.equal(aliceDraft.outcome, aliceDraftRubric.outcome);
+  assert.equal(aliceDraft.description, aliceDraftRubric.outcome);
+  assert.equal(aliceDraft.rubric.hard_gates[0].kind, "pitfall_veto");
+  assert.equal(aliceDraft.rubricSummary.passThreshold, 0.9);
+
+  // Bob sees ZERO of Alice's local draft rubrics (strict cross-actor isolation)
+  const bobRes = await bridge("/api/contracts", {
+    "x-omos-actor-id": "bob",
+    "x-omos-actor-name": "Bob Carter",
+    "x-omos-actor-role": "member",
+  });
+  assert.equal(bobRes.status, 200);
+  assert.equal(bobRes.json.localDrafts.length, 0);
+  assert.equal(bobRes.json.companyContracts.length, 1);
+
+  // Admin origin MUST still reject /api/contracts with 404 (both direct and bridged)
+  const adminHome = await rawHttpRequest(port, {
+    method: "GET",
+    path: "/",
+    headers: { host: "admin.example.test" },
+  });
+  const adminCookie = (adminHome.headers["set-cookie"]?.[0] || "").split(";")[0];
+  const adminCsrf = adminHome.text.match(/"csrf":"([^"]+)"/)?.[1] || "";
+
+  const adminRes = await rawHttpRequest(port, {
+    method: "GET",
+    path: "/api/contracts",
+    headers: {
+      host: "admin.example.test",
+      cookie: adminCookie,
+    },
+  });
+  assert.equal(adminRes.status, 404);
+
+  const adminBridge = await rawHttpRequest(port, {
+    method: "POST",
+    path: "/api/bridge",
+    headers: {
+      host: "admin.example.test",
+      origin: "https://admin.example.test",
+      cookie: adminCookie,
+      "x-omos-csrf": adminCsrf,
+      "x-omos-client": "22222222-2222-4222-8222-222222222222",
+      "content-type": "application/json",
+    },
+    body: JSON.stringify({ method: "GET", url: "/api/contracts" }),
+  });
+  assert.equal(adminBridge.status, 404);
+});
+
+test("6. ContractsPage SSR renders Autonomy Tier badge, rubric summary chips, structured Inspect Drawer sections, and collapsed Reference Guidance", async () => {
+  await fs.mkdir(path.join(root, "node_modules", ".cache"), { recursive: true });
+  const tmpBuild = await fs.mkdtemp(
+    path.join(root, "node_modules", ".cache", "omos-contracts-rubric-ssr-"),
+  );
+  after(() => fs.rm(tmpBuild, { recursive: true, force: true }));
+
+  globalThis.__OMOS_INITIAL__ = {
+    channel: "test",
+    route: "/contracts",
+    bootstrap: { surfaceMode: "workspace" },
+    projection: { rendererVersion: "omniseed.ui/v1", records: [] },
+  };
+  if (typeof globalThis.addEventListener !== "function") {
+    globalThis.addEventListener = () => {};
+  }
+
+  const out = await build({
+    entryPoints: [
+      path.join(root, "template/src/components/native/contracts-page.tsx"),
+    ],
+    bundle: true,
+    write: false,
+    platform: "node",
+    format: "esm",
+    packages: "external",
+    loader: { ".css": "empty" },
+    alias: { "@": path.join(root, "template/src") },
+  });
+  const modPath = path.join(tmpBuild, "contracts-page-rubric-ssr.mjs");
+  await fs.writeFile(modPath, out.outputFiles[0].text);
+  const { ContractsPage } = await import(pathToFileURL(modPath));
+
+  const rubric = {
+    version: "omos.contract-rubric/v1",
+    capability_id: "vendor_dpa_review",
+    outcome:
+      "Deliver a verified DPA risk memo highlighting subprocessor and UK transfer gaps.",
+    autonomy_tier: "online_gated",
+    pass_threshold: 0.85,
+    required_inputs: [
+      {
+        key: "dpa_pdf",
+        required: true,
+        description: "Uploaded counterparty Data Processing Addendum.",
+      },
+    ],
+    hard_gates: [
+      {
+        id: "gate_transfer",
+        kind: "requirement",
+        grader: "deterministic",
+        statement: "Verify UK IDTA addendum is attached.",
+      },
+      {
+        id: "veto_hallucinated_clause",
+        kind: "pitfall_veto",
+        grader: "evidence_judge",
+        statement: "Never invent clause numbers absent from the source PDF.",
+      },
+    ],
+    quality_criteria: [
+      {
+        id: "crit_accuracy",
+        axis: "accuracy",
+        weight: 9,
+        allow_unknown: true,
+        statement: "Quotes clause obligations accurately.",
+      },
+      {
+        id: "crit_compliance",
+        axis: "compliance",
+        weight: 8,
+        allow_unknown: false,
+        statement: "Maps findings to UK GDPR Article 28 requirements.",
+      },
+    ],
+    approval_gates: [
+      {
+        id: "approve_dpo",
+        role: "Data Protection Officer",
+        trigger: "Before dispatching redlines to an external vendor.",
+      },
+    ],
+    deliverables: [
+      {
+        kind: "risk_memo",
+        required: true,
+        description: "Executive summary and clause redline table.",
+      },
+    ],
+    reference_guidance: {
+      optional_playbook_path: "skills/vendor-dpa-review/SKILL.md",
+      authoritative_sources: ["UK GDPR Article 28", "ICO IDTA Guidance"],
+    },
+  };
+
+  const html = renderToStaticMarkup(
+    React.createElement(ContractsPage, {
+      initialInspectedId: "vendor_dpa_review",
+      initialData: {
+        actorId: "alice",
+        companyContracts: [
+          {
+            id: "vendor_dpa_review",
+            title: "Vendor DPA Review",
+            description: rubric.outcome,
+            outcome: rubric.outcome,
+            autonomyTier: "online_gated",
+            realisationId: "vendor_dpa_review_specialist",
+            contributedBy: "Alice Morgan",
+            approvedAt: "2026-12-11T10:00:00.000Z",
+            trunkRevision: "1234567890abcdef1234567890abcdef12345678",
+            scope: "company",
+            rubric,
+            rubricSummary: {
+              outcome: rubric.outcome,
+              autonomyTier: "online_gated",
+              hardGatesCount: 2,
+              qualityCriteriaCount: 2,
+              approvalGatesCount: 1,
+              passThreshold: 0.85,
+              hardGates: rubric.hard_gates,
+              approvalGates: rubric.approval_gates,
+            },
+            rubricMarkdown:
+              "# Vendor DPA Review\n\nLegacy playbook prose tucked into reference guidance.\n",
+          },
+        ],
+        localDrafts: [
+          {
+            id: "alice_intake_draft",
+            title: "Alice Intake Draft",
+            description: "Screen incoming enquiries for completeness.",
+            outcome: "Screen incoming enquiries for completeness.",
+            autonomyTier: "draft_only",
+            scope: "local",
+            canPromote: true,
+            rubricSummary: {
+              outcome: "Screen incoming enquiries for completeness.",
+              autonomyTier: "draft_only",
+              hardGatesCount: 1,
+              qualityCriteriaCount: 1,
+              approvalGatesCount: 0,
+              passThreshold: 0.8,
+            },
+          },
+        ],
+        personalMemory: [],
+      },
+    }),
+  );
+
+  // Card badges & compact rubric summary chips
+  assert.match(html, /Online Gated/);
+  assert.match(html, /Draft Only/);
+  assert.match(html, /2 Hard Gates/);
+  assert.match(html, /2 Criteria \(85%\)/);
+  assert.match(html, /1 Approval Gate/);
+
+  // Inspect Drawer structured rubric sections
+  assert.match(html, /Operational Outcome/);
+  assert.match(html, /Pass Threshold 85%/);
+  assert.match(html, /Required Inputs/);
+  assert.match(html, /dpa_pdf/);
+  assert.match(html, /Hard Gates &amp; Pitfall Vetoes/);
+  assert.match(html, /Pitfall Veto/);
+  assert.match(html, /Hard Gate/);
+  assert.match(html, /Deterministic/);
+  assert.match(html, /Evidence Judge/);
+  assert.match(html, /Weighted Quality Criteria/);
+  assert.match(html, /Weight 9\/10/);
+  assert.match(html, /Accuracy/);
+  assert.match(html, /Escalates on Unknown/);
+  assert.match(html, /Mandatory Human Approval Gates/);
+  assert.match(html, /Data Protection Officer/);
+  assert.match(html, /Deliverables/);
+  assert.match(html, /risk_memo/);
+
+  // Reference Guidance MUST be collapsed by default (no open attribute)
+  assert.match(html, /<details class="contracts-reference-details">/);
+  assert.doesNotMatch(
+    html,
+    /<details class="contracts-reference-details"[^>]*open/,
+  );
+  assert.match(html, /Reference Guidance/);
+  assert.match(html, /UK GDPR Article 28/);
+
+  // ZERO Skills labels and ZERO em dashes
+  assert.doesNotMatch(html, /\bSkills\b/);
+  assert.doesNotMatch(html, /\u2014/);
+});

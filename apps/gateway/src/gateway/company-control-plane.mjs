@@ -12,6 +12,13 @@ import {
   listProvisionedActorHomes,
   syncActorCompanyKeyToHome,
 } from "./actor-workspace.mjs";
+import {
+  buildRubricSummary,
+  isLegacyAuthorPlaybookDescription,
+  normalizeAutonomyTier,
+  parseContractRubric,
+  toInlineRubricSummary,
+} from "./contract-rubric.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -33,6 +40,7 @@ export const ACTOR_PROMOTION_ACTIONS = Object.freeze([
 
 export const ACTOR_PROMOTION_PATHS = Object.freeze([
   "skills/",
+  "rubrics/",
   "documents/",
   "ui/",
 ]);
@@ -118,6 +126,7 @@ function isAllowedSyncPath(relPath) {
   }
   return (
     lower.startsWith("skills/") ||
+    lower.startsWith("rubrics/") ||
     lower.startsWith("documents/") ||
     lower.startsWith("ui/")
   );
@@ -216,6 +225,7 @@ export class CompanyControlPlane {
     this.serveRestartAttempts = 0;
     this._adminChain = Promise.resolve();
     this._actorConfigCache = new Map();
+    this._supportsRubricGrantPath = true;
   }
 
   _serialize(fn) {
@@ -807,9 +817,15 @@ export class CompanyControlPlane {
       const grants = Array.isArray(authority?.grants) ? authority.grants : [];
       const nowMs = Date.now();
 
+      const requiredGrantPaths = this._supportsRubricGrantPath
+        ? [...ACTOR_PROMOTION_PATHS]
+        : ACTOR_PROMOTION_PATHS.filter((p) => p !== "rubrics/");
       const hasAllActions = (grant) =>
         Array.isArray(grant?.actions) &&
         ACTOR_PROMOTION_ACTIONS.every((a) => grant.actions.includes(a));
+      const hasAllPaths = (grant) =>
+        Array.isArray(grant?.paths) &&
+        requiredGrantPaths.every((p) => grant.paths.includes(p));
 
       let activeGrant = grants.find(
         (g) =>
@@ -819,7 +835,8 @@ export class CompanyControlPlane {
           g.public_key === publicKey &&
           g.human_approval === true &&
           Number(g.expires_ms) > nowMs + MIN_REMAINING_GRANT_MS &&
-          hasAllActions(g),
+          hasAllActions(g) &&
+          hasAllPaths(g),
       );
 
       if (!activeGrant) {
@@ -834,17 +851,43 @@ export class CompanyControlPlane {
           id: grantId,
           actor: companyActor,
           public_key: publicKey,
-          paths: [...ACTOR_PROMOTION_PATHS],
+          paths: [...requiredGrantPaths],
           actions: [...ACTOR_PROMOTION_ACTIONS],
           expires_ms: nowMs + GRANT_TTL_MS,
           human_approval: true,
         };
-        const granted = await this._runCompanyAdmin({
-          version: "omos.company-admin/v1",
-          action: "grant",
-          revision: currentRev,
-          grant: grantSpec,
-        });
+        let granted;
+        try {
+          granted = await this._runCompanyAdmin({
+            version: "omos.company-admin/v1",
+            action: "grant",
+            revision: currentRev,
+            grant: grantSpec,
+          });
+        } catch (err) {
+          const msg = `${err?.message || ""} ${err?.stderr || ""}`;
+          if (
+            this._supportsRubricGrantPath &&
+            /InvalidCompanyScope/i.test(msg)
+          ) {
+            this._supportsRubricGrantPath = false;
+            const legacyPaths = ACTOR_PROMOTION_PATHS.filter(
+              (p) => p !== "rubrics/",
+            );
+            this.logger?.warn?.(
+              `[company-control-plane] installed omos binary rejected rubrics/ grant scope; retrying with legacy grant paths`,
+            );
+            grantSpec.paths = legacyPaths;
+            granted = await this._runCompanyAdmin({
+              version: "omos.company-admin/v1",
+              action: "grant",
+              revision: currentRev,
+              grant: grantSpec,
+            });
+          } else {
+            throw err;
+          }
+        }
         const updatedGrants = Array.isArray(granted?.authority?.grants)
           ? granted.authority.grants
           : [];
@@ -957,6 +1000,181 @@ export class CompanyControlPlane {
     return this._fossilBranchRevision("trunk");
   }
 
+  async _inspectProposalRubric({
+    taskId,
+    capabilityId,
+    primaryCapObj = null,
+    files = [],
+    status = "pending",
+  }) {
+    const candidatePaths = [];
+    const pushPath = (p) => {
+      if (typeof p !== "string") return;
+      const clean = p.trim().replace(/\\/g, "/");
+      if (
+        clean.startsWith("rubrics/") &&
+        clean.endsWith(".json") &&
+        isAllowedSyncPath(clean) &&
+        !candidatePaths.includes(clean)
+      ) {
+        candidatePaths.push(clean);
+      }
+    };
+
+    pushPath(primaryCapObj?.rubric_path);
+    for (const filePath of files) {
+      pushPath(filePath);
+    }
+    if (
+      capabilityId &&
+      (candidatePaths.length === 0 && files.length === 0)
+    ) {
+      pushPath(`rubrics/${capabilityId}.json`);
+    } else if (
+      capabilityId &&
+      files.some((f) => f === `rubrics/${capabilityId}.json`)
+    ) {
+      pushPath(`rubrics/${capabilityId}.json`);
+    }
+
+    let rubric = null;
+    for (const rubricPath of candidatePaths) {
+      let raw = null;
+      try {
+        raw = await this._fossilCat(rubricPath, `task/${taskId}`);
+      } catch {}
+      if (!raw && status === "approved") {
+        try {
+          raw = await this._fossilCat(rubricPath, "trunk");
+        } catch {}
+      }
+      if (raw) {
+        const parsed = parseContractRubric(raw);
+        if (parsed) {
+          rubric = parsed;
+          break;
+        }
+      }
+    }
+
+    const rubricSummary = buildRubricSummary({
+      rubric,
+      inlineSummary: primaryCapObj?.rubric_summary || null,
+      outcome: primaryCapObj?.outcome || "",
+      autonomyTier: primaryCapObj?.autonomy_tier || "",
+    });
+    return { rubric, rubricSummary };
+  }
+
+  async _commitFilesToFossilTrunk(repoPath, payloads) {
+    if (!repoPath || !Array.isArray(payloads) || payloads.length === 0) {
+      return { committed: false, files: [] };
+    }
+    const existingFiles = new Set(await this._fossilLs("trunk", repoPath));
+    const toWrite = [];
+    for (const item of payloads) {
+      if (!item?.relPath || !isAllowedSyncPath(item.relPath)) continue;
+      const buf = Buffer.isBuffer(item.content)
+        ? item.content
+        : Buffer.from(String(item.content || ""), "utf8");
+      if (existingFiles.has(item.relPath)) {
+        try {
+          const current = await this._fossilCatBuffer(
+            item.relPath,
+            "trunk",
+            repoPath,
+          );
+          if (Buffer.isBuffer(current) && Buffer.compare(current, buf) === 0) {
+            continue;
+          }
+        } catch {}
+      }
+      toWrite.push({
+        relPath: item.relPath,
+        content: buf,
+        isNew: !existingFiles.has(item.relPath),
+      });
+    }
+    if (toWrite.length === 0) {
+      return { committed: false, files: [] };
+    }
+
+    let repoUser = "";
+    try {
+      const defUserOut = await this._runFossil([
+        "user",
+        "default",
+        "-R",
+        repoPath,
+      ]);
+      repoUser = String(defUserOut || "")
+        .split(/\r?\n/)[0]
+        ?.trim() || "";
+    } catch {}
+    if (!repoUser) {
+      try {
+        const listOut = await this._runFossil(["user", "list", "-R", repoPath]);
+        const firstLine = String(listOut || "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => l && !/^(anonymous|developer|nobody|reader)\b/i.test(l));
+        if (firstLine) {
+          repoUser = firstLine.split(/\s+/)[0] || "";
+        }
+      } catch {}
+    }
+
+    const checkoutDir = await fsp.mkdtemp(
+      path.join(os.tmpdir(), "omos-rubric-sync-"),
+    );
+    const fossilEnv = {
+      PATH: this.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+      HOME: checkoutDir,
+      ...(repoUser ? { USER: repoUser } : {}),
+    };
+    try {
+      await execFileAsync(
+        this.fossilBin,
+        ["open", repoPath, "trunk", "--force"],
+        { cwd: checkoutDir, env: fossilEnv, timeout: 15_000 },
+      );
+      for (const item of toWrite) {
+        const dest = path.join(checkoutDir, item.relPath);
+        await fsp.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
+        await fsp.writeFile(dest, item.content, { mode: 0o600 });
+        if (item.isNew) {
+          await execFileAsync(this.fossilBin, ["add", item.relPath], {
+            cwd: checkoutDir,
+            env: fossilEnv,
+            timeout: 15_000,
+          });
+        }
+      }
+      const commitArgs = [
+        "commit",
+        "-m",
+        "Sync approved company contract rubrics",
+        ...(repoUser ? ["--user", repoUser] : []),
+        "--no-warnings",
+      ];
+      await execFileAsync(this.fossilBin, commitArgs, {
+        cwd: checkoutDir,
+        env: fossilEnv,
+        timeout: 20_000,
+      });
+      try {
+        await execFileAsync(this.fossilBin, ["close", "--force"], {
+          cwd: checkoutDir,
+          env: fossilEnv,
+          timeout: 10_000,
+        });
+      } catch {}
+      return { committed: true, files: toWrite.map((t) => t.relPath) };
+    } finally {
+      await fsp.rm(checkoutDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   async _inspectSingleView(view, { statusRes, decisions, approvalsSet }) {
     const taskId = view?.task;
     if (!taskId) return null;
@@ -1056,9 +1274,30 @@ export class CompanyControlPlane {
       } catch {}
     }
 
+    const { rubric, rubricSummary } = await this._inspectProposalRubric({
+      taskId,
+      capabilityId,
+      primaryCapObj,
+      files,
+      status,
+    });
+
+    const rawObjective = stripInternalPromptWrappers(
+      task?.definition?.objective || "",
+    );
+    const preferredOutcome =
+      rubricSummary?.outcome || primaryCapObj?.outcome || "";
+    const rawCapDesc = primaryCapObj?.description || "";
     const summary =
-      stripInternalPromptWrappers(task?.definition?.objective || "") ||
-      primaryCapObj?.description ||
+      (rawObjective && !isLegacyAuthorPlaybookDescription(rawObjective)
+        ? rawObjective
+        : "") ||
+      preferredOutcome ||
+      (rawCapDesc && !isLegacyAuthorPlaybookDescription(rawCapDesc)
+        ? rawCapDesc
+        : "") ||
+      rawObjective ||
+      rawCapDesc ||
       `Promote capability ${capabilityId}`;
     const createdAtMs = Number(view.created_at_ms || task.created_at_ms || 0);
     const createdAt =
@@ -1088,6 +1327,8 @@ export class CompanyControlPlane {
       summary,
       action: `Promote capability ${capabilityId}${realisationId ? ` (${realisationId})` : ""}`,
       files,
+      rubric,
+      rubricSummary,
       status,
       createdAt,
       decidedAt,
@@ -1353,9 +1594,25 @@ export class CompanyControlPlane {
       const files = Array.isArray(payload?.files)
         ? payload.files.map((f) => f?.path).filter(Boolean)
         : [];
+      const { rubric, rubricSummary } = await this._inspectProposalRubric({
+        taskId: matchedView.task,
+        capabilityId,
+        primaryCapObj: planCaps[0] || null,
+        files,
+        status: normalizedStatus,
+      });
+      const rawObjective = stripInternalPromptWrappers(
+        task?.definition?.objective || "",
+      );
+      const preferredOutcome =
+        rubricSummary?.outcome || planCaps[0]?.outcome || "";
       const summary =
-        stripInternalPromptWrappers(task?.definition?.objective || "") ||
+        (rawObjective && !isLegacyAuthorPlaybookDescription(rawObjective)
+          ? rawObjective
+          : "") ||
+        preferredOutcome ||
         planCaps[0]?.description ||
+        rawObjective ||
         `Promote capability ${capabilityId}`;
 
       return {
@@ -1381,6 +1638,8 @@ export class CompanyControlPlane {
         summary,
         action: `Promote capability ${capabilityId}${realisationId ? ` (${realisationId})` : ""}`,
         files,
+        rubric,
+        rubricSummary,
         status: normalizedStatus,
         trunkRevision,
         decidedAt,
@@ -1445,15 +1704,51 @@ export class CompanyControlPlane {
       } catch {}
     }
 
+    const rubricFilesOnTrunk = trunkFiles.filter(
+      (f) =>
+        f.startsWith("rubrics/") &&
+        f.endsWith(".json") &&
+        isAllowedSyncPath(f),
+    );
+    const rubricPayloads = [];
+    const rubricByPath = new Map();
+    for (const relPath of rubricFilesOnTrunk) {
+      try {
+        const content = await this._fossilCatBuffer(relPath, "trunk");
+        rubricPayloads.push({ relPath, content });
+        const parsed = parseContractRubric(content.toString("utf8"));
+        if (parsed) rubricByPath.set(relPath, parsed);
+      } catch {}
+    }
+
     const catalogEntries = [];
     for (const cap of companyCaps) {
       if (!cap?.id) continue;
       if (promotedCapIds.size > 0 && !promotedCapIds.has(cap.id)) continue;
       const reals = companyReals.filter((r) => r?.capability === cap.id);
+      const rubricPath =
+        (typeof cap.rubric_path === "string" && cap.rubric_path.trim()) ||
+        (rubricByPath.has(`rubrics/${cap.id}.json`)
+          ? `rubrics/${cap.id}.json`
+          : "");
+      const parsedRubric = rubricPath ? rubricByPath.get(rubricPath) || null : null;
+      const outcome = parsedRubric?.outcome || cap.outcome || "";
+      const autonomyTier =
+        parsedRubric?.autonomy_tier ||
+        normalizeAutonomyTier(cap.autonomy_tier) ||
+        "";
+      const inlineSummary = toInlineRubricSummary(
+        parsedRubric,
+        cap.rubric_summary || null,
+      );
       catalogEntries.push({
         id: cap.id,
         name: cap.name || cap.id,
         description: cap.description || "",
+        ...(outcome ? { outcome } : {}),
+        ...(autonomyTier ? { autonomy_tier: autonomyTier } : {}),
+        ...(rubricPath ? { rubric_path: rubricPath } : {}),
+        ...(inlineSummary ? { rubric_summary: inlineSummary } : {}),
         realisations: reals.map((r) => ({
           id: r.id,
           name: r.name || r.id,
@@ -1470,6 +1765,7 @@ export class CompanyControlPlane {
       companySkillResources,
       companyHierarchy,
       skillPayloads,
+      rubricPayloads,
       catalogEntries,
     };
   }
@@ -1478,14 +1774,18 @@ export class CompanyControlPlane {
     const targetFxDir = path.join(targetHomeDir, ".fx");
     const filesMaterialized = [];
     const targetWorkspaceDir = path.join(targetFxDir, "workspace");
-    for (const { relPath, content } of bundle.skillPayloads) {
+    const syncPayloads = [
+      ...(bundle.skillPayloads || []),
+      ...(bundle.rubricPayloads || []),
+    ];
+    for (const { relPath, content } of syncPayloads) {
       if (!isAllowedSyncPath(relPath)) continue;
       try {
         const dest = path.join(targetFxDir, relPath);
         await fsp.mkdir(path.dirname(dest), { recursive: true, mode: 0o700 });
         await fsp.writeFile(dest, content, { mode: 0o600 });
         filesMaterialized.push(relPath);
-        if (relPath.startsWith("skills/")) {
+        if (relPath.startsWith("skills/") || relPath.startsWith("rubrics/")) {
           const workspaceDest = path.join(targetWorkspaceDir, relPath);
           await fsp.mkdir(path.dirname(workspaceDest), {
             recursive: true,
@@ -1497,6 +1797,7 @@ export class CompanyControlPlane {
     }
 
     let proposedDef = false;
+    let rubricsCommitted = [];
     let personalRepo = null;
     const bindingPath = path.join(targetFxDir, "omos-workspace.json");
     if (fs.existsSync(bindingPath)) {
@@ -1539,7 +1840,12 @@ export class CompanyControlPlane {
           ? pSpec.resources.skills
           : [];
 
-        const existingCapIds = new Set(pSpec.capabilities.map((c) => c?.id));
+        const existingCapsById = new Map(
+          pSpec.capabilities
+            .filter((c) => c?.id)
+            .map((c) => [c.id, c]),
+        );
+        const existingCapIds = new Set(existingCapsById.keys());
         const existingRealIds = new Set(pSpec.realisations.map((r) => r?.id));
         const existingSkillResIds = new Set(
           pSpec.resources.skills.map((r) => r?.id),
@@ -1548,13 +1854,35 @@ export class CompanyControlPlane {
         let changed = false;
         const addedCapIds = new Set();
         for (const cap of bundle.companyCaps) {
-          if (!cap?.id || existingCapIds.has(cap.id)) continue;
+          if (!cap?.id) continue;
           if (bundle.promotedCapIds.size > 0 && !bundle.promotedCapIds.has(cap.id))
             continue;
-          pSpec.capabilities.push(cap);
-          existingCapIds.add(cap.id);
-          addedCapIds.add(cap.id);
-          changed = true;
+          if (!existingCapIds.has(cap.id)) {
+            pSpec.capabilities.push(cap);
+            existingCapIds.add(cap.id);
+            existingCapsById.set(cap.id, cap);
+            addedCapIds.add(cap.id);
+            changed = true;
+            continue;
+          }
+          // Merge upgraded rubric metadata onto an already-synced company capability.
+          const existingCap = existingCapsById.get(cap.id);
+          if (existingCap) {
+            for (const field of [
+              "outcome",
+              "autonomy_tier",
+              "rubric_path",
+              "rubric_summary",
+            ]) {
+              if (
+                cap[field] !== undefined &&
+                JSON.stringify(existingCap[field]) !== JSON.stringify(cap[field])
+              ) {
+                existingCap[field] = cap[field];
+                changed = true;
+              }
+            }
+          }
         }
 
         if (addedCapIds.size > 0) {
@@ -1627,12 +1955,27 @@ export class CompanyControlPlane {
           `[company-control-plane] personal workspace sync warning (${targetHomeDir}): ${err?.message || err}`,
         );
       }
+
+      if (Array.isArray(bundle.rubricPayloads) && bundle.rubricPayloads.length > 0) {
+        try {
+          const commitRes = await this._commitFilesToFossilTrunk(
+            personalRepo,
+            bundle.rubricPayloads,
+          );
+          rubricsCommitted = commitRes.files;
+        } catch (err) {
+          this.logger?.warn?.(
+            `[company-control-plane] personal rubric fossil sync warning (${targetHomeDir}): ${err?.message || err}`,
+          );
+        }
+      }
     }
 
     return {
       homeDir: targetHomeDir,
       filesMaterialized,
       proposedDef,
+      rubricsCommitted,
     };
   }
 

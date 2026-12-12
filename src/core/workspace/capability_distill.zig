@@ -6,6 +6,7 @@ const std = @import("std");
 const contract = @import("../agent/runtime/work_contract.zig");
 const io = @import("../shared/io.zig");
 const authority = @import("company_authority.zig");
+const contract_rubric = @import("contract_rubric.zig");
 const model = @import("definition.zig");
 const package = @import("capability_package.zig");
 const promotion = @import("capability_promotion.zig");
@@ -538,7 +539,7 @@ pub fn distill(manager: workspace.Manager, options: Options) !Value {
         break :blk trimmed;
     } else try titleCaseFromId(alloc, options.capability_id);
 
-    const derived_desc = if (options.description) |custom| blk: {
+    const initial_desc = if (options.description) |custom| blk: {
         const trimmed = std.mem.trim(u8, custom, " \t\r\n");
         if (trimmed.len == 0 or trimmed.len > 1024 or !std.unicode.utf8ValidateSlice(trimmed)) return error.InvalidCapabilityMetadata;
         break :blk trimmed;
@@ -552,7 +553,7 @@ pub fn distill(manager: workspace.Manager, options: Options) !Value {
         trunk_rev,
         options.capability_id,
         derived_name,
-        derived_desc,
+        initial_desc,
         rubric,
         options.paths,
     );
@@ -577,6 +578,115 @@ pub fn distill(manager: workspace.Manager, options: Options) !Value {
     }
     const primary_skill = skill_names.items[0];
 
+    // 4b. Synthesize first-class `omos.contract-rubric/v1` and write it at
+    // `rubrics/<capability_id>.json` alongside any portable playbook file.
+    const trunk_manifest = try manager.fileManifest(trunk_rev);
+    var playbook_path: ?[]const u8 = null;
+    var playbook_markdown: []const u8 = "";
+    if (portable.generated) |gen| {
+        playbook_path = gen.path;
+        playbook_markdown = gen.content;
+    } else {
+        const preferred_skill_md = try alloc.print("skills/{s}/SKILL.md", .{primary_skill});
+        var fallback_md: ?[]const u8 = null;
+        for (trunk_manifest) |entry| {
+            if (entry.mode == .symlink) continue;
+            var matches_portable = false;
+            for (portable.paths) |selector| {
+                if (selectorMatchesPath(selector, entry.path)) {
+                    matches_portable = true;
+                    break;
+                }
+            }
+            if (!matches_portable) continue;
+            if (std.mem.eql(u8, entry.path, preferred_skill_md)) {
+                playbook_path = entry.path;
+                break;
+            }
+            if (std.mem.startsWith(u8, entry.path, "skills/") and std.mem.endsWith(u8, entry.path, "/SKILL.md") and playbook_path == null) {
+                playbook_path = entry.path;
+            } else if (std.mem.endsWith(u8, entry.path, ".md") and fallback_md == null) {
+                fallback_md = entry.path;
+            }
+        }
+        if (playbook_path == null) playbook_path = fallback_md;
+        if (playbook_path) |found_path| {
+            playbook_markdown = manager.contentAt(found_path, trunk_rev) catch "";
+        }
+    }
+
+    const rubric_path = try contract_rubric.rubricPathForCapability(alloc, options.capability_id);
+    var rubric_already_on_trunk = false;
+    {
+        const lower_rubric_path = try std.ascii.allocLowerString(alloc, rubric_path);
+        for (trunk_manifest) |entry| {
+            const lower_entry = try std.ascii.allocLowerString(alloc, entry.path);
+            if (std.mem.eql(u8, lower_entry, lower_rubric_path)) {
+                rubric_already_on_trunk = true;
+                break;
+            }
+        }
+    }
+
+    const synthesized_rubric = if (rubric_already_on_trunk)
+        try contract_rubric.decode(alloc, try manager.contentAt(rubric_path, trunk_rev))
+    else blk: {
+        var combined_md: std.Io.Writer.Allocating = .init(alloc);
+        if (playbook_markdown.len > 0) {
+            try combined_md.writer.writeAll(playbook_markdown);
+            try combined_md.writer.writeByte('\n');
+        }
+        if (rubric.checks.len > 0) {
+            try combined_md.writer.writeAll("\n## Verification Checklist\n");
+            for (rubric.checks) |check| {
+                try combined_md.writer.print("- {s}\n", .{check});
+            }
+        }
+        var syn = try contract_rubric.synthesizeFromTask(
+            alloc,
+            options.capability_id,
+            derived_name,
+            task.definition.objective,
+            combined_md.writer.buffered(),
+            rubric.required_tools,
+        );
+        if (playbook_path) |p| {
+            if (syn.reference_guidance) |*ref| {
+                if (ref.optional_playbook_path == null) ref.optional_playbook_path = p;
+            } else {
+                syn.reference_guidance = .{ .optional_playbook_path = p };
+            }
+        }
+        break :blk syn;
+    };
+    const rubric_json = try contract_rubric.encode(alloc, synthesized_rubric);
+    const rubric_summary = contract_rubric.computeSummary(synthesized_rubric);
+
+    // Keep description clean and operational when no explicit description was supplied.
+    const derived_desc = if (options.description != null)
+        initial_desc
+    else if (plan_meta.summary) |s|
+        try sanitizeSingleLine(alloc, s, 1024)
+    else
+        synthesized_rubric.outcome;
+
+    // Include `rubrics/<capability_id>.json` in `portability.paths`.
+    var all_portable_paths: std.ArrayList([]const u8) = .empty;
+    var seen_portable: std.array_hash_map.String(void) = .empty;
+    for (portable.paths) |p| {
+        if (!(try seen_portable.getOrPut(alloc, p)).found_existing) {
+            try all_portable_paths.append(alloc, p);
+        }
+    }
+    if (!(try seen_portable.getOrPut(alloc, rubric_path)).found_existing) {
+        try all_portable_paths.append(alloc, rubric_path);
+    }
+    std.mem.sort([]const u8, all_portable_paths.items, {}, struct {
+        fn less(_: void, left: []const u8, right: []const u8) bool {
+            return std.mem.order(u8, left, right) == .lt;
+        }
+    }.less);
+
     // 5. Build additive OmniForm declaration candidate.
     var candidate_val = try std.json.parseFromSliceLeaky(Value, alloc, try model.canonical(alloc, current.value), .{});
     const spec_obj = candidate_val.object.getPtr("spec").?;
@@ -593,7 +703,7 @@ pub fn distill(manager: workspace.Manager, options: Options) !Value {
     }
     try resource_spec_obj.put(alloc, "portability", try std.json.parseFromSliceLeaky(Value, alloc, try encode(alloc, .{
         .version = "omos.resource-portability/v1",
-        .paths = portable.paths,
+        .paths = all_portable_paths.items,
         .dependencies = options.dependencies,
     }), .{}));
     try resource_spec_obj.put(alloc, "distilled_from", try std.json.parseFromSliceLeaky(Value, alloc, try encode(alloc, .{
@@ -623,6 +733,10 @@ pub fn distill(manager: workspace.Manager, options: Options) !Value {
         .id = options.capability_id,
         .name = derived_name,
         .description = derived_desc,
+        .outcome = synthesized_rubric.outcome,
+        .autonomy_tier = @tagName(synthesized_rubric.autonomy_tier),
+        .rubric_path = rubric_path,
+        .rubric_summary = rubric_summary,
         .requires = .{
             .{ .id = "reasoning", .primitiveFamily = "inference" },
             .{ .id = "retained_workspace", .primitiveFamily = "memory" },
@@ -677,8 +791,15 @@ pub fn distill(manager: workspace.Manager, options: Options) !Value {
     var promotion_receipt: ?Value = null;
 
     if (do_apply) {
-        const proposal_bytes = if (portable.generated) |gen|
-            try manager.proposeDefinitionWithFiles(null, candidate_json, null, &.{.{ .path = gen.path, .content = gen.content }})
+        var distilled_files: std.ArrayList(workspace.Manager.DistilledFile) = .empty;
+        if (portable.generated) |gen| {
+            try distilled_files.append(alloc, .{ .path = gen.path, .content = gen.content });
+        }
+        if (!rubric_already_on_trunk) {
+            try distilled_files.append(alloc, .{ .path = rubric_path, .content = rubric_json });
+        }
+        const proposal_bytes = if (distilled_files.items.len > 0)
+            try manager.proposeDefinitionWithFiles(null, candidate_json, null, distilled_files.items)
         else
             try manager.proposeDefinition(null, candidate_json, null);
         const proposal_val = try std.json.parseFromSliceLeaky(Value, alloc, proposal_bytes, .{});
@@ -717,10 +838,15 @@ pub fn distill(manager: workspace.Manager, options: Options) !Value {
         .resource = resource_id,
         .name = derived_name,
         .description = derived_desc,
-        .paths = portable.paths,
+        .outcome = synthesized_rubric.outcome,
+        .autonomy_tier = @tagName(synthesized_rubric.autonomy_tier),
+        .rubric_path = rubric_path,
+        .rubric_summary = rubric_summary,
+        .paths = all_portable_paths.items,
         .dependencies = options.dependencies,
         .depends_on = depends_on.items,
         .rubric = rubric,
+        .contract_rubric = synthesized_rubric,
         .generated_skill_md = portable.generated,
         .plan = .{
             .declaration_complete = plan.declaration_complete,
@@ -894,8 +1020,11 @@ test "capability distill extracts rubric and skill files while excluding private
     try std.testing.expect(!model.field(preview, "applied").?.bool);
     try std.testing.expect(model.field(preview, "generated_skill_md").? == .null);
     const preview_paths = model.items(preview, "paths");
-    try std.testing.expectEqual(@as(usize, 1), preview_paths.len);
-    try std.testing.expectEqualStrings("skills/invoice-audit/", preview_paths[0].string);
+    try std.testing.expectEqual(@as(usize, 2), preview_paths.len);
+    try std.testing.expectEqualStrings("rubrics/invoice_audit.json", preview_paths[0].string);
+    try std.testing.expectEqualStrings("skills/invoice-audit/", preview_paths[1].string);
+    try std.testing.expectEqualStrings("rubrics/invoice_audit.json", model.text(preview, "rubric_path"));
+    try std.testing.expect(model.text(preview, "outcome").len > 0);
     const preview_rubric = model.field(preview, "rubric").?;
     try std.testing.expectEqual(@as(usize, 2), model.items(preview_rubric, "checks").len);
     try std.testing.expectEqual(@as(usize, 2), model.items(preview_rubric, "required_tools").len);
@@ -919,18 +1048,41 @@ test "capability distill extracts rubric and skill files while excluding private
     try std.testing.expect(model.field(applied, "applied").?.bool);
     try std.testing.expectEqualStrings(authored_skill, try manager.trunkContent("skills/invoice-audit/SKILL.md"));
 
+    // Verify rubrics/invoice_audit.json was written and loads via contract_rubric.loadForCapability.
+    const loaded_rubric = (try contract_rubric.loadForCapability(alloc, manager, "trunk", "invoice_audit")).?;
+    try std.testing.expectEqualStrings("invoice_audit", loaded_rubric.capability_id);
+    try std.testing.expect(loaded_rubric.hard_gates.len >= 2);
+    try std.testing.expectEqualStrings("skills/invoice-audit/SKILL.md", loaded_rubric.reference_guidance.?.optional_playbook_path.?);
+
+    // Verify inline outcome, autonomy_tier, rubric_path, and rubric_summary in omniform/company.json.
+    const decl_after = try manager.loadDeclaration("trunk");
+    var found_cap: ?Value = null;
+    for (model.items(model.spec(decl_after.value), "capabilities")) |cap_row| {
+        if (std.mem.eql(u8, model.text(cap_row, "id"), "invoice_audit")) {
+            found_cap = cap_row;
+            break;
+        }
+    }
+    try std.testing.expect(found_cap != null);
+    try std.testing.expectEqualStrings(loaded_rubric.outcome, model.text(found_cap.?, "outcome"));
+    try std.testing.expectEqualStrings(@tagName(loaded_rubric.autonomy_tier), model.text(found_cap.?, "autonomy_tier"));
+    try std.testing.expectEqualStrings("rubrics/invoice_audit.json", model.text(found_cap.?, "rubric_path"));
+    const inline_summary = model.field(found_cap.?, "rubric_summary").?;
+    try std.testing.expectEqual(@as(i64, @intCast(loaded_rubric.hard_gates.len)), model.field(inline_summary, "hard_gates").?.integer);
+    try std.testing.expectEqual(@as(i64, @intCast(loaded_rubric.quality_criteria.len)), model.field(inline_summary, "quality_criteria").?.integer);
+    try std.testing.expectEqual(@as(i64, @intCast(loaded_rubric.approval_gates.len)), model.field(inline_summary, "approval_gates").?.integer);
+
     // package plan / inspect succeeds with declaration_complete == true and excludes memory/.
     const inspected = try package.inspect(manager, &.{.{ .capability = "invoice_audit" }});
     const inspected_plan = model.field(inspected, "plan").?;
     try std.testing.expect(model.field(inspected_plan, "declaration_complete").?.bool);
     const inspected_files = model.items(inspected_plan, "files");
-    try std.testing.expectEqual(@as(usize, 2), inspected_files.len);
+    try std.testing.expectEqual(@as(usize, 3), inspected_files.len);
     for (inspected_files) |f| {
         try std.testing.expect(!std.mem.startsWith(u8, model.text(f, "path"), "memory/"));
     }
 
     // realisation_selection sees the new capability, its tools, and its declared skill!
-    const decl_after = try manager.loadDeclaration("trunk");
     const tools = try selection.requiredToolsForRealisation(alloc, decl_after, "invoice_audit_skill");
     try std.testing.expectEqual(@as(usize, 2), tools.len);
     const skills = try selection.declaredSkillsForRealisation(alloc, decl_after, "invoice_audit_skill");
@@ -1005,7 +1157,8 @@ test "capability distill synthesizes a clean SKILL.md rubric when the task has n
     try std.testing.expect(model.field(model.field(inspected, "plan").?, "declaration_complete").?.bool);
     const archive_path = try std.Io.Dir.path.join(alloc, &.{ root, "soc2.tar" });
     const exported = try promotion.exportArchive(manager, &.{.{ .capability = "soc2_triage" }}, archive_path);
-    try std.testing.expectEqual(@as(i64, 1), model.field(exported, "files").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), model.field(exported, "files").?.integer);
+    try std.testing.expect((try contract_rubric.loadForCapability(alloc, manager, "trunk", "soc2_triage")) != null);
 }
 
 const TestCompanyHttpServer = struct {
@@ -1117,7 +1270,7 @@ test "capability distill end-to-end: accepted local task -> distill --promote ->
             .id = "grant_a_distill",
             .actor = "actor_a",
             .public_key = actor_a_id.public_key,
-            .paths = &.{"skills/"},
+            .paths = &.{ "skills/", "rubrics/" },
             .actions = &.{ .create_view, .checkpoint, .status, .promote_capability },
             .expires_ms = expires,
             .human_approval = false,
@@ -1133,7 +1286,7 @@ test "capability distill end-to-end: accepted local task -> distill --promote ->
             .id = "grant_b_consumer",
             .actor = "actor_b",
             .public_key = pub_b,
-            .paths = &.{"skills/"},
+            .paths = &.{ "skills/", "rubrics/" },
             .actions = &.{ .discover, .export_scope },
             .expires_ms = expires,
             .human_approval = false,
@@ -1198,7 +1351,7 @@ test "capability distill end-to-end: accepted local task -> distill --promote ->
     const promo = model.field(result, "promotion").?;
     try std.testing.expectEqualStrings("approval_required", model.text(promo, "state"));
     try std.testing.expect(model.field(promo, "approval_required").?.bool);
-    try std.testing.expectEqual(@as(i64, 1), model.field(promo, "files").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), model.field(promo, "files").?.integer);
     const view_id = model.text(promo, "view");
 
     // 5. Central operator inspects proposal (confirming zero memory/ files!), approves, and independent review publishes it.
@@ -1251,8 +1404,10 @@ test "capability distill end-to-end: accepted local task -> distill --promote ->
         .assessment = assess_central,
     });
 
-    // Confirm central trunk has the distilled capability + skill and ZERO private memory!
+    // Confirm central trunk has the distilled capability + skill + rubric and ZERO private memory!
     try std.testing.expectEqualStrings(skill_body, try central_mgr.trunkContent("skills/quarterly-compliance/SKILL.md"));
+    const central_rubric = (try contract_rubric.loadForCapability(alloc, central_mgr, "trunk", "quarterly_compliance")).?;
+    try std.testing.expectEqualStrings("quarterly_compliance", central_rubric.capability_id);
     try std.testing.expectError(error.FossilCommandFailed, central_mgr.trunkContent("memory/private-notes.md"));
 
     // 6. Operator grants Actor B metadata access to quarterly_compliance -> Actor B discovers and exports it!
@@ -1286,5 +1441,5 @@ test "capability distill end-to-end: accepted local task -> distill --promote ->
     const claims_b = try std.json.parseFromSliceLeaky(Value, alloc, model.text(parsed_b, "payload"), .{});
     const b_export = model.field(claims_b, "result").?;
     try std.testing.expectEqualStrings("declared_complete", model.text(b_export, "dependency_closure"));
-    try std.testing.expectEqual(@as(i64, 1), model.field(b_export, "total").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), model.field(b_export, "total").?.integer);
 }

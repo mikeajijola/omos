@@ -110,7 +110,7 @@ pub fn safeIdentity(value: []const u8) bool {
 }
 
 fn permittedRoot(path: []const u8) bool {
-    for ([_][]const u8{ "memory/", "skills/", "documents/", "artifacts/", "ui/", "records/" }) |root| if (std.mem.startsWith(u8, path, root)) return true;
+    for ([_][]const u8{ "memory/", "skills/", "rubrics/", "documents/", "artifacts/", "ui/", "records/" }) |root| if (std.mem.startsWith(u8, path, root)) return true;
     return false;
 }
 

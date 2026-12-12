@@ -248,6 +248,7 @@ test("template ui.json stays valid against ui-projection contracts and omits nav
     "calendar",
     "artifacts",
     "context",
+    "contracts",
     "admin",
     "settings",
   ]);
@@ -595,4 +596,121 @@ test("3-Origin Separation: dedicated admin.<domain> isolates Fleet Admin APIs, c
     await app.close();
     await fs.rm(tmp, { recursive: true, force: true });
   }
+});
+
+test("AdminConsole Approvals tab SSR renders pending capability promotion rubric gate preview cleanly", async () => {
+  globalThis.__OMOS_INITIAL__ = {
+    channel: "test-admin-approvals-rubric",
+    route: "/approvals",
+    state: {},
+    projection: { rendererVersion: "omniseed.ui/v1", records: [] },
+    bootstrap: {
+      surfaceMode: "admin",
+      adminHost: "admin.example.com",
+      session: { role: "owner", userId: "local-owner", name: "Workspace owner" },
+    },
+  };
+  if (typeof globalThis.addEventListener !== "function") {
+    globalThis.addEventListener = () => {};
+  }
+
+  const out = await build({
+    entryPoints: [
+      path.join(root, "template/src/components/native/admin-console.tsx"),
+    ],
+    bundle: true,
+    write: false,
+    platform: "node",
+    format: "esm",
+    packages: "external",
+    loader: { ".css": "empty" },
+    alias: { "@": path.join(root, "template/src") },
+  });
+  const modPath = path.join(temporary, "admin-console-approvals-rubric.mjs");
+  await fs.writeFile(modPath, out.outputFiles[0].text);
+  const { AdminConsole } = await import(pathToFileURL(modPath));
+
+  const html = renderToStaticMarkup(
+    React.createElement(AdminConsole, {
+      standalone: true,
+      initialTab: "approvals",
+      initialProposals: [
+        {
+          id: "company:task-dpa-01",
+          kind: "capability_promotion",
+          taskId: "task-dpa-01",
+          capabilityId: "vendor_dpa_review",
+          realisationId: "vendor_dpa_review_specialist",
+          candidateHash: "abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890",
+          actorId: "alice",
+          requestedBy: "alice",
+          fromTier: "personal",
+          targetTier: "company",
+          summary:
+            "Produce an evidence-backed UK GDPR DPA redline memo before external sign-off.",
+          files: [
+            "rubrics/vendor_dpa_review.json",
+            "skills/vendor-dpa-review/SKILL.md",
+          ],
+          status: "pending",
+          createdAt: "2026-12-11T10:00:00.000Z",
+          rubricSummary: {
+            outcome:
+              "Produce an evidence-backed UK GDPR DPA redline memo before external sign-off.",
+            autonomyTier: "online_gated",
+            hardGatesCount: 2,
+            qualityCriteriaCount: 3,
+            approvalGatesCount: 1,
+            passThreshold: 0.85,
+            hardGates: [
+              {
+                id: "gate_uk_idta",
+                kind: "requirement",
+                grader: "deterministic",
+                statement:
+                  "Confirm UK IDTA or UK Addendum is included for restricted transfers.",
+              },
+              {
+                id: "veto_invented_clause",
+                kind: "pitfall_veto",
+                grader: "evidence_judge",
+                statement:
+                  "Never cite a clause number absent from the counterparty DPA.",
+              },
+            ],
+            approvalGates: [
+              {
+                id: "approve_dpo",
+                role: "Data Protection Officer",
+                trigger: "Before sending redlines to an external counterparty.",
+              },
+            ],
+          },
+        },
+      ],
+    }),
+  );
+
+  assert.match(html, /Capability Promotion/);
+  assert.match(html, /Online Gated/);
+  assert.match(html, /Pass 85%/);
+  assert.match(html, /Operational Outcome/);
+  assert.match(
+    html,
+    /Produce an evidence-backed UK GDPR DPA redline memo before external sign-off\./,
+  );
+  assert.match(html, /2 Hard Gates/);
+  assert.match(html, /3 Criteria \(85%\)/);
+  assert.match(html, /1 Approval Gate/);
+  assert.match(html, /Hard Gates &amp; Pitfall Vetoes \(2\)/);
+  assert.match(html, /Pitfall Veto/);
+  assert.match(html, /Hard Gate/);
+  assert.match(html, /Deterministic/);
+  assert.match(html, /Evidence Judge/);
+  assert.match(html, /Mandatory Human Approval Gates \(1\)/);
+  assert.match(html, /Data Protection Officer/);
+  assert.match(html, /rubrics\/vendor_dpa_review\.json/);
+  assert.match(html, /Approve &amp; Publish Contract/);
+  assert.doesNotMatch(html, /\bSkills\b/);
+  assert.doesNotMatch(html, /\u2014/);
 });

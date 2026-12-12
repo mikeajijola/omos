@@ -4932,6 +4932,7 @@ test {
     _ = @import("core/workspace/company_promotion.zig");
     _ = @import("core/workspace/capability_promotion.zig");
     _ = @import("core/workspace/capability_distill.zig");
+    _ = @import("core/workspace/contract_rubric.zig");
     _ = @import("tools/session/fossil_workspace.zig");
     _ = @import("core/workspace/company_execution.zig");
     _ = @import("core/workspace/company_worker_jobs.zig");

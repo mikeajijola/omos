@@ -7104,6 +7104,10 @@ noinline fn assessCompletionAttempt(
         .policy = policy,
         .token_spent = token_spent,
         .managed_evidence = input.managed != null,
+        .contract_rubric_section = if (input.managed) |turn|
+            if (turn.contract_rubric_review.len > 0) turn.contract_rubric_review else null
+        else
+            null,
         .usage_out = &attempt_usage,
         .journal = if (input.managed) |turn| turn.journal() else null,
         .provider = review_provider,
@@ -8142,6 +8146,9 @@ fn processQueuedPromptLoop(
             try ephemeral_overlay.append(overlay_arena, .{ .role = .system, .content = try overlay_manager.context(turn.task) });
             if (!config.background_worker and turn.execution_guidance.text.len > 0) {
                 try ephemeral_overlay.append(overlay_arena, .{ .role = .system, .content = turn.execution_guidance.text });
+            }
+            if (turn.contract_rubric_guidance.len > 0) {
+                try ephemeral_overlay.append(overlay_arena, .{ .role = .system, .content = turn.contract_rubric_guidance });
             }
             // The bounded pre-invocation snapshot remains available after the first tool call.
             if (turn.recovery_context.len > 0) try ephemeral_overlay.append(overlay_arena, .{ .role = .system, .content = turn.recovery_context });

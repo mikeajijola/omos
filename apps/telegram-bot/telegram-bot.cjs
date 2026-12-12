@@ -5338,9 +5338,39 @@ function buildOpenBrowserKeyboard(chatId, userId, isGroup = false) {
   return null;
 }
 
+const INTERNAL_XML_ENVELOPE_TAGS = [
+  "branch_handoff",
+  "thread_repo_status",
+  "company_promotion_hint",
+  "omos_realisation_assignment",
+  "vault_login_hint",
+  "personal_uploads",
+  "uploaded_files",
+  "group_speaker_context",
+  "system-reminder",
+  "system-update",
+];
+
+function stripInternalXmlEnvelopes(rawText) {
+  if (typeof rawText !== "string" || !rawText) return "";
+  let text = rawText;
+  for (const tag of INTERNAL_XML_ENVELOPE_TAGS) {
+    const escaped = tag.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&");
+    const pairedRe = new RegExp(
+      `<${escaped}(?:\\s[^>]*)?>[\\s\\S]*?<\\/${escaped}>`,
+      "gi",
+    );
+    text = text.replace(pairedRe, "");
+    const openOnlyRe = new RegExp(`<${escaped}(?:\\s[^>]*)?>`, "gi");
+    const closeOnlyRe = new RegExp(`<\\/${escaped}>`, "gi");
+    text = text.replace(openOnlyRe, "").replace(closeOnlyRe, "");
+  }
+  return text;
+}
+
 function sanitizeUserFacingReplyText(rawText) {
   if (typeof rawText !== "string" || !rawText) return "";
-  return rawText
+  return stripInternalXmlEnvelopes(rawText)
     .replace(
       /`?(?:[A-Za-z0-9._/-]*\/)?runtime\/conversations\/[a-f0-9]{16,128}\.json`?/gi,
       "",
@@ -6202,12 +6232,13 @@ function buildLivePreviewHtml(
     ? formatTrustBadgeHtml(trustTier, branch)
     : formatBranchBadgeHtml(branch);
 
+  const cleanText = sanitizeUserFacingReplyText(text);
   let statusLine;
   if (tracesEnabled) {
-    statusLine = text ? "⏳ <b>Responding...</b>" : "⏳ <b>Working...</b>";
+    statusLine = cleanText ? "⏳ <b>Responding...</b>" : "⏳ <b>Working...</b>";
   } else {
     const humanVerb = describeHumanProgressStatus({
-      text,
+      text: cleanText,
       toolSteps,
       toolsUsed,
       startedAt,
@@ -6233,14 +6264,14 @@ function buildLivePreviewHtml(
   }
 
   const thinkingSnippet =
-    !text && thinking ? `\n💭 <i>${escapeHtml(thinking.slice(-400))}</i>` : "";
+    !cleanText && thinking ? `\n💭 <i>${escapeHtml(thinking.slice(-400))}</i>` : "";
 
   const fixedLen = header.length + toolBlock.length + thinkingSnippet.length + 12;
   const replyBudget = Math.max(300, 3850 - fixedLen);
 
   let replyHtml = "";
-  if (text) {
-    let snippet = text;
+  if (cleanText) {
+    let snippet = cleanText;
     if (snippet.length > replyBudget) {
       snippet = "…\n" + snippet.slice(-(replyBudget - 20));
       const nl = snippet.indexOf("\n", 2);
@@ -11709,6 +11740,7 @@ if (require.main === module) {
     buildOpenBrowserKeyboard,
     preferRicherMarkdownText,
     didTurnUseBrowserTools,
+    stripInternalXmlEnvelopes,
     sanitizeUserFacingReplyText,
     EMPTY_TURN_INTERRUPTED_NOTICE,
     LONG_STEP_PROGRESS_PHASES,

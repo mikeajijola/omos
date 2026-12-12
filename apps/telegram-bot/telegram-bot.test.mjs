@@ -2683,4 +2683,24 @@ test("telegram-bot configures Node DNS result order to ipv4first on startup", as
   }
 });
 
+test("stripInternalXmlEnvelopes and sanitizeUserFacingReplyText strip branch_handoff and thread_repo_status XML from outbound replies", () => {
+  const leaked = [
+    '<branch_handoff repo="dm:123" branch="stream/visa-check">Prior summary [completed]</branch_handoff>',
+    '<thread_repo_status repo="dm:123" current_branch="main" trust="private">',
+    "Branches (git status):",
+    "- stream/visa-check [interrupted] - Interrupted",
+    "</thread_repo_status>",
+    "",
+    "Here is your clean UK Skilled Worker visa summary.",
+  ].join("\n");
+
+  const stripped = bot.stripInternalXmlEnvelopes(leaked);
+  assert.doesNotMatch(stripped, /<branch_handoff/i);
+  assert.doesNotMatch(stripped, /<thread_repo_status/i);
+  assert.match(stripped, /Here is your clean UK Skilled Worker visa summary\./);
+
+  const sanitized = bot.sanitizeUserFacingReplyText(leaked);
+  assert.equal(sanitized, "Here is your clean UK Skilled Worker visa summary.");
+});
+
 

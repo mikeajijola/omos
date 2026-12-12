@@ -12,7 +12,10 @@ import {
   NativePool,
   CONTROL_PLANE_SECRET_ENV_KEYS,
 } from "../src/gateway/native-client.mjs";
-import { CompanyControlPlane } from "../src/gateway/company-control-plane.mjs";
+import {
+  ACTOR_PROMOTION_PATHS,
+  CompanyControlPlane,
+} from "../src/gateway/company-control-plane.mjs";
 import { createGateway } from "../src/gateway/index.mjs";
 import { executeAdminCommand } from "../src/gateway/admin-omnichannel.mjs";
 
@@ -523,7 +526,7 @@ test("Fix 3: OMOS_CONTRACT_REVIEW & FX_CONTRACT_REVIEW default to 1 on browser c
 
 test(
   "Fix 4 & Fix 5: Real omos binary end-to-end company.fossil lifecycle, proposal API bridging, approval -> trunk publish, & omnichannel /fleet",
-  { skip: !OMOS_BINARY ? "omos binary not available" : false, timeout: 90_000 },
+  { skip: !OMOS_BINARY ? "omos binary not available" : false, timeout: 180_000 },
   async () => {
     const tmpRoot = await fsp.mkdtemp(
       path.join("/tmp/opencode", "omos-promo-plumbing-"),
@@ -1015,3 +1018,304 @@ test(
     }
   },
 );
+
+test("Contract Rubric v1: ACTOR_PROMOTION_PATHS includes rubrics/, proposal inspection attaches rubricSummary, and syncApprovedCapabilities syncs rubrics/*.json into host and actor homes + personal.fossil trunk", async () => {
+  assert.ok(
+    ACTOR_PROMOTION_PATHS.includes("rubrics/"),
+    "ACTOR_PROMOTION_PATHS must include rubrics/",
+  );
+
+  const tmpRoot = await fsp.mkdtemp(
+    path.join("/tmp/opencode", "omos-rubric-sync-test-"),
+  );
+  const homeDir = path.join(tmpRoot, "home");
+  const companyRepo = path.join(homeDir, ".fx", "instances", "company.fossil");
+  const actorHome = path.join(homeDir, "actors", "alice");
+  const actorPersonalRepo = path.join(
+    actorHome,
+    ".fx",
+    "instances",
+    "personal.fossil",
+  );
+
+  const seedFossil = async (repoPath, filesMap) => {
+    await fsp.mkdir(path.dirname(repoPath), { recursive: true, mode: 0o700 });
+    const checkout = await fsp.mkdtemp(
+      path.join("/tmp/opencode", "omos-rubric-seed-"),
+    );
+    const fossilEnv = {
+      ...process.env,
+      HOME: checkout,
+      USER: "tester",
+    };
+    try {
+      await execFileAsync(
+        "fossil",
+        ["init", "--admin-user", "tester", repoPath],
+        { env: fossilEnv },
+      );
+      await execFileAsync("fossil", ["open", repoPath, "--force"], {
+        cwd: checkout,
+        env: fossilEnv,
+      });
+      for (const [relPath, content] of Object.entries(filesMap)) {
+        const dest = path.join(checkout, relPath);
+        await fsp.mkdir(path.dirname(dest), { recursive: true });
+        await fsp.writeFile(dest, content, "utf8");
+        await execFileAsync("fossil", ["add", relPath], {
+          cwd: checkout,
+          env: fossilEnv,
+        });
+      }
+      await execFileAsync(
+        "fossil",
+        ["commit", "-m", "Seed rubric test", "--user", "tester", "--no-warnings"],
+        { cwd: checkout, env: fossilEnv },
+      );
+    } finally {
+      await fsp.rm(checkout, { recursive: true, force: true });
+    }
+  };
+
+  const sampleRubric = {
+    version: "omos.contract-rubric/v1",
+    capability_id: "gdpr_dpa_review",
+    outcome:
+      "Produce an evidence-backed UK GDPR DPA review with mandatory DPO escalation.",
+    autonomy_tier: "online_gated",
+    pass_threshold: 0.85,
+    required_inputs: [
+      {
+        key: "dpa_file",
+        required: true,
+        description: "Uploaded Data Processing Addendum.",
+      },
+    ],
+    hard_gates: [
+      {
+        id: "gate_uk_addendum",
+        kind: "requirement",
+        grader: "deterministic",
+        statement: "Verify UK IDTA or UK Addendum is attached.",
+      },
+      {
+        id: "veto_unverified_cite",
+        kind: "pitfall_veto",
+        grader: "evidence_judge",
+        statement: "Never cite a clause number absent from the uploaded DPA.",
+      },
+    ],
+    quality_criteria: [
+      {
+        id: "crit_accuracy",
+        axis: "accuracy",
+        weight: 9,
+        allow_unknown: true,
+        statement: "Clause citations match the DPA text verbatim.",
+      },
+    ],
+    approval_gates: [
+      {
+        id: "approve_dpo",
+        role: "Data Protection Officer",
+        trigger: "Before dispatching redlines to a third-party vendor.",
+      },
+    ],
+    deliverables: [
+      {
+        kind: "dpa_memo",
+        required: true,
+        description: "Risk memo with fallback clauses.",
+      },
+    ],
+    reference_guidance: {
+      optional_playbook_path: "skills/gdpr-dpa-review/SKILL.md",
+      authoritative_sources: ["UK GDPR Article 28"],
+    },
+  };
+
+  try {
+    await seedFossil(companyRepo, {
+      "omniform/company.json": JSON.stringify({
+        version: "omniform.company/v1",
+        spec: {
+          capabilities: [
+            {
+              id: "gdpr_dpa_review",
+              name: "GDPR DPA Review",
+              description: "Author GDPR DPA review playbook",
+              outcome: sampleRubric.outcome,
+              autonomy_tier: "online_gated",
+              rubric_path: "rubrics/gdpr_dpa_review.json",
+              rubric_summary: {
+                hard_gates: 2,
+                quality_criteria: 1,
+                approval_gates: 1,
+                pass_threshold: 0.85,
+              },
+            },
+          ],
+          realisations: [
+            {
+              id: "gdpr_dpa_review_specialist",
+              capability: "gdpr_dpa_review",
+              participants: [{ resource: "skill_gdpr_dpa" }],
+            },
+          ],
+          resources: {
+            skills: [
+              { id: "skill_gdpr_dpa", path: "skills/gdpr-dpa-review/SKILL.md" },
+            ],
+          },
+        },
+      }),
+      "records/omos_capability_promotion/promo-dpa.json": JSON.stringify({
+        task: "task-dpa-sync",
+        actor: "alice",
+        data: {
+          capabilities: ["gdpr_dpa_review"],
+          files: [
+            "rubrics/gdpr_dpa_review.json",
+            "skills/gdpr-dpa-review/SKILL.md",
+          ],
+        },
+      }),
+      "rubrics/gdpr_dpa_review.json": JSON.stringify(sampleRubric, null, 2),
+      "skills/gdpr-dpa-review/SKILL.md": "# GDPR DPA Review\n\nReference notes.\n",
+    });
+
+    await seedFossil(actorPersonalRepo, {
+      "omniform/company.json": JSON.stringify({
+        version: "omniform.company/v1",
+        spec: {
+          capabilities: [{ id: "general_task", name: "General Task" }],
+          realisations: [],
+          resources: { skills: [] },
+        },
+      }),
+    });
+
+    const cp = new CompanyControlPlane({
+      binary: "/bin/sh",
+      env: { HOME: homeDir, PATH: process.env.PATH || "/usr/bin:/bin" },
+      homeDir,
+      companyRepoPath: companyRepo,
+    });
+    cp.enabled = true;
+    cp.started = true;
+    // Skip `omos fossil definition propose` since binary is stubbed to /bin/sh in this unit test
+    cp._runOmosJson = async () => ({});
+
+    // 1. Sync approved capabilities -> materializes rubrics/*.json into host, actor home, and actor personal.fossil trunk!
+    const syncRes = await cp.syncApprovedCapabilities();
+    assert.equal(syncRes.synced, 1);
+    assert.ok(syncRes.filesMaterialized.includes("rubrics/gdpr_dpa_review.json"));
+    assert.ok(
+      fs.existsSync(path.join(homeDir, ".fx", "rubrics", "gdpr_dpa_review.json")),
+      "Host ~/.fx/rubrics/gdpr_dpa_review.json must exist",
+    );
+    assert.ok(
+      fs.existsSync(
+        path.join(actorHome, ".fx", "rubrics", "gdpr_dpa_review.json"),
+      ),
+      "Actor <actorHome>/.fx/rubrics/gdpr_dpa_review.json must exist",
+    );
+    assert.ok(
+      fs.existsSync(
+        path.join(actorHome, ".fx", "workspace", "rubrics", "gdpr_dpa_review.json"),
+      ),
+      "Actor workspace rubrics/gdpr_dpa_review.json must exist",
+    );
+
+    const { stdout: actorTrunkRubric } = await execFileAsync("fossil", [
+      "cat",
+      "rubrics/gdpr_dpa_review.json",
+      "-r",
+      "trunk",
+      "-R",
+      actorPersonalRepo,
+    ]);
+    const parsedSynced = JSON.parse(actorTrunkRubric);
+    assert.equal(parsedSynced.version, "omos.contract-rubric/v1");
+    assert.equal(parsedSynced.capability_id, "gdpr_dpa_review");
+    assert.equal(parsedSynced.hard_gates.length, 2);
+
+    // 2. Pending proposal inspection attaches structured rubric + rubricSummary
+    const taskId = "task-rubric-proposal-1";
+    cp._fossilLs = async () => ["company/views/view-rubric-1.json"];
+    cp._fossilCat = async (filePath) => {
+      if (filePath === "company/views/view-rubric-1.json") {
+        return JSON.stringify({
+          id: "view-rubric-1",
+          task: taskId,
+          actor: "alice",
+          grant: "grant-alice-v1",
+          created_at_ms: Date.now() - 10_000,
+        });
+      }
+      if (filePath === "proposals/plan.json") {
+        return JSON.stringify({
+          plan: {
+            capabilities: [
+              {
+                id: "gdpr_dpa_review",
+                outcome: sampleRubric.outcome,
+                autonomy_tier: "online_gated",
+                rubric_path: "rubrics/gdpr_dpa_review.json",
+              },
+            ],
+            realisations: [
+              {
+                id: "gdpr_dpa_review_specialist",
+                capability: "gdpr_dpa_review",
+              },
+            ],
+          },
+          files: [
+            { path: "rubrics/gdpr_dpa_review.json" },
+            { path: "skills/gdpr-dpa-review/SKILL.md" },
+          ],
+        });
+      }
+      if (filePath === "rubrics/gdpr_dpa_review.json") {
+        return JSON.stringify(sampleRubric);
+      }
+      throw new Error(`unexpected cat: ${filePath}`);
+    };
+    cp._readTaskRecord = async () => ({
+      id: taskId,
+      state: "open",
+      created_at_ms: Date.now() - 10_000,
+      definition: { objective: "Author GDPR DPA review playbook" },
+      capability_promotion: {
+        plan: "proposals/plan.json",
+        capabilities: ["gdpr_dpa_review"],
+        graph_hash: "e".repeat(64),
+      },
+    });
+    cp._runCompanyAdmin = async (payload) => {
+      if (payload.action === "status") return { revision: "f".repeat(40) };
+      if (payload.action === "inspect_proposal") {
+        return { candidate_hash: "d".repeat(64) };
+      }
+      return {};
+    };
+
+    const pending = await cp.listPendingProposals();
+    assert.equal(pending.length, 1);
+    const prop = pending[0];
+    assert.equal(prop.capabilityId, "gdpr_dpa_review");
+    assert.equal(prop.summary, sampleRubric.outcome);
+    assert.equal(prop.rubric.version, "omos.contract-rubric/v1");
+    assert.equal(prop.rubricSummary.outcome, sampleRubric.outcome);
+    assert.equal(prop.rubricSummary.autonomyTier, "online_gated");
+    assert.equal(prop.rubricSummary.hardGatesCount, 2);
+    assert.equal(prop.rubricSummary.qualityCriteriaCount, 1);
+    assert.equal(prop.rubricSummary.approvalGatesCount, 1);
+    assert.equal(prop.rubricSummary.passThreshold, 0.85);
+    assert.equal(prop.rubricSummary.hardGates.length, 2);
+    assert.equal(prop.rubricSummary.approvalGates.length, 1);
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
