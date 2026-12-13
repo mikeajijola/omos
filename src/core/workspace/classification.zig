@@ -143,6 +143,23 @@ pub fn executeWithModel(alloc: std.mem.Allocator, request: Request, cancel: ?*st
     return executeConfigured(alloc, request, cancel, false, model_override);
 }
 
+pub const default_router_timeout_ms: i64 = 8000;
+const min_router_timeout_ms: i64 = 100;
+const max_router_timeout_ms: i64 = 60_000;
+
+pub fn resolveRouterTimeoutMs(raw: ?[]const u8) i64 {
+    const value = raw orelse return default_router_timeout_ms;
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0) return default_router_timeout_ms;
+    const parsed = std.fmt.parseInt(i64, trimmed, 10) catch return default_router_timeout_ms;
+    if (parsed < min_router_timeout_ms or parsed > max_router_timeout_ms) return default_router_timeout_ms;
+    return parsed;
+}
+
+pub fn routerTimeoutMs() i64 {
+    return resolveRouterTimeoutMs(io.getenv("OMOS_ROUTER_TIMEOUT_MS"));
+}
+
 /// Stopping uses a separately selected host model; agent arguments cannot select it.
 pub fn executeLookup(alloc: std.mem.Allocator, request: Request, cancel: ?*std.atomic.Value(bool)) !Result {
     return executeConfigured(alloc, request, cancel, true, null);
@@ -164,7 +181,8 @@ fn executeConfigured(alloc: std.mem.Allocator, request: Request, cancel: ?*std.a
     var stopped = std.atomic.Value(bool).init(false);
     const started = io.milliTimestamp();
     const operation: Operation = .{ .alloc = alloc, .endpoint = endpoint, .body = body, .token = token, .transport = transport };
-    var response = try bounded.run(Body, alloc, cancel orelse &stopped, .fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(10000) }), operation);
+    const timeout_ms = routerTimeoutMs();
+    var response = try bounded.run(Body, alloc, cancel orelse &stopped, .fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(timeout_ms) }), operation);
     defer response.deinit(alloc);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, response.bytes, .{});
     defer parsed.deinit();
@@ -640,4 +658,17 @@ test "classification encodes and decodes openai chat completions structured json
         .{},
     );
     try std.testing.expectError(error.InvalidClassifierResponse, decodeOpenAiChat(alloc, cap_only, bad_resp, "gemma4:e4b", 5));
+}
+
+test "classification router timeout defaults to 8000ms and validates OMOS_ROUTER_TIMEOUT_MS overrides" {
+    try std.testing.expectEqual(@as(i64, 8000), default_router_timeout_ms);
+    try std.testing.expectEqual(@as(i64, 8000), resolveRouterTimeoutMs(null));
+    try std.testing.expectEqual(@as(i64, 8000), resolveRouterTimeoutMs(""));
+    try std.testing.expectEqual(@as(i64, 8000), resolveRouterTimeoutMs("   "));
+    try std.testing.expectEqual(@as(i64, 8000), resolveRouterTimeoutMs("not-a-number"));
+    try std.testing.expectEqual(@as(i64, 8000), resolveRouterTimeoutMs("0"));
+    try std.testing.expectEqual(@as(i64, 8000), resolveRouterTimeoutMs("50"));
+    try std.testing.expectEqual(@as(i64, 8000), resolveRouterTimeoutMs("120000"));
+    try std.testing.expectEqual(@as(i64, 12000), resolveRouterTimeoutMs("12000"));
+    try std.testing.expectEqual(@as(i64, 9500), resolveRouterTimeoutMs(" 9500\n"));
 }

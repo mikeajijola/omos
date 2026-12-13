@@ -160,6 +160,7 @@ export interface ScheduleSeriesSnapshot {
   version?: string;
   revision?: string;
   series: ScheduleSeries[];
+  supported?: boolean;
 }
 
 // ---------- Proactive Check-Ins (Local-First -> Explicit Ascension) ----------

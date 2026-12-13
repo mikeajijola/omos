@@ -553,6 +553,9 @@ export {
   isScopedActorId,
   toSafeActorDirName,
   syncActorCompanyKeyToHome,
+  pruneUiHostLogs,
+  UI_HOST_LOG_MAX_BYTES,
+  UI_HOST_LOG_MAX_AGE_MS,
 } from "./actor-workspace.mjs";
 export {
   sanitizeWorkObjective,

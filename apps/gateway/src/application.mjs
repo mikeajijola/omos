@@ -31,7 +31,10 @@ import {
 import { handlePersonalDocumentsRequest } from "./gateway/personal-documents.mjs";
 import { handleWorkspaceExportRequest } from "./gateway/workspace-export.mjs";
 import { buildActorContractsPayload } from "./gateway/contracts-catalog.mjs";
-import { refreshProvisionedActorMcpConfigs } from "./gateway/actor-workspace.mjs";
+import {
+  pruneUiHostLogs,
+  refreshProvisionedActorMcpConfigs,
+} from "./gateway/actor-workspace.mjs";
 const execFileAsync = promisify(execFile);
 const root = path.resolve(import.meta.dirname, "..");
 const TRUSTED_ACTOR_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
@@ -765,6 +768,13 @@ export async function createApplication({
     refreshProvisionedActorMcpConfigs({
       baseHomeDir: env.HOME || os.homedir(),
       env,
+    });
+  } catch {}
+  // Prune stale (> 7 days) or oversized (> 25 MiB) ui-host ndjson logs at
+  // startup across host and actor homes so runaway logs never fill PVCs.
+  try {
+    pruneUiHostLogs({
+      baseHomeDir: env.HOME || os.homedir(),
     });
   } catch {}
   // The browser UI is one channel adapter in front of the shared gateway. All
@@ -1553,6 +1563,19 @@ export async function createApplication({
           if (req.method !== "GET") invalidateReadCaches();
           return;
         }
+        if (
+          req.method === "GET" &&
+          (url.pathname === "/api/native/schedule-series" ||
+            url.pathname.startsWith("/api/native/schedule-series/")) &&
+          gateway.auth.authorize(req)
+        ) {
+          const result = await scheduleBridge(native, {
+            method: req.method,
+            url,
+            data: {},
+          });
+          if (result !== null) return send(res, 200, result);
+        }
       }
       if (!allowedHost(req.headers.host))
         return send(res, 403, { error: "Unexpected host" });
@@ -1850,7 +1873,18 @@ export async function createApplication({
         res.write(
           `event: ui-activity\ndata: ${JSON.stringify({ targets: viewTargets(view), phase: "snapshot" })}\n\n`,
         );
-        const beat = setInterval(() => res.write(": heartbeat\n\n"), 15000);
+        const beat = setInterval(() => {
+          if (res.destroyed || res.writableEnded) {
+            clearInterval(beat);
+            return;
+          }
+          try {
+            res.write(": keepalive\n\n");
+          } catch {
+            clearInterval(beat);
+          }
+        }, 15_000);
+        beat.unref?.();
         res.on("close", () => {
           clearInterval(beat);
           streams.delete(res);
@@ -2001,6 +2035,19 @@ export async function createApplication({
         }
         return send(res, 200, { ok: true });
       }
+      if (
+        !adminRequest &&
+        req.method === "GET" &&
+        (url.pathname === "/api/native/schedule-series" ||
+          url.pathname.startsWith("/api/native/schedule-series/"))
+      ) {
+        const result = await scheduleBridge(native, {
+          method: req.method,
+          url,
+          data: {},
+        });
+        if (result !== null) return send(res, 200, result);
+      }
       if (url.pathname === "/api/bridge") {
         const request = await body(req, 40 * 1024 * 1024);
         if (
@@ -2078,6 +2125,10 @@ export async function createApplication({
       });
     }
   });
+  // Keep Node idle keep-alive sockets open longer than Caddy's 60s upstream
+  // pool so the proxy always closes idle connections first (preventing 502s).
+  server.keepAliveTimeout = 125_000;
+  server.headersTimeout = 130_000;
   server.on("upgrade", (req, socket, head) => {
     if (!authorized(req) || isAdminOriginRequest(req)) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
@@ -2107,12 +2158,56 @@ export async function createApplication({
       actorRole: requestActor.role,
     });
   });
-  backgroundTimer = setInterval(() => {
-    if (!native.offline) void background.refresh().catch(() => {});
-  }, 1000);
-  backgroundTimer.unref();
+  // Adaptive background polling: 25s when idle (0 active turns and 0 active
+  // background workers) to avoid fossil fork storms, speeding up to 3s only
+  // while a turn, background worker, or pending worker control is active.
+  const BACKGROUND_POLL_IDLE_MS = 25_000;
+  const BACKGROUND_POLL_ACTIVE_MS = 3_000;
+  let backgroundClosed = false;
+  let backgroundTimerInterval = BACKGROUND_POLL_IDLE_MS;
+  const hasActiveBackgroundActivity = () =>
+    [...sessions.turns.values()].some((t) =>
+      ["running", "waiting"].includes(t.status),
+    ) ||
+    [...background.workers.values()].some((w) =>
+      ["queued", "starting", "running"].includes(w.record?.state),
+    ) ||
+    (background.controls?.size || 0) > 0;
+  const scheduleBackgroundPoll = (delayMs = null) => {
+    if (backgroundClosed) return;
+    clearTimeout(backgroundTimer);
+    const interval =
+      delayMs ??
+      (hasActiveBackgroundActivity()
+        ? BACKGROUND_POLL_ACTIVE_MS
+        : BACKGROUND_POLL_IDLE_MS);
+    backgroundTimerInterval = interval;
+    backgroundTimer = setTimeout(() => {
+      if (backgroundClosed) return;
+      const run = !native.offline
+        ? background.refresh().catch(() => {})
+        : Promise.resolve();
+      void run.finally(() => scheduleBackgroundPoll());
+    }, interval);
+    backgroundTimer.unref();
+  };
+  const nudgeBackgroundPoll = () => {
+    if (
+      !backgroundClosed &&
+      backgroundTimerInterval > BACKGROUND_POLL_ACTIVE_MS &&
+      hasActiveBackgroundActivity()
+    ) {
+      scheduleBackgroundPoll(BACKGROUND_POLL_ACTIVE_MS);
+    }
+  };
+  sessions.on("update", nudgeBackgroundPoll);
+  background.on("update", nudgeBackgroundPoll);
+  scheduleBackgroundPoll();
   const close = async () => {
-    clearInterval(backgroundTimer);
+    backgroundClosed = true;
+    clearTimeout(backgroundTimer);
+    sessions.off("update", nudgeBackgroundPoll);
+    background.off("update", nudgeBackgroundPoll);
     workspaceBrowser.close();
     artifacts.stop();
     for (const view of views.values()) view.artifacts.stop();
@@ -2603,8 +2698,19 @@ async function routeBridge({
           JSON.stringify({ type: "status", data: { label: "Reconnected" } }) +
           "\n\n",
       );
+      let reconnectClosed = false;
+      let reconnectKeepalive = null;
+      const stopReconnect = () => {
+        if (reconnectClosed) return;
+        reconnectClosed = true;
+        if (reconnectKeepalive) {
+          clearInterval(reconnectKeepalive);
+          reconnectKeepalive = null;
+        }
+        sessions.off("update", listener);
+      };
       const listener = (updated, event) => {
-        if (updated !== turn) return;
+        if (updated !== turn || reconnectClosed) return;
         const value =
           event.data.type === "input_resolved"
             ? { type: "input.resolved", data: {} }
@@ -2614,12 +2720,24 @@ async function routeBridge({
           event.data.type === "turn_end" ||
           event.data.type === "input_required"
         ) {
-          sessions.off("update", listener);
+          stopReconnect();
           res.end();
         }
       };
       sessions.on("update", listener);
-      res.on("close", () => sessions.off("update", listener));
+      reconnectKeepalive = setInterval(() => {
+        if (reconnectClosed || res.destroyed || res.writableEnded) {
+          stopReconnect();
+          return;
+        }
+        try {
+          res.write(": keepalive\n\n");
+        } catch {
+          stopReconnect();
+        }
+      }, 15_000);
+      reconnectKeepalive.unref?.();
+      res.on("close", () => stopReconnect());
       return;
     }
     const saved = await sessions.read(id, { actorId: requestActor.actorId });

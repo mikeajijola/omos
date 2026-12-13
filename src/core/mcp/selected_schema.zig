@@ -46,10 +46,14 @@ const PendingTool = struct {
     binding: tool_mcp_runtime.Binding,
     limits: context_limits.Values,
     pinned: bool,
+    explicit_always_loaded: bool = false,
     order: usize,
 };
 
 fn lessPending(_: void, lhs: PendingTool, rhs: PendingTool) bool {
+    const lhs_priority = lhs.pinned or lhs.explicit_always_loaded;
+    const rhs_priority = rhs.pinned or rhs.explicit_always_loaded;
+    if (lhs_priority != rhs_priority) return lhs_priority;
     if (lhs.pinned != rhs.pinned) return lhs.pinned;
     return lhs.order < rhs.order;
 }
@@ -82,12 +86,25 @@ pub const AlwaysLoaded = struct {
         binding: tool_mcp_runtime.Binding,
         limits: context_limits.Values,
     ) !void {
+        return b.addWithExplicit(alloc, tool, server_instructions, binding, limits, false);
+    }
+
+    pub fn addWithExplicit(
+        b: *AlwaysLoaded,
+        alloc: Allocator,
+        tool: McpTool,
+        server_instructions: ?[]const u8,
+        binding: tool_mcp_runtime.Binding,
+        limits: context_limits.Values,
+        explicit_always_loaded: bool,
+    ) !void {
         try b.pending.append(alloc, .{
             .tool = tool,
             .server_instructions = server_instructions,
             .binding = binding,
             .limits = limits,
             .pinned = isPinnedTool(tool.original_name),
+            .explicit_always_loaded = explicit_always_loaded,
             .order = b.pending.items.len,
         });
     }
@@ -101,7 +118,7 @@ pub const AlwaysLoaded = struct {
             const payload = switch (projection) {
                 .selected, .rejected => |value| value,
             };
-            if (projection == .rejected or payload.model_output.len > b.remaining) {
+            if (projection == .rejected or (payload.model_output.len > b.remaining and !item.explicit_always_loaded)) {
                 b.omitted += 1;
                 projection.deinit(alloc);
                 continue;
@@ -115,7 +132,7 @@ pub const AlwaysLoaded = struct {
                 .schema_json = payload.model_output,
                 .mcp_binding = item.binding,
             });
-            b.remaining -= payload.model_output.len;
+            b.remaining -|= payload.model_output.len;
         }
         const notice = if (b.omitted > 0) try alloc.print(
             "[context] {d} always-loaded MCP tool{s} could not load complete schemas within the context limits and stay discoverable through capability_search",

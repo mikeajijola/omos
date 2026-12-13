@@ -1936,7 +1936,14 @@ pub const McpRuntime = struct {
                     if (!mcp_contract.preloadSelectionContains(server.config.always_loaded_tools, tool.original_name)) continue;
                     if (permissions.rulesDenyAllTargetsForPermission(permission_rules, tool.prefixed_name)) continue;
                     if (!guard.allows(.{ .tool = tool.prefixed_name })) continue;
-                    try loaded.add(alloc, tool, server.instructions, self.bindingForTool(server, tool), limits);
+                    try loaded.addWithExplicit(
+                        alloc,
+                        tool,
+                        server.instructions,
+                        self.bindingForTool(server, tool),
+                        limits,
+                        server.config.always_loaded_tools != null,
+                    );
                 }
             }
         }

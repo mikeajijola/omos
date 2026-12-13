@@ -749,7 +749,8 @@ describe("Control Plane & Litestream configuration", () => {
     assert.ok(lsCfg.includes("meta-path: /tmp/litestream-meta/personal"));
     assert.equal(lsCfg.includes("/data/workspace/omos/omos.fossil"), false);
     assert.equal(lsCfg.includes("threads.sqlite"), false);
-    assert.ok(lsCfg.includes("sync-interval: 1s"));
+    assert.ok(lsCfg.includes("sync-interval: 5s"));
+    assert.equal(lsCfg.includes("sync-interval: 1s"), false);
     assert.ok(lsCfg.includes("retention: 168h"));
     assert.ok(lsCfg.includes("snapshot-interval: 6h"));
     assert.ok(lsCfg.includes("${LITESTREAM_S3_BUCKET}"));
@@ -820,6 +821,7 @@ describe("Control Plane & Litestream configuration", () => {
       "reverse_proxy whatsapp-bot:3250",
       "/phone/s/*",
       "/neo*",
+      "keepalive 60s",
     ]) {
       assert.ok(caddyfile.includes(token), `Caddyfile missing ${token}`);
     }

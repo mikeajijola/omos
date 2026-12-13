@@ -2,7 +2,7 @@
 # Replicates host /data/omos-home/.fx/instances/{company,personal}.fossil
 # (and the Litestream sidecar dynamically discovers per-actor
 # /data/omos-home/actors/<actorId>/.fx/instances/personal.fossil databases)
-# every 1s to any S3-compatible object store (MinIO, Cloudflare R2, AWS S3,
+# every 5s to any S3-compatible object store (MinIO, Cloudflare R2, AWS S3,
 # or GCS S3-interop) using LITESTREAM_S3_BUCKET & LITESTREAM_S3_ENDPOINT.
 ---
 apiVersion: v1
@@ -26,7 +26,7 @@ data:
             endpoint: ${LITESTREAM_S3_ENDPOINT}
             region: ${LITESTREAM_S3_REGION}
             force-path-style: true
-            sync-interval: 1s
+            sync-interval: 5s
             retention: 168h
             snapshot-interval: 6h
       - path: /data/omos-home/.fx/instances/personal.fossil
@@ -38,6 +38,6 @@ data:
             endpoint: ${LITESTREAM_S3_ENDPOINT}
             region: ${LITESTREAM_S3_REGION}
             force-path-style: true
-            sync-interval: 1s
+            sync-interval: 5s
             retention: 168h
             snapshot-interval: 6h

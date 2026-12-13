@@ -7708,6 +7708,8 @@ fn processQueuedPromptLoop(
     var silent_tool_steps: usize = 0;
     var continuation_injected = false;
     var tool_name_correction_used = false;
+    var unexpected_tool_call_retries: u8 = 0;
+    const max_unexpected_tool_call_retries: u8 = 2;
     var governance: task_governance.State = .{};
     var last_step_ctx = finish_trace.ctx;
     var current_step_index: usize = 0;
@@ -7767,7 +7769,7 @@ fn processQueuedPromptLoop(
                 return;
             }
             if (decision.disposition == .blocked) {
-                try finishFailedTurnWithNotice(deps, finalization, arena, job, within_turn_suffix.items, &summary_accumulator, stop_state, &finish_trace, decision.feedback, "contract_blocked");
+                try finishContractBlockedTurn(deps, finalization, arena, job, within_turn_suffix.items, &summary_accumulator, &finish_trace, candidate, decision.feedback, false);
                 return;
             }
             try within_turn_suffix.append(arena, .{ .role = .assistant, .content = candidate });
@@ -8980,6 +8982,57 @@ fn processQueuedPromptLoop(
                             if (retrieval_turn) "" else " Use capability_search to discover and load any other configured tool before calling it.",
                         }) });
                         try deps.push_system_notice(deps.ctx, "Refreshing tool selection after a rejected tool name...");
+                        continue :agent_steps_loop;
+                    }
+                }
+                if (err == error.UnexpectedToolCall and !cancel_requested) {
+                    const diagnostic = gateway_attempt_evidence.tool_identity_failure;
+                    const rejected_name = if (diagnostic) |value| value.name() else "";
+                    const stage = if (gateway_attempt_evidence.provider_admitted) "response" else "request";
+                    if (managed) |*turn| try turn.manager.record(turn.task, "protocol_failure", .{
+                        .at_ms = io_mod.milliTimestamp(),
+                        .step = current_step_index,
+                        .stage = stage,
+                        .reason = "UnexpectedToolCall",
+                        .failure_kind = if (diagnostic) |value| @tagName(value.kind) else "unavailable",
+                        .rejected_name = if (rejected_name.len > 0) rejected_name else "unavailable",
+                        .corrective_attempt = unexpected_tool_call_retries > 0,
+                    });
+                    const effects_uncertain = switch (effectiveRecoveryToolEvidence(preserved_tool_evidence, null, &stream_ctx)) {
+                        .none, .proven_unexecuted => false,
+                        .confirmed, .uncertain => true,
+                    };
+                    if (effects_uncertain or recovery_strategy == .reconcile_tool) {
+                        try deps.push_system_notice(deps.ctx, "An unexpected tool call was rejected with possible provider effects; reconciling the retained attempt before retrying.");
+                    } else {
+                        if (unexpected_tool_call_retries >= max_unexpected_tool_call_retries or !gateway_attempt_evidence.provider_admitted) {
+                            try finishFailedTurnWithNotice(
+                                deps,
+                                finalization,
+                                arena,
+                                job,
+                                within_turn_suffix.items,
+                                &summary_accumulator,
+                                stop_state,
+                                &finish_trace,
+                                "An unexpected tool call was rejected before execution. Use only the advertised tools or answer directly.",
+                                "unexpected_tool_call",
+                            );
+                            return;
+                        }
+                        unexpected_tool_call_retries += 1;
+                        const correction_message = if (rejected_name.len > 0)
+                            try arena.print(
+                                "Tool '{s}' is not available in this turn. Use only the advertised tools or answer directly.",
+                                .{rejected_name},
+                            )
+                        else
+                            try arena.dupe(
+                                u8,
+                                "Tool calls are not available in this turn. Use only the advertised tools or answer directly.",
+                            );
+                        try within_turn_suffix.append(arena, .{ .role = .user, .content = correction_message });
+                        try deps.push_system_notice(deps.ctx, "Rejected unexpected tool call; retrying...");
                         continue :agent_steps_loop;
                     }
                 }
@@ -10822,7 +10875,7 @@ fn processQueuedPromptLoop(
                         return;
                     }
                     if (deps.assess_contract == null and decision.disposition == .blocked) {
-                        try finishFailedTurnWithNotice(deps, finalization, arena, job, within_turn_suffix.items, &summary_accumulator, stop_state, &finish_trace, decision.feedback, "contract_blocked");
+                        try finishContractBlockedTurn(deps, finalization, arena, job, within_turn_suffix.items, &summary_accumulator, &finish_trace, history_text, decision.feedback, has_content);
                         return;
                     }
                     if (config.cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -13708,7 +13761,7 @@ fn processQueuedPromptLoop(
                     return;
                 }
                 if (deps.assess_contract == null and decision.disposition == .blocked) {
-                    try finishFailedTurnWithNotice(deps, finalization, arena, job, within_turn_suffix.items, &summary_accumulator, stop_state, &finish_trace, decision.feedback, "contract_blocked");
+                    try finishContractBlockedTurn(deps, finalization, arena, job, within_turn_suffix.items, &summary_accumulator, &finish_trace, raw_final, decision.feedback, raw_final.len > 0);
                     return;
                 }
                 if (config.cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -13869,6 +13922,44 @@ fn processQueuedPromptLoop(
         &finish_trace,
         config.step_limit_notice,
         "step_limit",
+    );
+}
+
+fn finishContractBlockedTurn(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+    summary_accumulator: *runtime_telemetry.TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    candidate_text: []const u8,
+    notice: []const u8,
+    already_streamed: bool,
+) !void {
+    try deps.push_text(deps.ctx, .{ .operational = notice });
+    try deps.push_text(deps.ctx, .{ .operational = "\n" });
+    const has_candidate = std.mem.trim(u8, candidate_text, " \t\r\n").len > 0;
+    const response_text = if (has_candidate) candidate_text else notice;
+    if (!has_candidate or !already_streamed) {
+        try deps.push_text(deps.ctx, .assistant_started);
+        try deps.push_text(deps.ctx, .{ .assistant_source = response_text });
+        try deps.push_text(deps.ctx, .{ .assistant_rendered = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, response_text) });
+    }
+    try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+    try finishCommonAssistantTerminal(
+        deps,
+        finalization,
+        arena,
+        job,
+        current_turn_messages,
+        summary_accumulator,
+        .{ .history = response_text },
+        .completed,
+        null,
+        finish_trace,
+        "contract_blocked",
+        .{ .role = .assistant, .content = response_text },
     );
 }
 
@@ -14418,4 +14509,164 @@ test "resolveManagedActorStepLimit falls back to safe default on invalid values"
     try std.testing.expectEqual(@as(?usize, 100), resolveManagedActorStepLimit(100, false, "invalid"));
     try std.testing.expectEqual(@as(?usize, 250), resolveManagedActorStepLimit(100, true, "-5"));
     try std.testing.expectEqual(@as(?usize, 100), resolveManagedActorStepLimit(100, false, "500x"));
+}
+
+test "UnexpectedToolCall self-corrects up to 2 retries without executing the unadvertised tool" {
+    const support = @import("tests/support.zig");
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+
+    var failure: agent_stream_provider.ToolIdentityFailure = .{ .kind = .unadvertised };
+    const bad_name = "hallucinated_tool";
+    @memcpy(failure.name_bytes[0..bad_name.len], bad_name);
+    failure.name_len = bad_name.len;
+
+    // 1. Two consecutive UnexpectedToolCall responses recover cleanly on the 3rd attempt (2 retries).
+    {
+        const completions = [_]support.FakeCompletion{
+            .{ .stream_error = error.UnexpectedToolCall, .tool_identity_failure = failure },
+            .{ .stream_error = error.UnexpectedToolCall, .tool_identity_failure = failure },
+            .{ .content = "Direct answer after self-correction." },
+        };
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        fake.tool_registry = builtin_tools.registry;
+        defer fake.deinit();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.contract_review_enabled = false;
+        config.advertised_tool_names = &.{"workspace_content"};
+        config.advertised_functions = &.{builtin_tools.workspace_content.model_schema};
+        var job = fixture.job();
+        job.prompt = @constCast("Answer directly.");
+
+        try support.runFakePrompt(&gateway, &fake, config, job);
+
+        try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+        try support.expectBodyContains(
+            &gateway,
+            1,
+            "Tool 'hallucinated_tool' is not available in this turn. Use only the advertised tools or answer directly.",
+        );
+        try std.testing.expectEqual(@as(usize, 0), fake.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 0), fake.permission_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), fake.finish_event_count);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, fake.finalized_outcome.?);
+        try std.testing.expectEqualStrings(
+            "Direct answer after self-correction.",
+            fake.history_turns.items[0].assistant.assistant,
+        );
+    }
+
+    // 2. Three consecutive UnexpectedToolCall responses exhaust 2 retries and fail cleanly without executing any tool.
+    {
+        const completions = [_]support.FakeCompletion{
+            .{ .stream_error = error.UnexpectedToolCall, .tool_identity_failure = failure },
+            .{ .stream_error = error.UnexpectedToolCall, .tool_identity_failure = failure },
+            .{ .stream_error = error.UnexpectedToolCall, .tool_identity_failure = failure },
+        };
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        fake.tool_registry = builtin_tools.registry;
+        defer fake.deinit();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.contract_review_enabled = false;
+        config.advertised_tool_names = &.{"workspace_content"};
+        config.advertised_functions = &.{builtin_tools.workspace_content.model_schema};
+        var job = fixture.job();
+        job.prompt = @constCast("Third failure check.");
+
+        try support.runFakePrompt(&gateway, &fake, config, job);
+
+        try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 0), fake.executed_names.items.len);
+        try std.testing.expectEqual(@as(usize, 0), fake.permission_names.items.len);
+        try std.testing.expectEqual(@as(usize, 1), fake.finish_event_count);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.failed, fake.finalized_outcome.?);
+        try std.testing.expectEqual(@as(usize, 1), fake.history_turns.items.len);
+    }
+}
+
+test "finishContractBlockedTurn preserves clarifying question and blocker fallback cleanly" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+
+    // 1. Preserves agent's clarifying question in final completed output.
+    {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fixture: support.PromptFixture = .{};
+        const deps = fake.deps();
+        var finalization = TurnFinalizationGuard.init(
+            &deps,
+            1,
+            support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root),
+        );
+        defer finalization.deinit();
+        var summary_accumulator = runtime_telemetry.TurnSummaryAccumulator.init(0, "prompt");
+        var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 1, .step_id = 1 } };
+
+        const clarifying = "Which client matter reference should I file this under?";
+        try finishContractBlockedTurn(
+            &deps,
+            &finalization,
+            arena,
+            fixture.job(),
+            &.{},
+            &summary_accumulator,
+            &finish_trace,
+            clarifying,
+            "Work contract blocked: Awaiting matter reference from the user.",
+            false,
+        );
+
+        try std.testing.expectEqual(@as(usize, 1), fake.finish_event_count);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, fake.finalized_outcome.?);
+        try std.testing.expectEqualStrings(clarifying, fake.finish_assistant_text.?);
+        try std.testing.expectEqualStrings(clarifying, fake.history_turns.items[0].assistant.assistant);
+    }
+
+    // 2. Falls back to blocker notice when candidate text is empty.
+    {
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var fixture: support.PromptFixture = .{};
+        const deps = fake.deps();
+        var finalization = TurnFinalizationGuard.init(
+            &deps,
+            2,
+            support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, fixture.config().workspace_root),
+        );
+        defer finalization.deinit();
+        var summary_accumulator = runtime_telemetry.TurnSummaryAccumulator.init(0, "prompt");
+        var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 2, .step_id = 1 } };
+
+        const notice = "Work contract blocked: Human approval is required before sending.";
+        try finishContractBlockedTurn(
+            &deps,
+            &finalization,
+            arena,
+            fixture.job(),
+            &.{},
+            &summary_accumulator,
+            &finish_trace,
+            "   ",
+            notice,
+            false,
+        );
+
+        try std.testing.expectEqual(@as(usize, 1), fake.finish_event_count);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, fake.finalized_outcome.?);
+        try std.testing.expectEqualStrings(notice, fake.finish_assistant_text.?);
+        try std.testing.expectEqualStrings(notice, fake.history_turns.items[0].assistant.assistant);
+    }
 }

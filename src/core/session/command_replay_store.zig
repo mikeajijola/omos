@@ -14,6 +14,8 @@ const replay_magic = "FXRPLY01";
 const frame_header_bytes: usize = 9;
 const max_frame_payload_bytes: usize = 1024 * 1024;
 const max_agent_line_bytes: usize = max_frame_payload_bytes;
+pub const default_max_replay_bytes: usize = 2 * 1024 * 1024;
+const replay_truncation_notice = "\n[command output truncated: replay byte limit reached]\n";
 pub const max_public_handle_bytes: usize = 128;
 pub const CapturePolicy = enum {
     best_effort,
@@ -301,11 +303,13 @@ const CaptureState = union(enum) {
 pub const Capture = struct {
     inline_limit: usize,
     comparison_limit: usize,
+    max_replay_bytes: usize = default_max_replay_bytes,
     backing: ?ReplayBacking,
     capture_policy: CapturePolicy = .best_effort,
     state: CaptureState = .{ .buffered = .empty },
     had_output: bool = false,
     sealed: bool = false,
+    truncated: bool = false,
     content_hasher: Sha256 = Sha256.init(.{}),
     digest_started: bool = false,
 
@@ -346,6 +350,24 @@ pub const Capture = struct {
         return self.capture_policy;
     }
 
+    pub fn setMaxReplayBytes(self: *Capture, limit: usize) void {
+        self.max_replay_bytes = limit;
+    }
+
+    pub fn isTruncated(self: *const Capture) bool {
+        return self.truncated;
+    }
+
+    fn currentFramedBytes(self: *const Capture) usize {
+        return switch (self.state) {
+            .buffered => |buffered| if (buffered.items.len == 0) replay_magic.len else buffered.items.len,
+            .streaming => |spool| spool.framed_bytes,
+            .sealed_file => |descriptor| descriptor.framed_bytes,
+            .retained => |descriptor| if (descriptor) |value| value.framed_bytes else 0,
+            .unavailable, .consumed => 0,
+        };
+    }
+
     /// Records bytes only after the downstream callback accepted them.
     /// Storage failures degrade replay without changing command execution.
     pub fn appendAccepted(
@@ -354,13 +376,12 @@ pub const Capture = struct {
         stream: Stream,
         bytes: []const u8,
     ) void {
-        if (bytes.len == 0 or self.sealed) return;
+        if (bytes.len == 0 or self.sealed or self.truncated) return;
         self.had_output = true;
-        self.appendAcceptedFallible(alloc, stream, bytes) catch |err| {
+        self.appendAcceptedCappedFallible(alloc, stream, bytes) catch |err| {
             self.makeUnavailable(alloc, err);
             return;
         };
-        self.updateDigest(stream, bytes);
     }
 
     /// Records required command output. Any storage failure becomes visible so
@@ -373,12 +394,49 @@ pub const Capture = struct {
     ) !void {
         if (bytes.len == 0 or self.sealed) return;
         if (self.state == .unavailable) return error.CommandOutputCaptureFailed;
+        if (self.truncated) return;
         self.had_output = true;
-        self.appendAcceptedFallible(alloc, stream, bytes) catch |err| {
+        self.appendAcceptedCappedFallible(alloc, stream, bytes) catch |err| {
             self.makeUnavailable(alloc, err);
             return error.CommandOutputCaptureFailed;
         };
-        self.updateDigest(stream, bytes);
+    }
+
+    fn appendAcceptedCappedFallible(
+        self: *Capture,
+        alloc: Allocator,
+        stream: Stream,
+        bytes: []const u8,
+    ) !void {
+        const notice_frame_bytes = frame_header_bytes + replay_truncation_notice.len;
+        const payload_cap = self.max_replay_bytes -| notice_frame_bytes;
+        const current_bytes = self.currentFramedBytes();
+        const frame_bytes = try std.math.add(usize, frame_header_bytes, bytes.len);
+        const projected_bytes = try std.math.add(usize, current_bytes, frame_bytes);
+
+        if (projected_bytes <= payload_cap) {
+            try self.appendAcceptedFallible(alloc, stream, bytes);
+            self.updateDigest(stream, bytes);
+            return;
+        }
+
+        if (payload_cap > current_bytes + frame_header_bytes) {
+            const allowed = @min(
+                payload_cap - (current_bytes + frame_header_bytes),
+                @min(bytes.len, max_frame_payload_bytes),
+            );
+            if (allowed > 0) {
+                try self.appendAcceptedFallible(alloc, stream, bytes[0..allowed]);
+                self.updateDigest(stream, bytes[0..allowed]);
+            }
+        }
+
+        self.truncated = true;
+        const after_prefix = self.currentFramedBytes();
+        if (after_prefix + notice_frame_bytes <= self.max_replay_bytes) {
+            try self.appendAcceptedFallible(alloc, stream, replay_truncation_notice);
+            self.updateDigest(stream, replay_truncation_notice);
+        }
     }
 
     fn updateDigest(self: *Capture, stream: Stream, bytes: []const u8) void {
@@ -1978,6 +2036,7 @@ test "saved command replay pages and searches beyond eight mebibytes with bounde
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const capture = try Capture.create(arena, 1024, &capability);
+    capture.setMaxReplayBytes(16 * 1024 * 1024);
     var chunk: [8192]u8 = @splat('x');
     chunk[chunk.len - 1] = '\n';
     for (0..1025) |_| try capture.appendAcceptedRequired(arena, .stdout, &chunk);
@@ -2182,4 +2241,59 @@ test "command replay cleanup removes tentative and retained spools exactly once"
     var discarded = try capability.iterate(alloc, .command_artifacts);
     defer discarded.deinit();
     try std.testing.expectEqual(@as(usize, 0), discarded.names.len);
+}
+
+test "command replay capture hard-caps runaway output with one truncation notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(
+        io_mod.getIo(),
+        "session",
+        std.Io.File.Permissions.fromMode(0o700),
+    );
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const display_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(display_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        display_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2 * 1024 * 1024), default_max_replay_bytes);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const capture = try Capture.create(arena, 128, &capability);
+    capture.setMaxReplayBytes(1024);
+    var chunk: [256]u8 = @splat('a');
+    chunk[chunk.len - 1] = '\n';
+    for (0..64) |_| capture.appendAccepted(arena, .stdout, &chunk);
+    try std.testing.expect(capture.isTruncated());
+
+    const replay = capture.retain(arena) orelse return error.TestExpectedReplay;
+    const descriptor = switch (replay) {
+        .available => |d| d,
+        .unavailable => return error.TestExpectedReplay,
+    };
+    defer capture.releaseRetained(arena);
+
+    try std.testing.expect(descriptor.framed_bytes <= 1024);
+    try std.testing.expect(hasContentDigest(descriptor.handle));
+
+    const page = try readAgentPageManaged(alloc, &capability, descriptor.handle, 0, 4096);
+    defer alloc.free(page);
+    try std.testing.expect(std.mem.find(u8, page, "replay byte limit reached") != null);
+    const first_notice = std.mem.find(u8, page, "replay byte limit reached").?;
+    try std.testing.expect(std.mem.findPos(u8, page, first_notice + 1, "replay byte limit reached") == null);
 }

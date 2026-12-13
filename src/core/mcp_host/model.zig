@@ -190,7 +190,11 @@ pub const Catalog = struct {
             for (l.tools) |*tool| {
                 if (!access.allowsTool(c.generation, tool.prefixed_name)) continue;
                 if (!try tool_search.searchable(scratch.allocator(), permission_rules, s.name, tool)) continue;
-                try candidates.append(scratch.allocator(), .{ .server_name = s.name, .instructions = try c.runtime.instructions(scratch.allocator(), i), .tool = tool, .binding = c.bindingLocked(i, tool.*) });
+                const is_always_loaded = if (s.always_loaded_tools) |explicit|
+                    @import("../mcp/mcp_contract.zig").preloadSelectionContains(explicit, tool.original_name)
+                else
+                    false;
+                try candidates.append(scratch.allocator(), .{ .server_name = s.name, .instructions = try c.runtime.instructions(scratch.allocator(), i), .tool = tool, .binding = c.bindingLocked(i, tool.*), .always_loaded = is_always_loaded });
             }
         }
         return tool_search.rank(alloc, candidates.items, request, limits, null);
@@ -245,7 +249,7 @@ pub const Catalog = struct {
                 if (!@import("../mcp/mcp_contract.zig").preloadSelectionContains(s.always_loaded_tools, tool.original_name)) continue;
                 if (permissions.rulesDenyAllTargetsForPermission(permission_rules, tool.prefixed_name)) continue;
                 if (!access.allowsTool(c.generation, tool.prefixed_name)) continue;
-                try loaded.add(alloc, tool.*, instructions, c.bindingLocked(i, tool.*), limits);
+                try loaded.addWithExplicit(alloc, tool.*, instructions, c.bindingLocked(i, tool.*), limits, s.always_loaded_tools != null);
             }
         }
         return loaded.finish(alloc);

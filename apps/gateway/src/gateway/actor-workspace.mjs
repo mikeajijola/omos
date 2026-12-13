@@ -157,6 +157,81 @@ export function refreshProvisionedActorMcpConfigs({
   return { scanned: homes.length, updated };
 }
 
+export const UI_HOST_LOG_MAX_BYTES = 25 * 1024 * 1024;
+export const UI_HOST_LOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * Bounded startup retention pruning for stale or oversized `.fx/ui-host/*.ndjson`
+ * files across the host home and all provisioned actor homes. Leaves small
+ * recent files untouched and never follows symlinks.
+ */
+export function pruneUiHostLogs({
+  baseHomeDir = null,
+  maxBytes = UI_HOST_LOG_MAX_BYTES,
+  maxAgeMs = UI_HOST_LOG_MAX_AGE_MS,
+  activeGraceMs = 0,
+  maxFilesPerDir = 5000,
+  now = Date.now(),
+} = {}) {
+  const resolvedBase = path.resolve(
+    baseHomeDir || process.env.HOME || os.homedir(),
+  );
+  const logDirs = [
+    path.join(resolvedBase, ".fx", "ui-host"),
+    ...listProvisionedActorHomes(resolvedBase).map((homeDir) =>
+      path.join(homeDir, ".fx", "ui-host"),
+    ),
+  ];
+  let scanned = 0;
+  let removed = 0;
+  let reclaimedBytes = 0;
+  const prunedFiles = [];
+
+  for (const dirPath of logDirs) {
+    if (!fs.existsSync(dirPath)) continue;
+    let entries;
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    let inspectedInDir = 0;
+    for (const entry of entries) {
+      if (inspectedInDir >= maxFilesPerDir) break;
+      if (!entry.isFile() || entry.isSymbolicLink()) continue;
+      if (!entry.name.endsWith(".ndjson")) continue;
+      inspectedInDir += 1;
+      scanned += 1;
+      const fullPath = path.join(dirPath, entry.name);
+      let stat;
+      try {
+        stat = fs.lstatSync(fullPath);
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+      } catch {
+        continue;
+      }
+      const ageMs = Math.max(0, now - stat.mtimeMs);
+      const isTooOld = ageMs > maxAgeMs;
+      const isOversized =
+        stat.size > maxBytes && (activeGraceMs <= 0 || ageMs >= activeGraceMs);
+      if (!isTooOld && !isOversized) continue;
+      try {
+        fs.unlinkSync(fullPath);
+        removed += 1;
+        reclaimedBytes += stat.size;
+        prunedFiles.push(fullPath);
+      } catch {}
+    }
+  }
+
+  return {
+    scanned,
+    removed,
+    reclaimedBytes,
+    prunedFiles,
+  };
+}
+
 const activeActorInits = new Map();
 
 export function toCompanySafeActorIdentity(raw) {

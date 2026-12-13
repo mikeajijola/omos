@@ -916,7 +916,28 @@ pub const Reducer = struct {
     fn accept_tools(self: *Reducer, value: std.json.Value) Error!void {
         if (value != .array) return error.InvalidChunk;
         if (value.array.items.len > self.limits.tool_calls) return error.TooManyTools;
-        if (value.array.items.len != 0 and self.choice == .none) return error.UnexpectedToolCall;
+        if (value.array.items.len != 0 and self.choice == .none) {
+            // Preserve the first rejected tool name for stream diagnostics before failing.
+            if (value.array.items[0] == .object) {
+                if (non_null(value.array.items[0].object, "function")) |fn_val| {
+                    if (fn_val == .object) {
+                        if (non_null(fn_val.object, "name")) |name_val| {
+                            if (name_val == .string and name_val.string.len > 0) {
+                                const copy_len = @min(name_val.string.len, @min(max_name_bytes, self.limits.identity_bytes));
+                                if (self.tools.items.len == 0) {
+                                    self.tools.append(self.alloc, .{}) catch {};
+                                }
+                                if (self.tools.items.len > 0) {
+                                    self.tools.items[0].name.clearRetainingCapacity();
+                                    self.tools.items[0].name.appendSlice(self.alloc, name_val.string[0..copy_len]) catch {};
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return error.UnexpectedToolCall;
+        }
         for (value.array.items, 0..) |item, delta_index| {
             const delta = try object(item);
             // Gemini sends complete calls without indexes. They can be appended
@@ -1206,6 +1227,18 @@ test "chat completions retain bounded rejected tool identity diagnostics" {
     try std.testing.expectEqualStrings("not_advertised", diagnostic.?.name());
     try std.testing.expectEqual(.unadvertised, diagnostic.?.kind);
     try std.testing.expect(diagnostic.?.advertised_count > 0);
+}
+
+test "chat completions retain rejected tool name on UnexpectedToolCall when tool_choice is none" {
+    const bytes = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"hallucinated_tool\",\"arguments\":\"{}\"}}]}}]}\n\n";
+    var source = std.Io.Reader.fixed(bytes);
+    var cancelled = std.atomic.Value(bool).init(false);
+    var diagnostic: ?stream_provider.ToolIdentityFailure = null;
+    var request = test_tool_request();
+    request.tool_choice = .none;
+    try std.testing.expectError(error.UnexpectedToolCall, consume_stream_diagnostic(std.testing.allocator, &source, request, .{}, null, &cancelled, &diagnostic));
+    try std.testing.expectEqualStrings("hallucinated_tool", diagnostic.?.name());
+    try std.testing.expectEqual(.unadvertised, diagnostic.?.kind);
 }
 
 test "chat completions retain bounded malformed and missing tool name diagnostics" {

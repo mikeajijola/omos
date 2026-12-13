@@ -195,6 +195,7 @@ pub const FakeCompletion = struct {
     stream_error: ?anyerror = null,
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
+    tool_identity_failure: ?agent_stream_provider.ToolIdentityFailure = null,
     chunks: []const []const u8 = &.{},
     reasoning_chunks: []const []const u8 = &.{},
     content: ?[]const u8 = null,
@@ -306,6 +307,9 @@ pub const FakeGateway = struct {
         request.delivery.markPossiblySent();
 
         if (completion.stream_error) |err| {
+            if (completion.tool_identity_failure) |failure| {
+                request.attempt_evidence.tool_identity_failure = failure;
+            }
             recordNetworkFailureEvidence(request, err);
             return err;
         }

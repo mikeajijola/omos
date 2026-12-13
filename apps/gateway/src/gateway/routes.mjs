@@ -198,7 +198,7 @@ export function eventStream(
   session,
   turn,
   sessions,
-  { replay = false } = {},
+  { replay = false, heartbeatIntervalMs = 15_000 } = {},
 ) {
   res.writeHead(200, {
     "content-type": "text/event-stream",
@@ -218,6 +218,16 @@ export function eventStream(
           ...(turn.repoId ? { repoId: turn.repoId } : {}),
         };
   let closed = false;
+  let keepalive = null;
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    if (keepalive) {
+      clearInterval(keepalive);
+      keepalive = null;
+    }
+    sessions.off("update", listener);
+  };
   if (session) emit("session", { conversationId: session, ...meta });
   const listener = (updated, event) => {
     if (updated !== turn || closed) return;
@@ -235,8 +245,7 @@ export function eventStream(
           r.batchId === event.data.request_id,
       );
     if (event.data.type === "turn_end" || isActiveInput) {
-      closed = true;
-      sessions.off("update", listener);
+      stop();
       res.end();
     }
   };
@@ -254,8 +263,7 @@ export function eventStream(
     });
   } else for (const event of turn.events) listener(turn, event);
   if (turn.status === "waiting") {
-    closed = true;
-    sessions.off("update", listener);
+    stop();
     res.end();
   }
   if (turn.status === "completed" || turn.status === "failed") {
@@ -270,13 +278,29 @@ export function eventStream(
               message: sessions.message(turn),
             },
       );
-    closed = true;
-    sessions.off("update", listener);
+    stop();
     res.end();
   }
+  if (!closed) {
+    const intervalMs =
+      Number.isFinite(heartbeatIntervalMs) && heartbeatIntervalMs > 0
+        ? heartbeatIntervalMs
+        : 15_000;
+    keepalive = setInterval(() => {
+      if (closed || res.destroyed || res.writableEnded) {
+        stop();
+        return;
+      }
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        stop();
+      }
+    }, intervalMs);
+    keepalive.unref?.();
+  }
   res.on("close", () => {
-    closed = true;
-    sessions.off("update", listener);
+    stop();
   });
 }
 

@@ -849,7 +849,14 @@ pub fn assess(alloc: std.mem.Allocator, provider: streams.Provider, input: Input
             continue;
         }
         if (decision.disposition == .blocked) {
-            const notice = try alloc.print("Work contract blocked: {s}", .{assessment.value.obligations[0].note});
+            var blocked_note = assessment.value.obligations[0].note;
+            for (assessment.value.obligations) |obligation| {
+                if (obligation.status == .blocked) {
+                    blocked_note = obligation.note;
+                    break;
+                }
+            }
+            const notice = try alloc.print("Work contract blocked: {s}", .{blocked_note});
             alloc.free(decision.feedback);
             decision.feedback = notice;
         }

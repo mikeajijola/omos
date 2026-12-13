@@ -15,11 +15,103 @@ const trust_tier = @import("../permissions/trust_tier.zig");
 const version = "omos.ui-host/v1";
 const host_capabilities = &[_][]const u8{ "schedule_series_v1", "contract_channels_v1", "trust_tiers_v1", "quarantined_reader_v1" };
 const alloc = std.heap.c_allocator;
+pub const max_turn_journal_bytes: u64 = 16 * 1024 * 1024;
+const journal_terminal_reserve_bytes: u64 = 4096;
 
 pub const Runner = struct {
     context: *anyopaque,
     prompt: *const fn (*anyopaque, []const [:0]const u8, *interaction.Host) anyerror!u8,
     snapshot: *const fn (*anyopaque, std.mem.Allocator, []const [:0]const u8) anyerror![]const u8,
+};
+
+const TurnJournal = struct {
+    file: std.Io.File,
+    position: u64 = 0,
+    cursor: usize = 0,
+    max_bytes: u64 = max_turn_journal_bytes,
+    truncated: bool = false,
+
+    fn isTerminalEventKind(kind: []const u8) bool {
+        return std.mem.eql(u8, kind, "turn_end") or
+            std.mem.eql(u8, kind, "error") or
+            std.mem.eql(u8, kind, "background_outcome");
+    }
+
+    fn writeLine(self: *TurnJournal, line: []const u8) !void {
+        var buffer: [4096]u8 = undefined;
+        var writer = self.file.writer(io.getIo(), &buffer);
+        writer.pos = self.position;
+        try writer.interface.writeAll(line);
+        try writer.interface.writeByte('\n');
+        try writer.interface.flush();
+        try self.file.sync(io.getIo());
+        self.position += line.len + 1;
+        self.cursor += 1;
+    }
+
+    /// Appends one NDJSON event while enforcing `max_bytes`. Returns the owned
+    /// serialized line written (caller frees), or null when dropped after cap.
+    fn append(
+        self: *TurnJournal,
+        line_alloc: std.mem.Allocator,
+        turn_id: []const u8,
+        kind: []const u8,
+        event_value: std.json.Value,
+    ) !?[]u8 {
+        const terminal = isTerminalEventKind(kind);
+        if (self.truncated and !terminal) return null;
+
+        const line = try std.json.Stringify.valueAlloc(line_alloc, .{
+            .version = version,
+            .type = "event",
+            .turn = turn_id,
+            .cursor = self.cursor + 1,
+            .timestamp_ms = io.milliTimestamp(),
+            .data = event_value,
+        }, .{});
+        errdefer line_alloc.free(line);
+
+        const needed: u64 = @as(u64, line.len) + 1;
+        if (terminal) {
+            if (self.position + needed <= self.max_bytes) {
+                try self.writeLine(line);
+                return line;
+            }
+            line_alloc.free(line);
+            return null;
+        }
+
+        const reserve: u64 = @min(journal_terminal_reserve_bytes, self.max_bytes / 4);
+        const soft_limit: u64 = self.max_bytes -| reserve;
+        if (self.position + needed <= soft_limit) {
+            try self.writeLine(line);
+            return line;
+        }
+
+        line_alloc.free(line);
+        self.truncated = true;
+        const notice = try std.json.Stringify.valueAlloc(line_alloc, .{
+            .version = version,
+            .type = "event",
+            .turn = turn_id,
+            .cursor = self.cursor + 1,
+            .timestamp_ms = io.milliTimestamp(),
+            .data = .{
+                .type = "notice",
+                .code = "journal_truncated",
+                .text = "Turn event journal reached its byte cap; further verbose events omitted.",
+                .max_bytes = self.max_bytes,
+            },
+        }, .{});
+        errdefer line_alloc.free(notice);
+        const notice_needed: u64 = @as(u64, notice.len) + 1;
+        if (self.position + notice_needed <= self.max_bytes) {
+            try self.writeLine(notice);
+            return notice;
+        }
+        line_alloc.free(notice);
+        return null;
+    }
 };
 
 const Job = struct {
@@ -32,9 +124,7 @@ const Job = struct {
     exit_code: u8 = 0,
     error_code: ?[]const u8 = null,
     execution_lease: ?workspace.ExecutionLease = null,
-    journal: std.Io.File,
-    position: u64 = 0,
-    cursor: usize = 0,
+    journal: TurnJournal,
     attention_seen: bool = false,
     channel_session: ?[]const u8 = null,
     trust_policy: trust_tier.Policy = .{},
@@ -46,25 +136,17 @@ const Job = struct {
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, data, .{});
         defer parsed.deinit();
         const model = @import("../workspace/definition.zig");
-        if (std.mem.eql(u8, model.text(parsed.value, "type"), "result")) {
+        const kind = model.text(parsed.value, "type");
+        if (std.mem.eql(u8, kind, "result")) {
             if (model.field(parsed.value, "data")) |result| {
                 const code = model.text(result, "error");
                 if (code.len > 0) self.error_code = try alloc.dupe(u8, code);
             }
         }
-        const line = try std.json.Stringify.valueAlloc(alloc, .{ .version = version, .type = "event", .turn = self.id, .cursor = self.cursor + 1, .timestamp_ms = io.milliTimestamp(), .data = parsed.value }, .{});
-        defer alloc.free(line);
-        var buffer: [4096]u8 = undefined;
-        var writer = self.journal.writer(io.getIo(), &buffer);
-        writer.pos = self.position;
-        try writer.interface.writeAll(line);
-        try writer.interface.writeByte('\n');
-        try writer.interface.flush();
-        try self.journal.sync(io.getIo());
-        self.position += line.len + 1;
-        self.cursor += 1;
-        if (std.mem.eql(u8, @import("../workspace/definition.zig").text(parsed.value, "type"), "session")) {
-            const session = @import("../workspace/definition.zig").text(parsed.value, "session_id");
+        const emitted_line = try self.journal.append(alloc, self.id, kind, parsed.value);
+        defer if (emitted_line) |line| alloc.free(line);
+        if (std.mem.eql(u8, kind, "session")) {
+            const session = model.text(parsed.value, "session_id");
             if (!safeSessionId(session)) return error.InvalidSessionId;
             if (std.mem.startsWith(u8, self.id, "command-") and self.channel_session == null) self.channel_session = try alloc.dupe(u8, session);
             const digest = try workspace.hash(alloc, session);
@@ -75,8 +157,7 @@ const Job = struct {
             defer alloc.free(index_bytes);
             try io.writeFileAtomic(alloc, index_path, index_bytes);
         }
-        try output(line);
-        const kind = model.text(parsed.value, "type");
+        if (emitted_line) |line| try output(line);
         const attention = std.mem.eql(u8, kind, "input_required") or std.mem.eql(u8, kind, "input_resolved");
         if (attention or (self.attention_seen and std.mem.eql(u8, kind, "turn_end"))) {
             self.attention_seen = true;
@@ -88,7 +169,7 @@ const Job = struct {
                 var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
                 defer arena.deinit();
                 if (workspace.Manager.bound(arena.allocator())) |bound| {
-                    if (bound) |manager| manager.retainAttentionEvent(self.id, self.cursor, parsed.value) catch {};
+                    if (bound) |manager| manager.retainAttentionEvent(self.id, self.journal.cursor, parsed.value) catch {};
                 } else |_| {}
             }
         }
@@ -100,7 +181,7 @@ const Job = struct {
     }
 
     fn perform(self: *Job) void {
-        defer self.journal.unlock(io.getIo());
+        defer self.journal.file.unlock(io.getIo());
         defer if (self.execution_lease) |lease| {
             lease.release();
             self.execution_lease = null;
@@ -125,7 +206,7 @@ const Job = struct {
 
     fn destroy(self: *Job) void {
         self.ui.deinit();
-        self.journal.close(io.getIo());
+        self.journal.file.close(io.getIo());
         for (self.args) |arg| alloc.free(arg);
         alloc.free(self.args);
         alloc.free(self.id);
@@ -424,7 +505,7 @@ const Server = struct {
         errdefer if (execution_lease) |lease| lease.release();
         const job = try alloc.create(Job);
         errdefer alloc.destroy(job);
-        job.* = .{ .server = self, .id = owned_id, .request_hash = owned_hash, .args = owned_args, .ui = .{ .context = job, .emit_fn = Job.emit, .coordinator_mode = policy.allowsPersonalFossil() and request.coordinator and background_run == null and scheduled == null and !std.mem.eql(u8, io.getenv("OMOS_COORDINATOR") orelse "", "0"), .execution_lease_held = execution_lease != null }, .journal = journal, .execution_lease = execution_lease, .trust_policy = policy };
+        job.* = .{ .server = self, .id = owned_id, .request_hash = owned_hash, .args = owned_args, .ui = .{ .context = job, .emit_fn = Job.emit, .coordinator_mode = policy.allowsPersonalFossil() and request.coordinator and background_run == null and scheduled == null and !std.mem.eql(u8, io.getenv("OMOS_COORDINATOR") orelse "", "0"), .execution_lease_held = execution_lease != null }, .journal = .{ .file = journal }, .execution_lease = execution_lease, .trust_policy = policy };
         if (policy.allowsPersonalFossil() and std.mem.startsWith(u8, id, "command-")) {
             const manager = (try workspace.Manager.bound(arena)) orelse return error.NoFossilWorkspace;
             const command = try channels.loadCommand(manager, id);
@@ -878,4 +959,69 @@ test "UI host advertises trust_tiers_v1 and quarantined_reader_v1 and validates 
         const bad_prompt = try std.json.parseFromSliceLeaky(Server.Prompt, arena, bad_json, .{});
         try std.testing.expectError(error.InvalidTrustTier, Server.preparePromptArgs(arena, bad_prompt));
     }
+}
+
+test "UI host turn journal caps runaway NDJSON writes with one truncation notice and preserves turn_end" {
+    const test_alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const file = try tmp.dir.createFile(std.testing.io, "runaway-turn.ndjson", .{ .read = true });
+    defer file.close(std.testing.io);
+
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024), max_turn_journal_bytes);
+
+    var journal: TurnJournal = .{
+        .file = file,
+        .max_bytes = 2048,
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(test_alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const delta_val = try parse(arena, "{\"type\":\"text_delta\",\"text\":\"\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\\"}");
+    var emitted_count: usize = 0;
+    var notice_count: usize = 0;
+    for (0..200) |_| {
+        if (try journal.append(test_alloc, "turn-cap-test", "text_delta", delta_val)) |line| {
+            defer test_alloc.free(line);
+            emitted_count += 1;
+            if (std.mem.find(u8, line, "\"code\":\"journal_truncated\"") != null) {
+                notice_count += 1;
+            }
+        }
+    }
+    try std.testing.expect(journal.truncated);
+    try std.testing.expect(emitted_count > 1);
+    try std.testing.expectEqual(@as(usize, 1), notice_count);
+
+    // Compact terminal turn_end still fits inside the reserved headroom.
+    const end_val = try parse(arena, "{\"type\":\"turn_end\",\"exit_code\":0}");
+    const end_line = (try journal.append(test_alloc, "turn-cap-test", "turn_end", end_val)) orelse
+        return error.TestExpectedTurnEnd;
+    defer test_alloc.free(end_line);
+    try std.testing.expect(std.mem.find(u8, end_line, "\"type\":\"turn_end\"") != null);
+
+    const stat = try file.stat(std.testing.io);
+    try std.testing.expect(stat.size <= journal.max_bytes);
+    try std.testing.expectEqual(journal.position, stat.size);
+
+    const raw = try tmp.dir.readFileAlloc(std.testing.io, "runaway-turn.ndjson", test_alloc, .limited(4096));
+    defer test_alloc.free(raw);
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, raw, "\n"), '\n');
+    var parsed_notices: usize = 0;
+    var saw_turn_end = false;
+    while (lines.next()) |line| {
+        const entry = try parse(arena, line);
+        const data = @import("../workspace/definition.zig").field(entry, "data").?;
+        if (std.mem.eql(u8, @import("../workspace/definition.zig").text(data, "code"), "journal_truncated")) {
+            parsed_notices += 1;
+        }
+        if (std.mem.eql(u8, @import("../workspace/definition.zig").text(data, "type"), "turn_end")) {
+            saw_turn_end = true;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), parsed_notices);
+    try std.testing.expect(saw_turn_end);
 }

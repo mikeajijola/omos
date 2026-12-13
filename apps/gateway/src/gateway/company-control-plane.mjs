@@ -27,6 +27,7 @@ const DEFAULT_APPROVE_WAIT_MS = 60_000;
 const GRANT_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const APPROVAL_TTL_MS = 60 * 60 * 1000;
 const MIN_REMAINING_GRANT_MS = 7 * 24 * 60 * 60 * 1000;
+export const FOSSIL_MAX_BUFFER = 32 * 1024 * 1024;
 
 export const ACTOR_PROMOTION_ACTIONS = Object.freeze([
   "discover",
@@ -313,7 +314,7 @@ export class CompanyControlPlane {
     const { stdout, stderr } = await execFileAsync(this.binary, args, {
       env,
       timeout,
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: FOSSIL_MAX_BUFFER,
     });
     const text = String(stdout || "").trim();
     if (!text) {
@@ -372,7 +373,7 @@ export class CompanyControlPlane {
         HOME: this.companyHomeDir,
       },
       timeout: 15_000,
-      maxBuffer: 16 * 1024 * 1024,
+      maxBuffer: FOSSIL_MAX_BUFFER,
       encoding: binaryOutput ? "buffer" : "utf8",
     });
     return stdout;
@@ -1136,7 +1137,12 @@ export class CompanyControlPlane {
       await execFileAsync(
         this.fossilBin,
         ["open", repoPath, "trunk", "--force"],
-        { cwd: checkoutDir, env: fossilEnv, timeout: 15_000 },
+        {
+          cwd: checkoutDir,
+          env: fossilEnv,
+          timeout: 15_000,
+          maxBuffer: FOSSIL_MAX_BUFFER,
+        },
       );
       for (const item of toWrite) {
         const dest = path.join(checkoutDir, item.relPath);
@@ -1147,6 +1153,7 @@ export class CompanyControlPlane {
             cwd: checkoutDir,
             env: fossilEnv,
             timeout: 15_000,
+            maxBuffer: FOSSIL_MAX_BUFFER,
           });
         }
       }
@@ -1161,12 +1168,14 @@ export class CompanyControlPlane {
         cwd: checkoutDir,
         env: fossilEnv,
         timeout: 20_000,
+        maxBuffer: FOSSIL_MAX_BUFFER,
       });
       try {
         await execFileAsync(this.fossilBin, ["close", "--force"], {
           cwd: checkoutDir,
           env: fossilEnv,
           timeout: 10_000,
+          maxBuffer: FOSSIL_MAX_BUFFER,
         });
       } catch {}
       return { committed: true, files: toWrite.map((t) => t.relPath) };

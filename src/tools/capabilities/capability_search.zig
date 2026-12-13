@@ -137,11 +137,18 @@ pub fn call(
     defer mcp_result.deinit(ctx.allocator);
     if (mcp_result.notice) |notice| try tool_dispatch.reportContextNotice(ctx, notice);
 
+    const combined_cap = if (mcp_result.selected_tools.len > 0 and mcp_result.model_output.len > domain_cap)
+        @min(
+            @max(output_cap, mcp_result.model_output.len + (if (skill_result) |*result| result.itemsJson().len else 0) + 1024),
+            @max(ctx.max_tool_result_bytes, 64 * 1024),
+        )
+    else
+        output_cap;
     var combined = combineProjected(
         ctx.allocator,
         if (skill_result) |*result| result else null,
         mcp_result.model_output,
-        output_cap,
+        combined_cap,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return executionFailure(ctx.allocator, "combined", err),

@@ -19,6 +19,7 @@ const mcp_server_instruction_search_bytes = 2 * 1024;
 const mcp_tool_description_search_bytes: usize = 2 * 1024;
 const mcp_tool_schema_search_bytes: usize = 4 * 1024;
 const operation_authority = @import("operation_authority.zig");
+const mcp_contract = @import("mcp_contract.zig");
 const catalog_state = @import("catalog_state.zig");
 const McpTool = catalog_state.McpTool;
 const OperationAccessGuard = operation_authority.Guard;
@@ -86,11 +87,16 @@ pub fn search(
         for (server.tool_catalog.tools.items) |*tool| {
             if (!operation_access.allows(.{ .tool = tool.prefixed_name })) continue;
             if (!try searchable(identity_scratch, permission_rules, server.config.name, tool)) continue;
+            const is_always_loaded = if (server.config.always_loaded_tools) |explicit|
+                mcp_contract.preloadSelectionContains(explicit, tool.original_name)
+            else
+                false;
             candidates[candidate_count] = .{
                 .server_name = server.config.name,
                 .instructions = server.instructions,
                 .tool = tool,
                 .binding = bindingForSnapshot(runtime_generation, server, tool.*),
+                .always_loaded = is_always_loaded,
             };
             witnesses[candidate_count] = if (catalogAuthWitness(server)) |generation| .{ .server = server, .generation = generation } else null;
             candidate_count += 1;
@@ -126,6 +132,7 @@ pub const Candidate = struct {
     instructions: ?[]const u8,
     tool: *const McpTool,
     binding: tool_mcp_runtime.Binding,
+    always_loaded: bool = false,
 };
 
 /// Whether a tool may appear in a search at all: no rule denies it, and the
@@ -230,11 +237,41 @@ pub fn rank(
     }
     alloc.free(full);
 
+    // Prioritize tools explicitly listed in `always_loaded_tools` ahead of
+    // other matches when trimming so they are never evicted under the search
+    // byte cap.
+    var always_loaded_count: usize = 0;
+    for (matches) |m| {
+        if (m.always_loaded) always_loaded_count += 1;
+    }
+    if (always_loaded_count > 0 and always_loaded_count < matches.len) {
+        const reordered = try alloc.alloc(Candidate, matches.len);
+        defer alloc.free(reordered);
+        const reordered_idx = if (matched != null) try alloc.alloc(usize, matches.len) else null;
+        defer if (reordered_idx) |buf| alloc.free(buf);
+        var write_pos: usize = 0;
+        for (matches, 0..) |m, idx| {
+            if (!m.always_loaded) continue;
+            reordered[write_pos] = m;
+            if (reordered_idx) |buf| buf[write_pos] = matched.?.items[idx];
+            write_pos += 1;
+        }
+        for (matches, 0..) |m, idx| {
+            if (m.always_loaded) continue;
+            reordered[write_pos] = m;
+            if (reordered_idx) |buf| buf[write_pos] = matched.?.items[idx];
+            write_pos += 1;
+        }
+        @memcpy(matches, reordered);
+        if (reordered_idx) |buf| @memcpy(matched.?.items, buf);
+    }
+
     var selected_count = matches.len;
     var model_output: ?[]u8 = null;
     while (true) {
         const candidate_cursor = try page.cursorAfter(alloc, selected_count);
         defer if (candidate_cursor) |cursor| alloc.free(cursor);
+        const omitted_any = selected_count < matches.len;
         const candidate = try renderSearchResult(
             alloc,
             matches,
@@ -244,13 +281,9 @@ pub fn rank(
             limits,
             limits.mcp_search_result_bytes,
             observed_bytes,
-            true,
+            omitted_any,
         );
-        if (candidate.len <= effective_bytes) {
-            model_output = candidate;
-            break;
-        }
-        if (selected_count == 0) {
+        if (candidate.len <= effective_bytes or selected_count <= always_loaded_count) {
             model_output = candidate;
             break;
         }
@@ -259,7 +292,7 @@ pub fn rank(
     }
     const output = model_output.?;
     errdefer alloc.free(output);
-    var notice = try renderSearchNotice(alloc, matches, selected_count, limits, observed_bytes, true);
+    var notice = try renderSearchNotice(alloc, matches, selected_count, limits, observed_bytes, selected_count < matches.len);
     errdefer if (notice) |value| alloc.free(value);
     const selected = try selectSearchSchemas(alloc, matches[0..selected_count], limits, &notice);
     return tool_mcp_runtime.SearchResult{ .model_output = output, .notice = notice, .selected_tools = selected };
@@ -287,14 +320,14 @@ fn selectSearchSchemas(alloc: Allocator, matches: []const Candidate, limits: con
         };
         if (payload.notice) |message| try appendSearchNotice(alloc, notice, message);
         if (projection == .rejected) continue;
-        if (payload.model_output.len > remaining) {
+        if (payload.model_output.len > remaining and !match.always_loaded) {
             try appendSearchNotice(alloc, notice, "[context] Additional MCP schemas exceed the search loading budget; narrow the search or select a tool explicitly.");
             break;
         }
         const name = try alloc.dupe(u8, match.tool.prefixed_name);
         errdefer alloc.free(name);
         try selected.append(alloc, .{ .name = name, .schema_json = payload.model_output, .mcp_binding = match.binding });
-        remaining -= payload.model_output.len;
+        remaining -|= payload.model_output.len;
         if (payload.notice) |message| alloc.free(message);
         owned = false;
     }
@@ -597,4 +630,107 @@ test "capability_search preview keeps run's full steering description under a ti
     const rendered = out.written();
     try std.testing.expect(std.mem.indexOf(u8, rendered, steer) != null);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "mcp_description_bytes") == null);
+}
+
+test "MCP search preserves always_loaded_tools under 7936-byte budget in a large catalog" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const always_loaded_names = [_][]const u8{ "run", "tabs", "snapshot", "act", "read", "screenshot" };
+    const extra_names = [_][]const u8{
+        "alpha", "beta",  "gamma", "delta", "epsilon", "zeta",
+        "eta",   "theta", "iota",  "kappa", "lambda",  "mu",
+        "nu",    "xi",
+    };
+
+    const big_run_desc = try alloc.alloc(u8, 6 * 1024);
+    @memset(big_run_desc, 'r');
+    const med_desc = try alloc.alloc(u8, 1200);
+    @memset(med_desc, 'd');
+
+    var tools: std.ArrayList(McpTool) = .empty;
+    // Place non-always-loaded tools first to ensure priority reordering works.
+    for (extra_names) |name| {
+        try tools.append(alloc, .{
+            .original_name = name,
+            .prefixed_name = try alloc.print("mcp_browseros-neo_{s}", .{name}),
+            .description = try alloc.print("Browser helper {s} {s}", .{ name, med_desc }),
+            .input_schema_json = try alloc.dupe(u8, "{\"type\":\"object\"}"),
+            .tags = &.{},
+        });
+    }
+    for (always_loaded_names) |name| {
+        const desc = if (std.mem.eql(u8, name, "run"))
+            try alloc.print("Run browser script {s}", .{big_run_desc})
+        else
+            try alloc.print("Browser action {s} {s}", .{ name, med_desc });
+        try tools.append(alloc, .{
+            .original_name = name,
+            .prefixed_name = try alloc.print("mcp_browseros-neo_{s}", .{name}),
+            .description = desc,
+            .input_schema_json = try alloc.dupe(u8, "{\"type\":\"object\"}"),
+            .tags = &.{},
+        });
+    }
+
+    var candidates: std.ArrayList(Candidate) = .empty;
+    for (tools.items) |*tool| {
+        const is_always = mcp_contract.preloadSelectionContains(&always_loaded_names, tool.original_name);
+        try candidates.append(alloc, .{
+            .server_name = "browseros-neo",
+            .instructions = null,
+            .tool = tool,
+            .binding = .{
+                .runtime_generation = 1,
+                .connection_generation = 1,
+                .catalog_generation = 1,
+                .auth_generation = 1,
+            },
+            .always_loaded = is_always,
+        });
+    }
+
+    var limits: context_limits.Values = .{};
+    limits.mcp_search_result_bytes = .{ .value = .{ .bytes = 7936 }, .source = .compiled_default };
+
+    const prepared = try @import("../shared/lexical_relevance.zig").prepare("");
+    const request: capability_retrieval.Request = .{
+        .query = &prepared,
+        .kind = .mcp,
+        .limit = capability_retrieval.max_limit,
+        .relevance_policy = .intent,
+    };
+
+    var result = try rank(alloc, candidates.items, request, limits, null);
+    defer result.deinit(alloc);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.model_output, .{});
+    defer parsed.deinit();
+    const returned_tools = parsed.value.object.get("tools").?.array.items;
+
+    // Every explicitly configured always_loaded tool must survive both search output and selected schemas.
+    for (always_loaded_names) |expected_short| {
+        const expected = try alloc.print("mcp_browseros-neo_{s}", .{expected_short});
+        var in_output = false;
+        for (returned_tools) |entry| {
+            if (std.mem.eql(u8, entry.object.get("name").?.string, expected)) {
+                in_output = true;
+                break;
+            }
+        }
+        try std.testing.expect(in_output);
+
+        var in_selected = false;
+        for (result.selected_tools) |selected| {
+            if (std.mem.eql(u8, selected.name, expected)) {
+                in_selected = true;
+                break;
+            }
+        }
+        try std.testing.expect(in_selected);
+    }
+
+    // Regular tools were evicted to honor the tight 7936-byte cap.
+    try std.testing.expect(returned_tools.len == always_loaded_names.len);
 }

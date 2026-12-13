@@ -215,13 +215,21 @@ locals {
           path /api/branding /api/branding/logo
         }
         handle @public_branding {
-          reverse_proxy gateway:3220
+          reverse_proxy gateway:3220 {
+            transport http {
+              keepalive 60s
+            }
+          }
         }
         @api_bearer {
           header_regexp Authorization (?i)^Bearer\s+\S+
         }
         handle @api_bearer {
-          reverse_proxy gateway:3220
+          reverse_proxy gateway:3220 {
+            transport http {
+              keepalive 60s
+            }
+          }
         }
         handle {
           forward_auth telegram-bot:8090 {
@@ -229,7 +237,11 @@ locals {
             header_up X-Forwarded-Host {host}
             copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
           }
-          reverse_proxy gateway:3220
+          reverse_proxy gateway:3220 {
+            transport http {
+              keepalive 60s
+            }
+          }
         }
       }
 
@@ -255,7 +267,11 @@ locals {
           header_up X-Forwarded-Host {host}
           copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
         }
-        reverse_proxy gateway:3220
+        reverse_proxy gateway:3220 {
+          transport http {
+            keepalive 60s
+          }
+        }
       }
     }
 
@@ -293,6 +309,9 @@ locals {
         handle @admin_public_branding {
           reverse_proxy gateway:3220 {
             header_up X-Forwarded-Host {host}
+            transport http {
+              keepalive 60s
+            }
           }
         }
         @api_bearer {
@@ -301,6 +320,9 @@ locals {
         handle @api_bearer {
           reverse_proxy gateway:3220 {
             header_up X-Forwarded-Host {host}
+            transport http {
+              keepalive 60s
+            }
           }
         }
         handle {
@@ -310,6 +332,9 @@ locals {
           }
           reverse_proxy gateway:3220 {
             header_up X-Forwarded-Host {host}
+            transport http {
+              keepalive 60s
+            }
           }
         }
       }
@@ -321,6 +346,9 @@ locals {
         }
         reverse_proxy gateway:3220 {
           header_up X-Forwarded-Host {host}
+          transport http {
+            keepalive 60s
+          }
         }
       }
     }
@@ -337,7 +365,7 @@ locals {
             endpoint: $${LITESTREAM_S3_ENDPOINT}
             region: $${LITESTREAM_S3_REGION}
             force-path-style: true
-            sync-interval: 1s
+            sync-interval: 5s
             retention: 168h
             snapshot-interval: 6h
       - path: /data/omos-home/.fx/instances/personal.fossil
@@ -349,7 +377,7 @@ locals {
             endpoint: $${LITESTREAM_S3_ENDPOINT}
             region: $${LITESTREAM_S3_REGION}
             force-path-style: true
-            sync-interval: 1s
+            sync-interval: 5s
             retention: 168h
             snapshot-interval: 6h
   YAML
@@ -1203,7 +1231,7 @@ resource "kubernetes_stateful_set_v1" "gateway" {
                 printf '        endpoint: $${LITESTREAM_S3_ENDPOINT}\n' >> "$tmp_cfg"
                 printf '        region: $${LITESTREAM_S3_REGION}\n' >> "$tmp_cfg"
                 printf '        force-path-style: true\n' >> "$tmp_cfg"
-                printf '        sync-interval: 1s\n' >> "$tmp_cfg"
+                printf '        sync-interval: 5s\n' >> "$tmp_cfg"
                 printf '        retention: 168h\n' >> "$tmp_cfg"
                 printf '        snapshot-interval: 6h\n' >> "$tmp_cfg"
               done

@@ -313,24 +313,37 @@ export function buildNeoSurfaceManifests({
               command: ["/usr/bin/tini", "--", "/bin/bash", "-ec"],
               args: [
                 [
-                  "export HOME=/data/home USER=neo DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/neo-xdg XDG_CONFIG_HOME=/data/home/.config XDG_CACHE_HOME=/tmp/neo-cache LANG=C.UTF-8 BROWSERCLAW_DIR=/data/browserclaw BROWSEROS_OUTPUT_DIR=/data/tool-output",
-                  "mkdir -p /data/home/.config/gtk-3.0 /data/home/.config/gtk-4.0 /data/profile /data/downloads /data/tool-output /data/browserclaw /tmp/neo-xdg /tmp/neo-cache /tmp/.X11-unix",
+                  "export HOME=/data/home USER=neo DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/neo-xdg XDG_CONFIG_HOME=/data/home/.config XDG_CACHE_HOME=/tmp/neo-cache LANG=C.UTF-8 BROWSERCLAW_DIR=/data/browserclaw BROWSERCLAW_CONFIG_FILE=/data/home/.config/browserclaw/neo.toml BROWSEROS_OUTPUT_DIR=/data/tool-output",
+                  "mkdir -p /data/home/.config/gtk-3.0 /data/home/.config/gtk-4.0 /data/home/.config/browserclaw /data/profile/Default /data/downloads /data/tool-output /data/browserclaw /tmp/neo-xdg /tmp/neo-cache /tmp/.X11-unix",
                   "chmod 1777 /tmp/.X11-unix 2>/dev/null || true",
                   "ln -sfn /data/downloads /data/home/Downloads",
                   "printf '[Settings]\\ngtk-decoration-layout=:\\n' > /data/home/.config/gtk-3.0/settings.ini",
                   "printf '[Settings]\\ngtk-decoration-layout=:\\n' > /data/home/.config/gtk-4.0/settings.ini",
+                  "printf '[tabs]\\nclose_after_minutes = 525600\\n' > /data/home/.config/browserclaw/neo.toml",
                   'if [ ! -s "/data/profile/Local State" ]; then jq -n \'.browseros.server.allow_remote_in_mcp = true\' > "/data/profile/Local State"; else jq \'.browseros.server.allow_remote_in_mcp = true\' "/data/profile/Local State" > /tmp/ls.tmp && mv /tmp/ls.tmp "/data/profile/Local State"; fi',
+                  'if [ -s "/data/profile/Default/Preferences" ] && jq \'.session.restore_on_startup = 1 | .profile.exit_type = "Normal" | .profile.exited_cleanly = true\' "/data/profile/Default/Preferences" > /tmp/prefs.tmp 2>/dev/null; then mv /tmp/prefs.tmp "/data/profile/Default/Preferences"; else jq -n \'.session.restore_on_startup = 1 | .profile.exit_type = "Normal" | .profile.exited_cleanly = true\' > "/data/profile/Default/Preferences"; fi',
                   "rm -f /data/profile/SingletonLock /data/profile/SingletonSocket /data/profile/SingletonCookie",
                   "Xvnc :1 -geometry 1600x1000 -depth 24 -SecurityTypes None -localhost -rfbport 5900 -AlwaysShared -nolisten tcp &",
                   "for _ in $(seq 1 100); do [ -S /tmp/.X11-unix/X1 ] && break; sleep 0.1; done",
                   "vncconfig -nowin &",
                   "openbox --config-file /etc/neo/openbox-rc.xml &",
                   "websockify --web /usr/share/novnc 6080 localhost:5900 >/dev/null 2>&1 &",
-                  "(for _ in $(seq 1 240); do curl -fsS http://127.0.0.1:9010/system/ready >/dev/null 2>&1 && break; sleep 0.5; done; curl -fsS -X PUT http://127.0.0.1:9010/api/v1/settings/agent -H 'Content-Type: application/json' -d '{\"humanHelpEnabled\":false}' >/dev/null 2>&1 || true) &",
-                  "browserclaw --no-sandbox --disable-browseros-extensions --ignore-gpu-blocklist --disable-gpu-compositing --user-data-dir=/data/profile --no-first-run --no-default-browser-check --password-store=basic --browseros-proxy-port=9010 --browseros-cdp-port=9110 --browseros-server-port=9210 --disable-browseros-server-updater --hide-crash-restore-bubble --start-maximized --disable-pinch --disable-browseros-features=VerticalTabs,HomeButton,SplitTabButton,TabSearchButton,BookmarkEditing,WebAppInstall,AvatarButton,ExtensionsToolbar,NewTabPage &",
-                  "NEO_PID=$!; trap 'kill -TERM \"$NEO_PID\" 2>/dev/null || true' TERM INT; wait \"$NEO_PID\"",
+                  "(for _ in $(seq 1 240); do curl -fsS http://127.0.0.1:9010/system/ready >/dev/null 2>&1 && break; sleep 0.5; done; curl -fsS -X PUT http://127.0.0.1:9010/api/v1/settings/agent -H 'Content-Type: application/json' -d '{\"humanHelpEnabled\":false,\"taskCleanupTipEnabled\":false}' >/dev/null 2>&1 || true) &",
+                  "browserclaw --no-sandbox --disable-browseros-extensions --ignore-gpu-blocklist --disable-gpu-compositing --user-data-dir=/data/profile --no-first-run --no-default-browser-check --password-store=basic --restore-last-session --browseros-proxy-port=9010 --browseros-cdp-port=9110 --browseros-server-port=9210 --disable-browseros-server-updater --hide-crash-restore-bubble --start-maximized --disable-pinch --disable-browseros-features=VerticalTabs,HomeButton,SplitTabButton,TabSearchButton,BookmarkEditing,WebAppInstall,AvatarButton,ExtensionsToolbar,NewTabPage &",
+                  "NEO_PID=$!; trap '/usr/local/bin/neo-quit 9110 >/dev/null 2>&1 || kill -TERM \"$NEO_PID\" 2>/dev/null || true' TERM INT; wait \"$NEO_PID\"",
                 ].join("\n"),
               ],
+              lifecycle: {
+                preStop: {
+                  exec: {
+                    command: [
+                      "/bin/sh",
+                      "-c",
+                      "/usr/local/bin/neo-quit 9110 >/dev/null 2>&1 || true; for _ in $(seq 1 40); do curl -fsS http://127.0.0.1:9110/json/version >/dev/null 2>&1 || break; sleep 0.25; done; sleep 1",
+                    ],
+                  },
+                },
+              },
               securityContext: {
                 allowPrivilegeEscalation: false,
                 capabilities: {
@@ -353,6 +366,10 @@ export function buildNeoSurfaceManifests({
                 {
                   name: "BROWSERCLAW_HOSTED_MODE",
                   value: "0",
+                },
+                {
+                  name: "BROWSERCLAW_CONFIG_FILE",
+                  value: "/data/home/.config/browserclaw/neo.toml",
                 },
                 {
                   name: "OMOS_ACTOR_ID",

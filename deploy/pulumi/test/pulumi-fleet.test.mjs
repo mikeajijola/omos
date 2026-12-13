@@ -872,8 +872,14 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
       assert.ok(lsCfg.includes("meta-path: /tmp/litestream-meta/personal"));
       assert.ok(lsCfg.includes("retention: 168h"));
       assert.ok(lsCfg.includes("snapshot-interval: 6h"));
+      assert.ok(lsCfg.includes("sync-interval: 5s"));
+      assert.equal(lsCfg.includes("sync-interval: 1s"), false);
       assert.equal(lsCfg.includes("/data/workspace/omos/omos.fossil"), false);
       assert.equal(lsCfg.includes("threads.sqlite"), false);
+
+      const caddyCm = findK8s(fleet.resources, "ConfigMap", "caddy-config");
+      assert.ok(caddyCm, `Missing caddy-config ConfigMap for ${cloud}`);
+      assert.ok(String(caddyCm.properties.data.Caddyfile).includes("keepalive 60s"));
 
       const gw = findK8s(fleet.resources, "StatefulSet", "gateway");
       assert.ok(gw, `Missing gateway StatefulSet for ${cloud}`);

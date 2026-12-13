@@ -56,6 +56,8 @@ const server = http.createServer(async (req, res) => {
     send(res, 400, { error: error.message });
   }
 });
+server.keepAliveTimeout = 125_000;
+server.headersTimeout = 130_000;
 await new Promise((resolve, reject) => {
   server.once("error", reject);
   server.listen(port, host, resolve);

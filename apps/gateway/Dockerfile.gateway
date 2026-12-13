@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 \
     jq \
     procps \
+    tini \
     ca-certificates \
     git \
     curl \
@@ -60,4 +61,4 @@ ENV NODE_ENV=production \
 
 EXPOSE 3220
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint.sh"]

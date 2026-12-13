@@ -195,6 +195,31 @@ export async function scheduleBridge(native, request) {
   try {
     return await native.request("schedule-series", seriesParams);
   } catch (error) {
+    const code = String(error?.code || "");
+    const msg = String(error?.message || "");
+    const unsupported =
+      code === "UnsupportedUiMethod" ||
+      code === "MethodNotFound" ||
+      code === "UnsupportedMethod" ||
+      /UnsupportedUiMethod|UnsupportedMethod|MethodNotFound/i.test(msg);
+    if (unsupported && request.method === "GET") {
+      if (request.url?.pathname === "/api/native/schedule-series") {
+        return {
+          version: "omos.schedule-series/v1",
+          revision: "",
+          series: [],
+          supported: false,
+        };
+      }
+      if (request.url?.pathname?.startsWith("/api/native/schedule-series/")) {
+        return {
+          version: "omos.schedule-series/v1",
+          revision: "",
+          series: null,
+          supported: false,
+        };
+      }
+    }
     const messages = {
       WorkspaceRevisionChanged:
         "The calendar changed. Refresh it, then reopen the recurring series.",
@@ -205,6 +230,8 @@ export async function scheduleBridge(native, request) {
         "This work is being published or has finished. Choose an unfinished work contract.",
       InvalidScheduleTime: "Choose a valid start time from 1970 onwards.",
       InvalidCron: "Choose a valid recurrence schedule.",
+      UnsupportedUiMethod:
+        "Recurring work series are not enabled on this workspace host yet.",
       MethodNotFound:
         "Recurring work series are not enabled on this workspace host yet.",
       UnsupportedMethod:

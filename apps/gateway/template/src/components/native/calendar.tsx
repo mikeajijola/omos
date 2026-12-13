@@ -202,6 +202,7 @@ export function Calendar() {
   const [refresh, setRefresh] = useState(0);
   const [notice, setNotice] = useState("");
   const details = useRef<HTMLElement>(null);
+  const seriesSupportedRef = useRef(true);
 
   useEffect(() => {
     if (selection) {
@@ -233,10 +234,15 @@ export function Calendar() {
           read<{ nodes: WorkContract[] }>("/api/work", {
             signal: controller.signal,
           }),
-          read<ScheduleSeriesSnapshot>(
-            `/api/native/schedule-series?${rangeQuery}`,
-            { signal: controller.signal },
-          ).catch(() => null),
+          seriesSupportedRef.current
+            ? read<ScheduleSeriesSnapshot>(
+                `/api/native/schedule-series?${rangeQuery}`,
+                { signal: controller.signal },
+              ).catch(() => null)
+            : Promise.resolve<ScheduleSeriesSnapshot>({
+                series: [],
+                supported: false,
+              }),
           read<CheckinListResponse>(`/api/checkins?${checkinQuery}`, {
             signal: controller.signal,
           }).catch(() => null),
@@ -244,6 +250,9 @@ export function Calendar() {
         if (!controller.signal.aborted) {
           setSnapshot(next);
           setContracts(work.nodes.filter((item) => item.kind === "work"));
+          if (nextSeries?.supported === false) {
+            seriesSupportedRef.current = false;
+          }
           setSeriesSnapshot(nextSeries);
           if (nextCheckins) {
             setCheckins(nextCheckins.checkins || []);
