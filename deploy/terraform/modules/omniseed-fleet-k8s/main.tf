@@ -163,9 +163,10 @@ locals {
   }
 
   admin_cidr_block = length(var.admin_allowed_cidrs) > 0 ? "\n\n\t@blocked not remote_ip ${join(" ", var.admin_allowed_cidrs)}\n\trespond @blocked \"Forbidden\" 403" : ""
+  acme_email_block = local.branding.support_email != "" ? "\n\temail ${local.branding.support_email}" : ""
 
   caddyfile = <<-CADDY
-    {
+    {${local.acme_email_block}
     	log default {
     		exclude http.handlers.reverse_proxy
     	}

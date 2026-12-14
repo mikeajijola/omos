@@ -969,15 +969,19 @@ describe("Caddyfile v2.8+ Clean Proxy Directives", () => {
         .map((l) => (l.startsWith("    ") ? l.slice(4) : l))
         .join("\n") + "\n";
     assertCanonicalCaddyfile(
-      tfBase.replace("${local.admin_cidr_block}", ""),
+      tfBase
+        .replace("${local.acme_email_block}", "")
+        .replace("${local.admin_cidr_block}", ""),
       "deploy/terraform/modules/omniseed-fleet-k8s/main.tf (empty CIDRs)",
     );
     assertCanonicalCaddyfile(
-      tfBase.replace(
-        "${local.admin_cidr_block}",
-        '\n\n\t@blocked not remote_ip 10.0.0.0/8\n\trespond @blocked "Forbidden" 403',
-      ),
-      "deploy/terraform/modules/omniseed-fleet-k8s/main.tf (with CIDRs)",
+      tfBase
+        .replace("${local.acme_email_block}", "\n\temail ops@example.com")
+        .replace(
+          "${local.admin_cidr_block}",
+          '\n\n\t@blocked not remote_ip 10.0.0.0/8\n\trespond @blocked "Forbidden" 403',
+        ),
+      "deploy/terraform/modules/omniseed-fleet-k8s/main.tf (with CIDRs + ACME email)",
     );
 
     // 4. deploy/pulumi/src/k8s.ts renderCaddyfile (with & without adminAllowedCidrs)

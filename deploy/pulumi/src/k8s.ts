@@ -634,9 +634,14 @@ export function renderCaddyfile(config: ResolvedFleetConfig): string {
         ]
       : [];
 
+  const acmeEmailLines = config.branding.supportEmail
+    ? [`\temail ${config.branding.supportEmail}`]
+    : [];
+
   return (
     [
       `{`,
+      ...acmeEmailLines,
       `\tlog default {`,
       `\t\texclude http.handlers.reverse_proxy`,
       `\t}`,
