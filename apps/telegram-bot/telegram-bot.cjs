@@ -11601,6 +11601,57 @@ async function handleUpdate(update) {
   );
 }
 
+const POLLING_BACKOFF_SCHEDULE_MS = [1000, 2000, 5000];
+const POLLING_STARTUP_GRACE_MS = 30_000;
+const TRANSIENT_POLLING_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "ETIMEDOUT",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EPIPE",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
+
+function computePollingBackoffMs(consecutiveFailures) {
+  const idx = Math.max(
+    0,
+    Math.min(
+      Number(consecutiveFailures || 1) - 1,
+      POLLING_BACKOFF_SCHEDULE_MS.length - 1,
+    ),
+  );
+  return POLLING_BACKOFF_SCHEDULE_MS[idx];
+}
+
+function isTransientPollingError(err) {
+  if (!err) return false;
+  const code = String(err.code || err.cause?.code || "").toUpperCase();
+  if (code && TRANSIENT_POLLING_CODES.has(code)) return true;
+  const msg = String(err.message || err).toLowerCase();
+  const causeMsg = String(err.cause?.message || "").toLowerCase();
+  const combined = `${msg} ${causeMsg}`;
+  return (
+    combined.includes("fetch failed") ||
+    combined.includes("econnreset") ||
+    combined.includes("etimedout") ||
+    combined.includes("econnrefused") ||
+    combined.includes("eai_again") ||
+    combined.includes("enotfound") ||
+    combined.includes("socket hang up") ||
+    combined.includes("other side closed") ||
+    combined.includes("network") ||
+    combined.includes("timed out") ||
+    combined.includes("timeout") ||
+    combined.includes("aborted")
+  );
+}
+
 async function startPolling() {
   startNeoAuthServer();
 
@@ -11614,7 +11665,28 @@ async function startPolling() {
   startEventStream();
   startCheckinPoller();
 
-  const me = await tgCall("getMe");
+  const startedAt = Date.now();
+  let me = null;
+  let startupFailures = 0;
+  while (!me) {
+    try {
+      me = await tgCall("getMe");
+    } catch (err) {
+      startupFailures += 1;
+      const delayMs = computePollingBackoffMs(startupFailures);
+      if (isTransientPollingError(err) && startupFailures <= 3) {
+        console.log(
+          `[telegram-bot] waiting for Telegram API during startup (attempt ${startupFailures}, retry in ${delayMs}ms): ${err.message}`,
+        );
+      } else {
+        console.error(
+          `[telegram-bot] startup getMe error (attempt ${startupFailures}, retry in ${delayMs}ms):`,
+          err.message,
+        );
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
   setBotIdentity(me);
   const startupBranding = await getLiveBranding().catch(() => null);
   await tgCall("setMyCommands", {
@@ -11623,6 +11695,7 @@ async function startPolling() {
 
   console.log(`Telegram bot @${me.username} started (gateway mode)...`);
   let offset = 0;
+  let consecutivePollFailures = 0;
   while (true) {
     try {
       const updates = await tgCall("getUpdates", {
@@ -11630,6 +11703,7 @@ async function startPolling() {
         timeout: 25,
         allowed_updates: ["message", "callback_query"],
       });
+      consecutivePollFailures = 0;
       for (const u of updates) {
         offset = u.update_id + 1;
         handleUpdate(u).catch((err) => {
@@ -11637,8 +11711,24 @@ async function startPolling() {
         });
       }
     } catch (err) {
-      console.error("Polling error:", err.message);
-      await new Promise((r) => setTimeout(r, 3000));
+      consecutivePollFailures += 1;
+      const delayMs = computePollingBackoffMs(consecutivePollFailures);
+      const transient = isTransientPollingError(err);
+      const withinStartupGrace =
+        Date.now() - startedAt < POLLING_STARTUP_GRACE_MS;
+      if (transient && (withinStartupGrace || consecutivePollFailures <= 2)) {
+        if (consecutivePollFailures === 2 || !withinStartupGrace) {
+          console.log(
+            `[telegram-bot] transient polling reconnect (#${consecutivePollFailures}, retry in ${delayMs}ms): ${err.message}`,
+          );
+        }
+      } else {
+        console.error(
+          `Polling error (#${consecutivePollFailures}, retry in ${delayMs}ms):`,
+          err.message,
+        );
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
     }
   }
 }
@@ -11802,5 +11892,8 @@ if (require.main === module) {
     notifyGatewayInput,
     runPromptAndStream,
     handleUpdate,
+    POLLING_BACKOFF_SCHEDULE_MS,
+    computePollingBackoffMs,
+    isTransientPollingError,
   };
 }

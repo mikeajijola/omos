@@ -22,11 +22,20 @@ import { compileSource, sha, templateFiles } from "./compiler.mjs";
 import { scheduleBridge } from "./schedule-bridge.mjs";
 import { WorkspaceProfile } from "./local-profile.mjs";
 import {
+  SUMMARY_INTENT_MAX_CHARS,
+  SUMMARY_MAX_EVIDENCE_PATHS,
+  SUMMARY_MAX_HISTORY_FILES,
+  SUMMARY_MAX_STEPS,
+  SUMMARY_STEP_LABEL_MAX_CHARS,
   formatWorkTitle,
+  parseWorkQueryOptions,
   resolveWorkStatus,
   resolveWorkSteps,
   sanitizeWorkObjective,
+  selectSummaryTasks,
   shouldBypassWorkCache,
+  trimWorkAmendments,
+  trimWorkText,
 } from "./gateway/work-status.mjs";
 import { handlePersonalDocumentsRequest } from "./gateway/personal-documents.mjs";
 import { handleWorkspaceExportRequest } from "./gateway/workspace-export.mjs";
@@ -882,7 +891,7 @@ export async function createApplication({
     Number.isFinite(parsedWorkCacheMs) &&
     parsedWorkCacheMs >= 0
       ? parsedWorkCacheMs
-      : 5000;
+      : 10000;
   const workCache = {
     scopes: new Map(),
     ttlMs: workCacheTtlMs,
@@ -1382,6 +1391,7 @@ export async function createApplication({
     if (
       [
         "session",
+        "turn_start",
         "turn_end",
         "tool_end",
         "input_required",
@@ -2653,13 +2663,62 @@ async function routeBridge({
       requestActor.actorId,
       { actorRole: requestActor.role },
     );
-    const turn = await sessions.prompt({
-      ...data,
-      owner: client,
-      actorId: requestActor.actorId,
-      ...(actorBrowserMcpUrl ? { actorBrowserMcpUrl } : {}),
+    const preflight =
+      typeof sessions.preflightPrompt === "function"
+        ? await sessions.preflightPrompt({
+            ...data,
+            actorId: requestActor.actorId,
+          })
+        : { id: data.requestId || randomUUID() };
+    // Flush SSE headers + initial acknowledgement immediately before awaiting
+    // runner acquisition / native prompt dispatch so clients see instant feedback.
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
     });
-    return eventStream(req, res, turn.session, turn, sessions);
+    res.flushHeaders?.();
+    res.write(": connected\n\n");
+    res.write(
+      "data: " +
+        JSON.stringify({
+          type: "turn_accepted",
+          data: {
+            turnId: preflight.id,
+            ...(data.conversationId
+              ? { conversationId: data.conversationId }
+              : {}),
+          },
+        }) +
+        "\n\n",
+    );
+    let turn;
+    try {
+      turn = await sessions.prompt({
+        ...data,
+        requestId: preflight.id,
+        owner: client,
+        actorId: requestActor.actorId,
+        ...(actorBrowserMcpUrl ? { actorBrowserMcpUrl } : {}),
+      });
+    } catch (err) {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(
+          "data: " +
+            JSON.stringify({
+              type: "error",
+              data: { message: err?.message || "Prompt failed" },
+            }) +
+            "\n\n",
+        );
+        res.end();
+      }
+      return;
+    }
+    return eventStream(req, res, turn.session, turn, sessions, {
+      headersAlreadySent: true,
+    });
   }
   if (method === "GET" && pathname === "/api/chat") {
     const id = url.searchParams.get("conversationId");
@@ -2779,6 +2838,7 @@ async function routeBridge({
     return send(res, 200, { ok: true });
   }
   if (method === "GET" && pathname === "/api/work") {
+    const queryOpts = parseWorkQueryOptions(url);
     const isScoped = Boolean(
       requestActor.isScopedEmployee && requestActor.actorId,
     );
@@ -2799,17 +2859,22 @@ async function routeBridge({
       hasActiveWorkers,
       hasActiveTurns,
     });
+    const isDefaultSummary =
+      !queryOpts.detailId &&
+      !queryOpts.includeHistory &&
+      !queryOpts.hasExplicitLimit;
     const ttlMs = workCache?.ttlMs ?? 0;
     const now = Date.now();
     let entry =
       !fresh &&
+      isDefaultSummary &&
       ttlMs > 0 &&
       scopeCache?.entry &&
       scopeCache.entry.expiresAt > now
         ? scopeCache.entry
         : null;
     if (!entry) {
-      if (!fresh && ttlMs > 0 && scopeCache?.inFlight) {
+      if (!fresh && isDefaultSummary && ttlMs > 0 && scopeCache?.inFlight) {
         entry = await scopeCache.inFlight;
       } else {
         const version = scopeCache?.version ?? 0;
@@ -2861,41 +2926,7 @@ async function routeBridge({
               : state.tasks || [];
           const files = state.files || [];
           const evidenceIndex = buildEvidenceIndex(files);
-          const taskEvidenceMap = new Map();
-          const ownedDeliverablePaths = new Set();
-          for (const task of visibleTasks) {
-            const evidencePaths = collectTaskEvidence(task, evidenceIndex);
-            taskEvidenceMap.set(task.id, evidencePaths);
-            if (isScoped && !useActorIsolation) {
-              for (const ep of evidencePaths) {
-                ownedDeliverablePaths.add(ep);
-              }
-            }
-          }
-          const isSharedDeliverable = (file) =>
-            file.startsWith("documents/shared/") ||
-            file.startsWith("artifacts/shared/");
-          const artifactFiles =
-            isScoped && !useActorIsolation
-              ? evidenceIndex.deliverables.filter(
-                  (file) =>
-                    ownedDeliverablePaths.has(file) ||
-                    isSharedDeliverable(file),
-                )
-              : evidenceIndex.deliverables;
-          const artifactIdByPath = new Map(
-            artifactFiles.map((file) => [
-              file,
-              `artifact-${sha(file).slice(0, 16)}`,
-            ]),
-          );
-          const nodes = visibleTasks.map((task) => {
-            const evidencePaths =
-              taskEvidenceMap.get(task.id) ||
-              collectTaskEvidence(task, evidenceIndex);
-            const evidence = evidencePaths.map(
-              (file) => artifactIdByPath.get(file) || file,
-            );
+          const resolvedEntries = visibleTasks.map((task) => {
             const conversationId = sessionFor(task.session);
             const worker = background.workers.get(task.id) || null;
             const liveSession = conversationId
@@ -2907,41 +2938,184 @@ async function routeBridge({
               liveSession,
               liveChecked: true,
             });
-            const rawObjective = String(task?.definition?.objective || "");
-            const cleanObjective =
-              sanitizeWorkObjective(rawObjective) || rawObjective.trim();
-            const cleanTitle =
-              formatWorkTitle(rawObjective, 140) ||
-              rawObjective.slice(0, 140) ||
-              "Workspace task";
-            return {
-              id: task.id,
-              kind: "work",
-              source: "omos",
-              title: cleanTitle,
-              createdAt: new Date(
-                task.created_at_ms || Date.now(),
-              ).toISOString(),
-              metadata: {},
-              content: {
-                intent: cleanObjective,
-                contractVersion: task.definition.version,
-                schedulable:
-                  !task.parent_task_id &&
-                  !["accepted", "publication_pending", "conflict"].includes(
-                    task.state,
-                  ),
-                amendments: task.amendments || [],
-                evidencePaths,
-                status: resolvedStatus,
-                conversationId,
-                steps: resolveWorkSteps({ task, resolvedStatus, worker }),
-                evidence,
-                outcomes: [],
-                owner: "omos",
-              },
-            };
+            return { task, conversationId, worker, resolvedStatus };
           });
+
+          const isSummaryMode =
+            !queryOpts.detailId && !queryOpts.includeHistory;
+          let selectedEntries = resolvedEntries;
+          let totalTasks = resolvedEntries.length;
+          let omittedCompletedTasks = 0;
+
+          if (queryOpts.detailId) {
+            const targetId = queryOpts.detailId;
+            selectedEntries = resolvedEntries.filter(
+              ({ task }) => task.id === targetId,
+            );
+          } else if (isSummaryMode) {
+            const summarySelection = selectSummaryTasks(resolvedEntries, {
+              completedLimit: queryOpts.completedLimit,
+              includeHistory: false,
+            });
+            selectedEntries = summarySelection.selected;
+            totalTasks = summarySelection.totalTasks;
+            omittedCompletedTasks = summarySelection.omittedCompletedTasks;
+          }
+
+          const maxHistoryPerTask = isSummaryMode
+            ? SUMMARY_MAX_HISTORY_FILES
+            : 25;
+          const taskEvidenceMap = new Map();
+          const ownedDeliverablePaths = new Set();
+          const referencedDeliverablePaths = new Set();
+          if (isScoped && !useActorIsolation) {
+            // Preserve scoped deliverable visibility across owned tasks.
+            for (const { task } of resolvedEntries) {
+              const ep = collectTaskEvidence(task, evidenceIndex, {
+                maxHistory: 0,
+                deliverablesOnly: true,
+              });
+              for (const p of ep) ownedDeliverablePaths.add(p);
+            }
+          }
+          for (const { task } of selectedEntries) {
+            const fullEvidencePaths = collectTaskEvidence(task, evidenceIndex, {
+              maxHistory: maxHistoryPerTask,
+            });
+            const effectiveEvidencePaths = isSummaryMode
+              ? fullEvidencePaths.slice(0, SUMMARY_MAX_EVIDENCE_PATHS)
+              : fullEvidencePaths;
+            taskEvidenceMap.set(task.id, effectiveEvidencePaths);
+            for (const ep of effectiveEvidencePaths) {
+              if (
+                ep.startsWith("documents/") ||
+                ep.startsWith("artifacts/")
+              ) {
+                referencedDeliverablePaths.add(ep);
+              }
+            }
+          }
+
+          const isSharedDeliverable = (file) =>
+            file.startsWith("documents/shared/") ||
+            file.startsWith("artifacts/shared/");
+          const allVisibleArtifacts =
+            isScoped && !useActorIsolation
+              ? evidenceIndex.deliverables.filter(
+                  (file) =>
+                    ownedDeliverablePaths.has(file) ||
+                    isSharedDeliverable(file),
+                )
+              : evidenceIndex.deliverables;
+          const artifactIdFor = (file) => `artifact-${sha(file).slice(0, 16)}`;
+
+          let artifactFiles = allVisibleArtifacts;
+          if (queryOpts.detailId) {
+            const targetId = queryOpts.detailId;
+            artifactFiles = allVisibleArtifacts.filter(
+              (file) =>
+                referencedDeliverablePaths.has(file) ||
+                file === targetId ||
+                artifactIdFor(file) === targetId,
+            );
+          } else if (
+            isSummaryMode &&
+            allVisibleArtifacts.length > queryOpts.artifactLimit
+          ) {
+            const kept = new Set();
+            const picked = [];
+            for (const file of allVisibleArtifacts) {
+              if (referencedDeliverablePaths.has(file) && !kept.has(file)) {
+                kept.add(file);
+                picked.push(file);
+              }
+            }
+            const remainingSlots = Math.max(
+              0,
+              queryOpts.artifactLimit - picked.length,
+            );
+            if (remainingSlots > 0) {
+              for (
+                let i = allVisibleArtifacts.length - 1;
+                i >= 0 && picked.length < queryOpts.artifactLimit;
+                i--
+              ) {
+                const file = allVisibleArtifacts[i];
+                if (!kept.has(file)) {
+                  kept.add(file);
+                  picked.push(file);
+                }
+              }
+            }
+            artifactFiles = picked;
+          }
+
+          const artifactIdByPath = new Map(
+            artifactFiles.map((file) => [file, artifactIdFor(file)]),
+          );
+          const nodes = selectedEntries.map(
+            ({ task, conversationId, worker, resolvedStatus }) => {
+              const evidencePaths = taskEvidenceMap.get(task.id) || [];
+              const evidence = evidencePaths.map(
+                (file) => artifactIdByPath.get(file) || file,
+              );
+              const rawObjective = String(task?.definition?.objective || "");
+              const cleanObjective =
+                sanitizeWorkObjective(rawObjective) || rawObjective.trim();
+              const cleanTitle =
+                formatWorkTitle(rawObjective, 140) ||
+                rawObjective.slice(0, 140) ||
+                "Workspace task";
+              const rawSteps = resolveWorkSteps({
+                task,
+                resolvedStatus,
+                worker,
+              });
+              const steps = isSummaryMode
+                ? rawSteps.slice(0, SUMMARY_MAX_STEPS).map((step) => ({
+                    ...step,
+                    label: trimWorkText(
+                      step.label,
+                      SUMMARY_STEP_LABEL_MAX_CHARS,
+                    ),
+                  }))
+                : rawSteps;
+              const amendments = isSummaryMode
+                ? trimWorkAmendments(task.amendments || [])
+                : task.amendments || [];
+              const intent = isSummaryMode
+                ? trimWorkText(cleanObjective, SUMMARY_INTENT_MAX_CHARS)
+                : cleanObjective;
+              return {
+                id: task.id,
+                kind: "work",
+                source: "omos",
+                title: cleanTitle,
+                createdAt: new Date(
+                  task.created_at_ms || Date.now(),
+                ).toISOString(),
+                metadata: {},
+                content: {
+                  intent,
+                  contractVersion: task.definition?.version ?? 1,
+                  schedulable:
+                    !task.parent_task_id &&
+                    !["accepted", "publication_pending", "conflict"].includes(
+                      task.state,
+                    ),
+                  amendments,
+                  evidencePaths,
+                  status: resolvedStatus,
+                  conversationId,
+                  steps,
+                  evidence,
+                  outcomes: [],
+                  owner: "omos",
+                },
+              };
+            },
+          );
+          const artifactTimestamp = new Date().toISOString();
           for (const file of artifactFiles) {
             const isDocument = file.startsWith("documents/");
             nodes.push({
@@ -2949,7 +3123,7 @@ async function routeBridge({
               kind: "artifact",
               source: isDocument ? "Workspace document" : "Workspace artifact",
               title: formatArtifactTitle(file),
-              createdAt: new Date().toISOString(),
+              createdAt: artifactTimestamp,
               metadata: {},
               content: {
                 description: isDocument
@@ -2960,18 +3134,42 @@ async function routeBridge({
               },
             });
           }
-          const json = JSON.stringify({ nodes });
+          const omittedArtifacts = Math.max(
+            0,
+            allVisibleArtifacts.length - artifactFiles.length,
+          );
+          const payload = {
+            nodes,
+            meta: {
+              totalTasks,
+              returnedTasks: selectedEntries.length,
+              omittedCompletedTasks,
+              completedLimit: queryOpts.includeHistory
+                ? null
+                : queryOpts.completedLimit,
+              totalArtifacts: allVisibleArtifacts.length,
+              returnedArtifacts: artifactFiles.length,
+              omittedArtifacts,
+              truncated: omittedCompletedTasks > 0 || omittedArtifacts > 0,
+            },
+          };
+          const json = JSON.stringify(payload);
           const built = {
             json,
             etag: `"${sha(json).slice(0, 32)}"`,
             expiresAt: Date.now() + ttlMs,
           };
-          if (scopeCache && ttlMs > 0 && scopeCache.version === version) {
+          if (
+            isDefaultSummary &&
+            scopeCache &&
+            ttlMs > 0 &&
+            scopeCache.version === version
+          ) {
             scopeCache.entry = built;
           }
           return built;
         })();
-        if (!fresh && ttlMs > 0 && scopeCache) {
+        if (!fresh && isDefaultSummary && ttlMs > 0 && scopeCache) {
           const tracked = compute.finally(() => {
             if (scopeCache.inFlight === tracked) scopeCache.inFlight = null;
           });
@@ -3313,7 +3511,13 @@ function buildEvidenceIndex(files) {
   return { fileSet, deliverables, acceptancesByTask, historyByTask };
 }
 
-function collectTaskEvidence(task, indexOrFiles) {
+const DELIVERABLE_REF_RE = /(?:documents|artifacts)\/[^\s"'<>()[\]{},;]+/g;
+
+function collectTaskEvidence(
+  task,
+  indexOrFiles,
+  { maxHistory = 25, deliverablesOnly = false } = {},
+) {
   const index = Array.isArray(indexOrFiles)
     ? buildEvidenceIndex(indexOrFiles)
     : indexOrFiles;
@@ -3323,12 +3527,6 @@ function collectTaskEvidence(task, indexOrFiles) {
     if (typeof file === "string" && file && !seen.has(file)) seen.add(file);
   };
   const taskId = typeof task?.id === "string" ? task.id : "";
-  let serialized = "";
-  try {
-    serialized = JSON.stringify(task || {});
-  } catch {
-    serialized = "";
-  }
   // 1. Deliverables (documents/ and artifacts/) associated with or referenced by this task
   const explicitRefs = [
     task?.artifacts,
@@ -3355,19 +3553,34 @@ function collectTaskEvidence(task, indexOrFiles) {
       if (candidate && fileSet.has(candidate)) add(candidate);
     }
   }
-  for (const file of deliverables) {
-    if (
-      (taskId && file.includes(taskId)) ||
-      (serialized && serialized.includes(file))
-    )
-      add(file);
+  const objective =
+    typeof task?.definition?.objective === "string"
+      ? task.definition.objective
+      : "";
+  if (objective && (objective.includes("documents/") || objective.includes("artifacts/"))) {
+    DELIVERABLE_REF_RE.lastIndex = 0;
+    let match;
+    while ((match = DELIVERABLE_REF_RE.exec(objective)) !== null) {
+      const candidate = match[0].replace(/[.,:;!?]+$/, "");
+      if (fileSet.has(candidate)) add(candidate);
+    }
+  }
+  if (taskId) {
+    for (const file of deliverables) {
+      if (file.includes(taskId)) add(file);
+    }
+  }
+  if (deliverablesOnly) {
+    return [...seen];
   }
   // 2. Acceptance receipts for this task
   if (taskId) {
     for (const file of acceptancesByTask.get(taskId) || []) add(file);
     // 3. Recent history files for this task (capped to keep /api/work fast on long-running contracts)
-    const historyFiles = historyByTask.get(taskId) || [];
-    for (const file of historyFiles.slice(-25)) add(file);
+    if (maxHistory > 0) {
+      const historyFiles = historyByTask.get(taskId) || [];
+      for (const file of historyFiles.slice(-maxHistory)) add(file);
+    }
     // 4. Task record itself
     const taskRecord = `tasks/${taskId}.json`;
     if (fileSet.has(taskRecord)) add(taskRecord);

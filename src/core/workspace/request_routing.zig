@@ -130,6 +130,41 @@ pub fn classifierPrefersReadOnly(decision: Decision) bool {
     return std.mem.eql(u8, choice, "retrieval") or std.mem.eql(u8, choice, "conversation");
 }
 
+/// Pure threshold policy for advisory classifier route probabilities.
+/// Keeps conservative work thresholds while allowing decisive read-only
+/// classifications (where work probability is low and no browser signal is
+/// present) to skip an extra full-model resolution round-trip.
+pub fn selectRouteFromClassification(
+    decision: classification.Decision,
+    effective_message: []const u8,
+) struct { route: Route, reason: []const u8 } {
+    var chosen: f64 = 0;
+    var alternative: f64 = 0;
+    var work_prob: f64 = 0;
+    for (decision.probabilities) |score| {
+        if (std.mem.eql(u8, score.label, "work")) work_prob = score.probability;
+        if (std.mem.eql(u8, score.label, decision.choice)) {
+            chosen = score.probability;
+        } else {
+            alternative = @max(alternative, score.probability);
+        }
+    }
+    const selected = std.meta.stringToEnum(Route, decision.choice) orelse .unresolved;
+    if (chosen >= 0.65 and chosen - alternative >= 0.25) {
+        return .{ .route = selected, .reason = "choice_threshold_v1" };
+    }
+    const read_only_selected = selected == .conversation or selected == .retrieval;
+    if (read_only_selected and
+        chosen >= 0.55 and
+        chosen - alternative >= 0.25 and
+        work_prob <= 0.15 and
+        !@import("realisation_selection.zig").hasBrowserTaskSignal(effective_message))
+    {
+        return .{ .route = selected, .reason = "readonly_margin_threshold_v1" };
+    }
+    return .{ .route = .unresolved, .reason = "uncertain_choice" };
+}
+
 pub fn decide(alloc: std.mem.Allocator, message: []const u8, history: []const types.ChatMessage, cancel: *std.atomic.Value(bool)) !Decision {
     if (!classification.configured()) return .{ .reason = "classifier_not_configured" };
     const clean_message = userRequestText(message);
@@ -154,7 +189,7 @@ pub fn decide(alloc: std.mem.Allocator, message: []const u8, history: []const ty
         try recent.append(alloc, .{ .role = @tagName(item.role), .text = text });
     }
     const state = try std.json.parseFromSliceLeaky(std.json.Value, alloc, try std.json.Stringify.valueAlloc(alloc, .{ .latest_message = effective_message, .recent_conversation = recent.items, .earlier_context_omitted = start > 0 }, .{}), .{});
-    const result = classification.execute(alloc, .{ .state = state, .questions = &.{ .{
+    const route_question: classification.Question = .{
         .id = "route",
         .instructions = "Classify the latest user request in context and by the capabilities needed. Retrieval can only use workspace_content, read_file, glob_files, grep_files, read_tool_result, classify, capability_search and skill to inspect, summarize, count, list or check existing, past, pending or outstanding local workspace files, ledgers, applications, tasks, company capabilities, skills or conversation records, including recorded task status. Asking about past or outstanding applications or records is retrieval; actually submitting an application, using a browser or any external service tool (even read-only), or creating, editing, executing or cancelling state is work. Work runs under a contract with those capabilities. Resolve short follow-ups from the recent exchange. Choose unresolved when context is insufficient.",
         .choices = &.{
@@ -163,20 +198,23 @@ pub fn decide(alloc: std.mem.Allocator, message: []const u8, history: []const ty
             .{ .label = "work", .description = "Submit an application or perform an action; use a browser or external service tools, including read-only inspection; or create, edit, send, apply, execute, cancel or otherwise change state." },
             .{ .label = "unresolved", .description = "Insufficient context to distinguish information seeking from requested actions." },
         },
-    }, request_plan.question } }, cancel) catch |err| {
+    };
+    const two_questions = [_]classification.Question{ route_question, request_plan.question };
+    const one_question = [_]classification.Question{route_question};
+    const questions: []const classification.Question = if (start == 0) &two_questions else &one_question;
+    const result = classification.execute(alloc, .{ .state = state, .questions = questions }, cancel) catch |err| {
         if (err == error.Cancelled or err == error.OutOfMemory) return err;
         return .{ .reason = try alloc.dupe(u8, @errorName(err)), .context_omitted = start > 0 };
     };
     const decision = result.decisions[0];
-    var chosen: f64 = 0;
-    var alternative: f64 = 0;
-    for (decision.probabilities) |score| {
-        if (std.mem.eql(u8, score.label, decision.choice)) chosen = score.probability else alternative = @max(alternative, score.probability);
-    }
-    // Conservative initial policy, recorded with the decision and evaluated
-    // against real conversation sequences rather than assuming calibration.
-    const selected = std.meta.stringToEnum(Route, decision.choice) orelse .unresolved;
-    return .{ .route = if (chosen >= 0.65 and chosen - alternative >= 0.25) selected else .unresolved, .reason = if (chosen >= 0.65 and chosen - alternative >= 0.25) "choice_threshold_v1" else "uncertain_choice", .classification = result, .context_omitted = start > 0, .capability = if (start == 0) request_plan.select(result) else null };
+    const picked = selectRouteFromClassification(decision, effective_message);
+    return .{
+        .route = picked.route,
+        .reason = picked.reason,
+        .classification = result,
+        .context_omitted = start > 0,
+        .capability = if (start == 0) request_plan.select(result) else null,
+    };
 }
 
 pub fn readTool(name: []const u8) bool {
@@ -633,4 +671,39 @@ test "classifierPrefersReadOnly detects low-confidence retrieval and conversatio
         .reason = "uncertain_choice",
         .classification = .{ .model = "winnow:e4b", .elapsed_ms = 10, .decisions = &.{work_decision} },
     }));
+}
+
+test "selectRouteFromClassification accepts decisive read-only leans while keeping browser and work conservative" {
+    const clear_conv = classification.Decision{
+        .question = "route",
+        .choice = "conversation",
+        .confidence = 0.51,
+        .probabilities = &.{
+            .{ .label = "conversation", .probability = 0.63 },
+            .{ .label = "retrieval", .probability = 0.09 },
+            .{ .label = "work", .probability = 0.05 },
+            .{ .label = "unresolved", .probability = 0.23 },
+        },
+    };
+    const picked_conv = selectRouteFromClassification(clear_conv, "Explain the statutory limitation period.");
+    try std.testing.expectEqual(Route.conversation, picked_conv.route);
+    try std.testing.expectEqualStrings("readonly_margin_threshold_v1", picked_conv.reason);
+
+    // Browser signals must stay unresolved below the primary 0.65 threshold.
+    const picked_browser = selectRouteFromClassification(clear_conv, "Open https://example.com in the browser.");
+    try std.testing.expectEqual(Route.unresolved, picked_browser.route);
+
+    // Non-trivial work probability (> 0.15) stays unresolved below 0.65.
+    const uncertain_work = classification.Decision{
+        .question = "route",
+        .choice = "conversation",
+        .confidence = 0.40,
+        .probabilities = &.{
+            .{ .label = "conversation", .probability = 0.58 },
+            .{ .label = "retrieval", .probability = 0.06 },
+            .{ .label = "work", .probability = 0.20 },
+            .{ .label = "unresolved", .probability = 0.16 },
+        },
+    };
+    try std.testing.expectEqual(Route.unresolved, selectRouteFromClassification(uncertain_work, "Update the plan.").route);
 }

@@ -292,6 +292,7 @@ export class CompanyControlPlane {
     this.serveRestartAttempts = 0;
     this._adminChain = Promise.resolve();
     this._actorConfigCache = new Map();
+    this._actorHomeSyncState = new Map();
     this._supportsRubricGrantPath = true;
   }
 
@@ -2087,6 +2088,8 @@ export class CompanyControlPlane {
       }
     }
 
+    this._recordActorHomeSyncFingerprint(targetHomeDir, Boolean(personalRepo && fs.existsSync(personalRepo)));
+
     return {
       homeDir: targetHomeDir,
       filesMaterialized,
@@ -2095,13 +2098,65 @@ export class CompanyControlPlane {
     };
   }
 
-  async syncApprovedCapabilitiesToActorHome(actorHomeDir) {
+  _companyRepoFingerprint() {
+    try {
+      const st = fs.statSync(this.companyRepoPath);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return null;
+    }
+  }
+
+  _hasActorPersonalRepo(actorHomeDir) {
+    if (!actorHomeDir) return false;
+    const fxDir = path.join(actorHomeDir, ".fx");
+    const bindingPath = path.join(fxDir, "omos-workspace.json");
+    if (fs.existsSync(bindingPath)) {
+      try {
+        const binding = JSON.parse(fs.readFileSync(bindingPath, "utf8"));
+        if (typeof binding?.repository === "string" && binding.repository.trim()) {
+          return fs.existsSync(binding.repository.trim());
+        }
+      } catch {}
+    }
+    return fs.existsSync(path.join(fxDir, "instances", "personal.fossil"));
+  }
+
+  _recordActorHomeSyncFingerprint(actorHomeDir, personalExists) {
+    const companyFp = this._companyRepoFingerprint();
+    if (!actorHomeDir || !companyFp) return;
+    this._actorHomeSyncState.set(path.resolve(actorHomeDir), {
+      companyFp,
+      personalExists: Boolean(personalExists),
+      syncedAt: Date.now(),
+    });
+  }
+
+  async syncApprovedCapabilitiesToActorHome(actorHomeDir, { force = false } = {}) {
     if (!actorHomeDir || !this.enabled || !fs.existsSync(this.companyRepoPath)) {
       return {
         homeDir: actorHomeDir || null,
         filesMaterialized: [],
         proposedDef: false,
       };
+    }
+    const resolvedHome = path.resolve(actorHomeDir);
+    const companyFp = this._companyRepoFingerprint();
+    const personalExists = this._hasActorPersonalRepo(resolvedHome);
+    if (!force && companyFp) {
+      const cached = this._actorHomeSyncState.get(resolvedHome);
+      if (
+        cached &&
+        cached.companyFp === companyFp &&
+        cached.personalExists === personalExists
+      ) {
+        return {
+          homeDir: actorHomeDir,
+          filesMaterialized: [],
+          proposedDef: false,
+          cached: true,
+        };
+      }
     }
     const bundle = await this._loadApprovedCompanyBundle();
     if (!bundle) {

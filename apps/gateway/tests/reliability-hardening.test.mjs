@@ -22,6 +22,26 @@ import {
 } from "../src/gateway/company-control-plane.mjs";
 import { eventStream } from "../src/gateway/routes.mjs";
 import {
+  isValidWireCloseCode,
+  normalizeWebSocketCloseCode,
+  sanitizeWebSocketCloseFrame,
+  createWebSocketCloseSanitizer,
+} from "../src/workspace-browser.mjs";
+import {
+  DEFAULT_WORK_COMPLETED_LIMIT,
+  SUMMARY_INTENT_MAX_CHARS,
+  SUMMARY_MAX_AMENDMENTS,
+  SUMMARY_MAX_EVIDENCE_PATHS,
+  SUMMARY_MAX_STEPS,
+  parseWorkQueryOptions,
+  selectSummaryTasks,
+  shouldBypassWorkCache,
+} from "../src/gateway/work-status.mjs";
+import { NativePool } from "../src/gateway/native-client.mjs";
+import { createRequire } from "node:module";
+import { randomUUID } from "node:crypto";
+import http from "node:http";
+import {
   pruneUiHostLogs,
   UI_HOST_LOG_MAX_BYTES,
   UI_HOST_LOG_MAX_AGE_MS,
@@ -1386,4 +1406,751 @@ test("browser-viewer closes WebCodecs VideoFrames/VideoDecoders and disconnects 
   // beforeunload disposes cleanly.
   listeners.get("beforeunload")();
   assert.equal(attempts[2].disconnected, true);
+});
+
+test("R4-1B: POST /api/chat flushes SSE 200 headers + turn_accepted immediately before slow native prompt resolves, and warm runner skips actor-home sync", async () => {
+  const tmpDir = makeTempDir("omos-r4-sse-flush-");
+  let releaseNativePrompt;
+  const nativePromptStarted = new Promise((resolve) => {
+    // resolved when native.request("prompt") starts
+    releaseNativePrompt = { markStarted: resolve, release: null };
+  });
+  let promptGateResolve;
+  const promptGate = new Promise((resolve) => {
+    promptGateResolve = resolve;
+  });
+
+  class SlowPromptNativeClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "prompt") {
+        releaseNativePrompt.markStarted();
+        await promptGate;
+        const turnId = params?.id || "slow-turn";
+        setTimeout(() => {
+          this.emit("event", {
+            turn: this._lastPromptId,
+            data: { type: "session", session: "sess-r4-1" },
+          });
+          this.emit("event", {
+            turn: this._lastPromptId,
+            data: { type: "text_delta", text: "OK" },
+          });
+          this.emit("event", {
+            turn: this._lastPromptId,
+            data: { type: "turn_end", exit_code: 0 },
+          });
+        }, 5);
+        return { accepted: true, session: "sess-r4-1", turn: turnId };
+      }
+      return super.request(method, params);
+    }
+  }
+
+  const mockNative = new SlowPromptNativeClient();
+  const origReq = mockNative.request.bind(mockNative);
+  mockNative.request = async (method, params, opts) => {
+    if (method === "prompt" && opts?.id) {
+      mockNative._lastPromptId = opts.id;
+    }
+    return origReq(method, params, opts);
+  };
+
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+    },
+    token: "r4-test-token",
+    createClient: () => mockNative,
+  });
+
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+
+    // Fetch browser host page to get cookie + csrf token.
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    assert.equal(hostRes.status, 200);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrfMatch = html.match(/window\.__OMOS_HOST__=(\{.*?\});/);
+    assert.ok(csrfMatch, "Expected __OMOS_HOST__ payload");
+    const csrf = JSON.parse(csrfMatch[1]).csrf;
+
+    // Fire POST /api/bridge -> POST /api/chat while native prompt is HELD OPEN.
+    const tStart = Date.now();
+    const headersPromise = new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: "/api/bridge",
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            cookie,
+            origin: `http://127.0.0.1:${port}`,
+            "x-omos-client": randomUUID(),
+            "x-omos-csrf": csrf,
+          },
+        },
+        (res) => {
+          let firstChunk = "";
+          let settled = false;
+          const onData = (chunk) => {
+            firstChunk += chunk.toString("utf8");
+            if (firstChunk.includes("turn_accepted")) {
+              settled = true;
+              res.off("data", onData);
+              resolve({
+                status: res.statusCode,
+                contentType: res.headers["content-type"],
+                firstChunk,
+                elapsedMs: Date.now() - tStart,
+                res,
+              });
+            }
+          };
+          res.on("data", onData);
+          res.on("end", () => {
+            if (!settled) {
+              reject(
+                new Error(
+                  `Response ended (${res.statusCode}) without turn_accepted: ${firstChunk}`,
+                ),
+              );
+            }
+          });
+          res.on("error", reject);
+        },
+      );
+      req.on("error", reject);
+      req.end(
+        JSON.stringify({
+          method: "POST",
+          url: "/api/chat",
+          body: JSON.stringify({ text: "Reply OK", requestId: "r4-fast-sse-1" }),
+        }),
+      );
+    });
+
+    // SSE 200 headers + : connected + turn_accepted MUST arrive while promptGate is STILL blocked!
+    const early = await headersPromise;
+    assert.equal(early.status, 200);
+    assert.match(early.contentType || "", /text\/event-stream/);
+    assert.ok(early.firstChunk.includes(": connected\n\n"));
+    assert.ok(early.firstChunk.includes('"type":"turn_accepted"'));
+    assert.ok(
+      early.elapsedMs < 1000,
+      `Expected immediate SSE flush (<1000ms), got ${early.elapsedMs}ms`,
+    );
+
+    // Release native prompt and verify the stream completes cleanly.
+    await nativePromptStarted;
+    promptGateResolve();
+    const remaining = await new Promise((resolve) => {
+      let buf = "";
+      early.res.on("data", (c) => {
+        buf += c.toString("utf8");
+      });
+      early.res.on("end", () => resolve(buf));
+    });
+    assert.ok(
+      remaining.includes("OK") || early.firstChunk.includes("OK"),
+      "Expected assistant reply after releasing prompt gate",
+    );
+
+    // Verify warm runner fast path in NativePool skips syncApprovedCapabilitiesToActorHome.
+    let syncCalls = 0;
+    const pool = new NativePool({
+      binary: "/bin/true",
+      baseHomeDir: tmpDir,
+      companyControlPlane: {
+        enabled: true,
+        async syncApprovedCapabilitiesToActorHome() {
+          syncCalls += 1;
+          return { filesMaterialized: [], proposedDef: false };
+        },
+      },
+      createClient: () => new MockNativeClient(),
+    });
+    try {
+      const r1 = await pool.acquireRunnerForTurn({
+        turnId: "t1",
+        actorId: "alice",
+        trustTier: "private",
+      });
+      assert.equal(syncCalls, 1, "Cold spawn should sync actor home once");
+      r1.activeTurnId = null;
+
+      const r2 = await pool.acquireRunnerForTurn({
+        turnId: "t2",
+        actorId: "alice",
+        trustTier: "private",
+      });
+      assert.equal(r2, r1, "Warm runner must be reused");
+      assert.equal(
+        syncCalls,
+        1,
+        "Warm runner reuse must NOT re-run actor-home capability sync",
+      );
+    } finally {
+      await pool.close();
+    }
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R4-2: WebSocket close sanitizer normalizes reserved close codes (1005/1006/1015/1-byte) to 1000 across chunk boundaries and preserves valid frames", async () => {
+  // Pure code validation checks.
+  assert.equal(isValidWireCloseCode(1000), true);
+  assert.equal(isValidWireCloseCode(1001), true);
+  assert.equal(isValidWireCloseCode(4001), true);
+  assert.equal(isValidWireCloseCode(1004), false);
+  assert.equal(isValidWireCloseCode(1005), false);
+  assert.equal(isValidWireCloseCode(1006), false);
+  assert.equal(isValidWireCloseCode(1015), false);
+  assert.equal(normalizeWebSocketCloseCode(1005), 1000);
+  assert.equal(normalizeWebSocketCloseCode(1006), 1000);
+  assert.equal(normalizeWebSocketCloseCode(1015), 1000);
+  assert.equal(normalizeWebSocketCloseCode(1001), 1001);
+
+  const makeCloseFrame = (code, reason = "", { masked = false } = {}) => {
+    const reasonBuf = Buffer.from(reason, "utf8");
+    const payload =
+      code === null
+        ? Buffer.alloc(0)
+        : code === "onebyte"
+          ? Buffer.from([0x03])
+          : Buffer.concat([
+              Buffer.from([(code >> 8) & 0xff, code & 0xff]),
+              reasonBuf,
+            ]);
+    if (!masked) {
+      return Buffer.concat([Buffer.from([0x88, payload.length]), payload]);
+    }
+    const maskKey = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+    const maskedPayload = Buffer.alloc(payload.length);
+    for (let i = 0; i < payload.length; i++) {
+      maskedPayload[i] = payload[i] ^ maskKey[i & 3];
+    }
+    return Buffer.concat([
+      Buffer.from([0x88, 0x80 | payload.length]),
+      maskKey,
+      maskedPayload,
+    ]);
+  };
+
+  // Unmasked 1005 -> 1000, preserving reason.
+  const fixed1005 = sanitizeWebSocketCloseFrame(makeCloseFrame(1005, "bye"));
+  assert.equal(fixed1005[0], 0x88);
+  assert.equal(fixed1005[1], 5);
+  assert.equal(fixed1005.readUInt16BE(2), 1000);
+  assert.equal(fixed1005.subarray(4).toString("utf8"), "bye");
+
+  // Unmasked 1006 and 1015 -> 1000.
+  assert.equal(
+    sanitizeWebSocketCloseFrame(makeCloseFrame(1006)).readUInt16BE(2),
+    1000,
+  );
+  assert.equal(
+    sanitizeWebSocketCloseFrame(makeCloseFrame(1015)).readUInt16BE(2),
+    1000,
+  );
+
+  // Invalid 1-byte close payload -> 2-byte 1000.
+  const fixedOneByte = sanitizeWebSocketCloseFrame(makeCloseFrame("onebyte"));
+  assert.equal(fixedOneByte[1], 2);
+  assert.equal(fixedOneByte.readUInt16BE(2), 1000);
+
+  // Masked client->server 1005 -> masked 1000.
+  const fixedMasked = sanitizeWebSocketCloseFrame(
+    makeCloseFrame(1005, "ok", { masked: true }),
+  );
+  assert.equal((fixedMasked[1] & 0x80) !== 0, true);
+  const mk = fixedMasked.subarray(2, 6);
+  const dec = Buffer.alloc(4);
+  for (let i = 0; i < 4; i++) dec[i] = fixedMasked[6 + i] ^ mk[i & 3];
+  assert.equal(dec.readUInt16BE(0), 1000);
+  assert.equal(dec.subarray(2).toString("utf8"), "ok");
+
+  // Streaming Transform over binary data frame + fragmented 1006 close frame.
+  const binPayload = Buffer.alloc(300, 0xab);
+  const binHeader = Buffer.from([0x82, 126, (300 >> 8) & 0xff, 300 & 0xff]);
+  const close1006 = makeCloseFrame(1006, "eof");
+  const combined = Buffer.concat([binHeader, binPayload, close1006]);
+
+  const sanitizer = createWebSocketCloseSanitizer();
+  const outChunks = [];
+  sanitizer.on("data", (c) => outChunks.push(c));
+  const done = new Promise((resolve) => sanitizer.on("end", resolve));
+  // Feed 1 byte at a time to stress-test frame boundary splitting.
+  for (let i = 0; i < combined.length; i++) {
+    sanitizer.write(combined.subarray(i, i + 1));
+  }
+  sanitizer.end();
+  await done;
+
+  const out = Buffer.concat(outChunks);
+  assert.equal(out.length, combined.length);
+  assert.deepEqual(
+    out.subarray(0, 4 + 300),
+    Buffer.concat([binHeader, binPayload]),
+    "Binary data frame must pass through untouched",
+  );
+  const outClose = out.subarray(4 + 300);
+  assert.equal(outClose[0], 0x88);
+  assert.equal(outClose.readUInt16BE(2), 1000);
+  assert.equal(outClose.subarray(4).toString("utf8"), "eof");
+});
+
+test("R4-2: browser-viewer tracks VideoDecoder outputs, closes late in-flight VideoFrames after pause, resets nested contexts, and closes WS with 1000", async () => {
+  const vm = await import("node:vm");
+  const viewerSrc = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "src/browser-viewer.js"),
+    "utf8",
+  );
+
+  const listeners = new Map();
+  const events = [];
+  const wsCloseCalls = [];
+  let capturedOutputCb = null;
+  const elements = new Map();
+  function makeEl(id) {
+    return {
+      id,
+      style: {},
+      hidden: true,
+      width: 0,
+      height: 0,
+      children: [],
+      append(c) {
+        this.children.push(c);
+        c.parent = this;
+      },
+      remove() {},
+      querySelector() {
+        return null;
+      },
+      getContext() {
+        return { drawImage() {}, getImageData: () => ({ data: new Uint8Array(4) }) };
+      },
+    };
+  }
+  for (const id of ["desktop", "retained", "connection"])
+    elements.set(id, makeEl(id));
+
+  class MockVideoFrame {
+    constructor(name) {
+      this.name = name;
+      this.closed = false;
+    }
+    close() {
+      if (this.closed) return;
+      this.closed = true;
+      events.push(`frame.close:${this.name}`);
+    }
+  }
+
+  class MockVideoDecoder {
+    constructor(init) {
+      this.state = "configured";
+      this._init = init;
+      capturedOutputCb = init.output;
+    }
+    reset() {
+      events.push("decoder.reset");
+      this.state = "unconfigured";
+    }
+    close() {
+      if (this.state === "closed") return;
+      this.state = "closed";
+      events.push("decoder.close");
+    }
+  }
+
+  const deliveredToRfb = [];
+  let ctxDecoder;
+  class MockRFB {
+    constructor() {
+      this._sock = {
+        _websocket: {
+          readyState: 1,
+          close(code, reason) {
+            wsCloseCalls.push({ code, reason });
+          },
+        },
+      };
+      this._display = {
+        _renderQ: [],
+        videoFrame(frame) {
+          deliveredToRfb.push(frame);
+        },
+        flush() {},
+      };
+      ctxDecoder = new context.VideoDecoder({
+        output: (frame) => {
+          this._display.videoFrame(frame);
+        },
+      });
+      this._decoders = {
+        h264: {
+          _contexts: {
+            0: { _decoder: ctxDecoder },
+          },
+        },
+      };
+    }
+    addEventListener() {}
+    disconnect() {
+      events.push("rfb.disconnect");
+    }
+  }
+
+  const parent = { postMessage() {} };
+  const context = vm.createContext({
+    document: {
+      visibilityState: "visible",
+      getElementById: (id) => elements.get(id),
+      createElement: () => makeEl(),
+      addEventListener() {},
+    },
+    location: { protocol: "http:", origin: "http://localhost" },
+    parent,
+    URL,
+    performance: { now: () => 0 },
+    Date,
+    VideoFrame: MockVideoFrame,
+    VideoDecoder: MockVideoDecoder,
+    loadRfb: async () => ({ default: MockRFB }),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    queueMicrotask: (fn) => Promise.resolve().then(fn),
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: () => {},
+  });
+  const runnable = viewerSrc
+    .replaceAll(
+      "import.meta.url",
+      JSON.stringify("http://localhost/api/browser/desktop/viewer.js"),
+    )
+    .replace('import("./rfb.js")', "loadRfb()");
+  vm.runInContext(runnable, context);
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+
+  // Emit an open frame BEFORE pause (unclosed in flight).
+  const frameInFlight = new context.VideoFrame("in-flight-before-pause");
+  capturedOutputCb(frameInFlight);
+  assert.equal(frameInFlight.closed, false);
+
+  // Trigger pause (route switch away from Browser tab).
+  listeners.get("message")({
+    source: parent,
+    origin: "http://localhost",
+    data: { type: "omos.browser.pause" },
+  });
+
+  // In-flight frame must be closed, decoder must reset+close BEFORE rfb.disconnect, and WS must close with 1000!
+  assert.equal(frameInFlight.closed, true);
+  assert.ok(events.includes("decoder.reset"));
+  assert.ok(events.includes("decoder.close"));
+  assert.ok(
+    events.indexOf("decoder.close") < events.indexOf("rfb.disconnect"),
+    `VideoDecoder must close before rfb.disconnect, got order: ${events.join(" -> ")}`,
+  );
+  assert.deepEqual(wsCloseCalls, [{ code: 1000, reason: "viewer paused" }]);
+
+  // Simulate an asynchronous late VideoFrame arriving from WebCodecs AFTER pause!
+  const lateFrame = new context.VideoFrame("late-async-after-pause");
+  capturedOutputCb(lateFrame);
+  assert.equal(
+    lateFrame.closed,
+    true,
+    "Late in-flight VideoFrame arriving after pause MUST be immediately closed",
+  );
+  assert.equal(
+    deliveredToRfb.includes(lateFrame),
+    false,
+    "Late VideoFrame must not be delivered to disposed RFB display",
+  );
+});
+
+test("R4-3: GET /api/work slims large repos (<100 KB, caps completed tasks to 40, keeps all active tasks), supports ?limit/?includeHistory/?id, and caches for 10s", async () => {
+  assert.equal(DEFAULT_WORK_COMPLETED_LIMIT, 40);
+  assert.equal(shouldBypassWorkCache("/api/work"), false);
+  assert.equal(shouldBypassWorkCache("/api/work?limit=10"), true);
+  assert.equal(shouldBypassWorkCache("/api/work?includeHistory=1"), true);
+  assert.equal(parseWorkQueryOptions("/api/work?limit=15").completedLimit, 15);
+  assert.equal(
+    parseWorkQueryOptions("/api/work?includeHistory=1").includeHistory,
+    true,
+  );
+
+  // Build a large synthetic repo: 5 active/failed/waiting tasks + 120 completed tasks with huge objectives/amendments/history + 180 artifacts.
+  const hugeObjective = "Detailed contract objective " + "x".repeat(2500);
+  const hugeAmendments = Array.from({ length: 12 }, (_, idx) => ({
+    note: `Amendment ${idx} ` + "y".repeat(600),
+  }));
+  const hugeObligations = Array.from({ length: 20 }, (_, idx) => ({
+    description: `Obligation step ${idx} ` + "z".repeat(300),
+  }));
+
+  const tasks = [];
+  const files = [];
+  const nonHistoricalStates = [
+    "active",
+    "paused",
+    "failed",
+    "approval_required",
+    "publication_pending",
+  ];
+  for (let i = 0; i < nonHistoricalStates.length; i++) {
+    tasks.push({
+      id: `active-task-${i}`,
+      state: nonHistoricalStates[i],
+      created_at_ms: 1700000000000 + i * 1000,
+      session: `sess-active-${i}`,
+      amendments: hugeAmendments,
+      definition: {
+        objective: hugeObjective,
+        version: 1,
+        obligations: hugeObligations,
+      },
+    });
+  }
+  for (let i = 0; i < 120; i++) {
+    const id = `done-task-${String(i).padStart(3, "0")}`;
+    tasks.push({
+      id,
+      state: "accepted",
+      created_at_ms: 1700001000000 + i * 1000,
+      session: `sess-${id}`,
+      amendments: hugeAmendments,
+      definition: {
+        objective: hugeObjective,
+        version: 1,
+        obligations: hugeObligations,
+      },
+    });
+    for (let h = 0; h < 20; h++) {
+      files.push(`history/${id}/step-${h}.json`);
+    }
+    files.push(`acceptances/${id}.json`);
+    files.push(`tasks/${id}.json`);
+  }
+  for (let a = 0; a < 180; a++) {
+    files.push(`documents/report-${String(a).padStart(3, "0")}.md`);
+  }
+
+  let fossilStatusCalls = 0;
+  class BigWorkNativeClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "snapshot" && params?.action === "fossil.status") {
+        fossilStatusCalls += 1;
+        return { tasks, files };
+      }
+      return super.request(method, params);
+    }
+  }
+
+  const tmpDir = makeTempDir("omos-r4-work-slim-");
+  const mockNative = new BigWorkNativeClient();
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+    },
+    token: "r4-work-token",
+    createClient: () => mockNative,
+  });
+
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(
+      html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1],
+    ).csrf;
+
+    const workClientId = randomUUID();
+    const bridgeGet = async (targetUrl) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: `http://127.0.0.1:${port}`,
+          "x-omos-client": workClientId,
+          "x-omos-csrf": csrf,
+        },
+        body: JSON.stringify({ method: "GET", url: targetUrl }),
+      });
+      const text = await res.text();
+      return { status: res.status, bytes: Buffer.byteLength(text, "utf8"), json: JSON.parse(text) };
+    };
+
+    const baselineCalls = fossilStatusCalls;
+    const summary = await bridgeGet("/api/work");
+    assert.equal(summary.status, 200);
+    assert.equal(fossilStatusCalls, baselineCalls + 1);
+    assert.ok(
+      summary.bytes < 100 * 1024,
+      `Expected slim /api/work summary < 100 KB, got ${(summary.bytes / 1024).toFixed(1)} KB`,
+    );
+
+    const workNodes = summary.json.nodes.filter((n) => n.kind === "work");
+    const artifactNodes = summary.json.nodes.filter((n) => n.kind === "artifact");
+    // 5 non-historical + 40 most recent completed = 45 work nodes.
+    assert.equal(workNodes.length, 45);
+    assert.equal(artifactNodes.length, 40);
+    assert.equal(summary.json.meta.totalTasks, 125);
+    assert.equal(summary.json.meta.omittedCompletedTasks, 80);
+    assert.equal(summary.json.meta.truncated, true);
+
+    // All 5 non-historical tasks MUST be retained.
+    for (let i = 0; i < nonHistoricalStates.length; i++) {
+      assert.ok(
+        workNodes.some((n) => n.id === `active-task-${i}`),
+        `Active/non-historical task active-task-${i} must be present`,
+      );
+    }
+    // Newest completed task (done-task-119) kept; oldest (done-task-000) omitted.
+    assert.ok(workNodes.some((n) => n.id === "done-task-119"));
+    assert.equal(
+      workNodes.some((n) => n.id === "done-task-000"),
+      false,
+    );
+
+    // Verify per-task field trimming in summary mode.
+    const sampleNode = workNodes.find((n) => n.id === "done-task-119");
+    assert.ok(sampleNode.content.intent.length <= SUMMARY_INTENT_MAX_CHARS);
+    assert.ok(sampleNode.content.amendments.length <= SUMMARY_MAX_AMENDMENTS);
+    assert.ok(sampleNode.content.steps.length <= SUMMARY_MAX_STEPS);
+    assert.ok(
+      sampleNode.content.evidencePaths.length <= SUMMARY_MAX_EVIDENCE_PATHS,
+    );
+
+    // Repeat GET /api/work hits workCache (0 extra fossil.status IPC calls).
+    const cached = await bridgeGet("/api/work");
+    assert.equal(fossilStatusCalls, baselineCalls + 1);
+    assert.equal(cached.bytes, summary.bytes);
+
+    // Detail lookup (?id=done-task-000) bypasses cap and returns FULL untruncated objective & steps!
+    const detail = await bridgeGet("/api/work?id=done-task-000");
+    assert.equal(detail.status, 200);
+    const detailWork = detail.json.nodes.find((n) => n.id === "done-task-000");
+    assert.ok(detailWork, "Detail lookup must find older historical task");
+    assert.equal(detailWork.content.intent, hugeObjective);
+    assert.equal(detailWork.content.amendments.length, 12);
+    assert.equal(detailWork.content.steps.length, 20);
+
+    // ?includeHistory=1 returns all 125 tasks.
+    const full = await bridgeGet("/api/work?includeHistory=1");
+    assert.equal(
+      full.json.nodes.filter((n) => n.kind === "work").length,
+      125,
+    );
+    assert.equal(full.json.meta.omittedCompletedTasks, 0);
+
+    // Mutation / turn_start invalidates workCache immediately.
+    const beforeMutationCalls = fossilStatusCalls;
+    app.sessions.emit(
+      "update",
+      { id: "t-inv", session: "s-inv", status: "running", owner: null, tools: [] },
+      { data: { type: "turn_start" } },
+    );
+    await bridgeGet("/api/work");
+    assert.ok(
+      fossilStatusCalls > beforeMutationCalls,
+      "workCache must invalidate immediately on turn_start",
+    );
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R4-4: Mobile 390x844 ergonomics invariants for Settings sub-nav, Chat composer buttons, and Calendar + buttons", () => {
+  const adminCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/admin/admin.css"),
+    "utf8",
+  );
+  const globalsCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/app/globals.css"),
+    "utf8",
+  );
+  const calendarCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/native/calendar.css"),
+    "utf8",
+  );
+  const settingsTsx = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/native/settings.tsx"),
+    "utf8",
+  );
+
+  // 1. Settings sub-nav wraps cleanly within 390px mobile viewports.
+  assert.ok(settingsTsx.includes('className="admin-tabs settings-subnav"'));
+  const mobileAdminSection = adminCss.slice(adminCss.indexOf("@media (max-width: 700px)"));
+  assert.match(mobileAdminSection, /\.admin-tabs\s*\{[^}]*flex-wrap:\s*wrap/s);
+  assert.match(mobileAdminSection, /\.admin-tabs\s*\{[^}]*max-width:\s*100%/s);
+
+  // 2. Chat composer Attach images (.composer-right .icon-button) and Send message (.send-button) are >= 40x40px.
+  assert.match(
+    globalsCss,
+    /\.composer-right\s+\.icon-button\s*\{[^}]*min-width:\s*40px[^}]*min-height:\s*40px/s,
+  );
+  assert.match(
+    globalsCss,
+    /\.send-button\s*\{[^}]*width:\s*40px[^}]*height:\s*40px[^}]*min-width:\s*40px[^}]*min-height:\s*40px/s,
+  );
+
+  // 3. Calendar + quick-add buttons are >= 32x32px.
+  assert.match(
+    calendarCss,
+    /\.calendar-day-heading\s+button\s*\{[^}]*width:\s*32px[^}]*height:\s*32px[^}]*min-width:\s*32px[^}]*min-height:\s*32px/s,
+  );
+});
+
+test("R4-5: telegram-bot polling backoff follows 1s -> 2s -> 5s and classifies transient fetch/socket errors cleanly", () => {
+  const requireCjs = createRequire(import.meta.url);
+  const bot = requireCjs(
+    path.resolve(GATEWAY_ROOT, "../telegram-bot/telegram-bot.cjs"),
+  );
+  assert.deepEqual(bot.POLLING_BACKOFF_SCHEDULE_MS, [1000, 2000, 5000]);
+  assert.equal(bot.computePollingBackoffMs(1), 1000);
+  assert.equal(bot.computePollingBackoffMs(2), 2000);
+  assert.equal(bot.computePollingBackoffMs(3), 5000);
+  assert.equal(bot.computePollingBackoffMs(10), 5000);
+
+  assert.equal(bot.isTransientPollingError(new TypeError("fetch failed")), true);
+  assert.equal(
+    bot.isTransientPollingError(
+      Object.assign(new Error("read error"), { code: "ECONNRESET" }),
+    ),
+    true,
+  );
+  assert.equal(
+    bot.isTransientPollingError(
+      new Error("Telegram getUpdates failed: Unauthorized"),
+    ),
+    false,
+  );
 });

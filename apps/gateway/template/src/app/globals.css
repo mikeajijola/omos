@@ -705,9 +705,11 @@ textarea {
   gap: 9px;
 }
 .composer-context {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-height: 28px;
+  padding: 4px 2px;
   font-size: 9px;
   color: #7d8975;
 }
@@ -730,6 +732,10 @@ textarea {
   outline-offset: 2px;
 }
 .composer-model-settings {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 4px 2px;
   color: var(--muted-foreground);
   font-size: 10px;
   white-space: nowrap;
@@ -740,14 +746,23 @@ textarea {
   color: var(--muted-foreground);
   margin: 10px 0 18px;
 }
+.composer-right .icon-button {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  border-radius: 8px;
+}
 .send-button {
   display: grid;
   place-items: center;
   background: #3e5d39;
   color: #f5faee;
-  border-radius: 7px;
-  width: 31px;
-  height: 31px;
+  border-radius: 8px;
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
 }
 .send-button:disabled {
   opacity: 0.65;

@@ -13,15 +13,155 @@ let active = null,
   failures = 0,
   lastFrameAt = 0,
   RFB;
+const openVideoFrames = new Set();
+const trackedVideoDecoders = new Set();
 function closeHandle(value) {
   if (!value || typeof value !== "object") return;
+  openVideoFrames.delete(value);
   if (typeof value.close === "function") {
     try {
       if (value.state !== "closed") value.close();
     } catch {}
   }
 }
-function releaseMediaHandles(rfb) {
+function resetAndCloseDecoder(decoder) {
+  if (!decoder || typeof decoder !== "object") return;
+  trackedVideoDecoders.delete(decoder);
+  if (typeof decoder.reset === "function") {
+    try {
+      if (decoder.state !== "closed") decoder.reset();
+    } catch {}
+  }
+  closeHandle(decoder);
+}
+function installWebCodecsGuard() {
+  if (
+    typeof globalThis.VideoFrame === "function" &&
+    typeof globalThis.VideoFrame.prototype?.close === "function" &&
+    !globalThis.VideoFrame.prototype.close.__omosTracked
+  ) {
+    const origFrameClose = globalThis.VideoFrame.prototype.close;
+    const wrappedFrameClose = function closeTrackedVideoFrame() {
+      openVideoFrames.delete(this);
+      return origFrameClose.apply(this, arguments);
+    };
+    wrappedFrameClose.__omosTracked = true;
+    try {
+      globalThis.VideoFrame.prototype.close = wrappedFrameClose;
+    } catch {}
+  }
+  if (
+    typeof globalThis.VideoDecoder === "function" &&
+    !globalThis.VideoDecoder.__omosTracked
+  ) {
+    const NativeVideoDecoder = globalThis.VideoDecoder;
+    class TrackedVideoDecoder extends NativeVideoDecoder {
+      constructor(init) {
+        const ownerAttempt = active;
+        let decoderClosed = false;
+        const wrappedInit =
+          init && typeof init === "object"
+            ? {
+                ...init,
+                output: (frame) => {
+                  if (
+                    decoderClosed ||
+                    stopped ||
+                    !active ||
+                    active.disposed ||
+                    (ownerAttempt && ownerAttempt !== active)
+                  ) {
+                    closeHandle(frame);
+                    return;
+                  }
+                  if (frame && typeof frame.close === "function") {
+                    openVideoFrames.add(frame);
+                  }
+                  try {
+                    return init.output?.(frame);
+                  } catch (err) {
+                    closeHandle(frame);
+                    throw err;
+                  }
+                },
+              }
+            : init;
+        super(wrappedInit);
+        this.__omosMarkClosed = () => {
+          decoderClosed = true;
+        };
+        trackedVideoDecoders.add(this);
+      }
+      reset() {
+        try {
+          return super.reset();
+        } finally {
+          for (const frame of [...openVideoFrames]) {
+            if (stopped || !active || active.disposed) closeHandle(frame);
+          }
+        }
+      }
+      close() {
+        this.__omosMarkClosed?.();
+        trackedVideoDecoders.delete(this);
+        return super.close();
+      }
+    }
+    TrackedVideoDecoder.__omosTracked = true;
+    try {
+      globalThis.VideoDecoder = TrackedVideoDecoder;
+    } catch {}
+  }
+}
+installWebCodecsGuard();
+function sweepDecoderObject(decoder, visited) {
+  if (!decoder || typeof decoder !== "object" || visited.has(decoder)) return;
+  visited.add(decoder);
+  resetAndCloseDecoder(decoder._decoder);
+  resetAndCloseDecoder(decoder.decoder);
+  resetAndCloseDecoder(decoder._videoDecoder);
+  for (const key of ["_frames", "_pendingFrames", "_queue"]) {
+    const arr = decoder[key];
+    if (Array.isArray(arr)) {
+      for (const frame of arr) closeHandle(frame);
+      arr.length = 0;
+    }
+  }
+  for (const key of ["frame", "_frame", "_lastFrame", "img", "image"]) {
+    if (decoder[key]) {
+      closeHandle(decoder[key]);
+      try {
+        decoder[key] = null;
+      } catch {}
+    }
+  }
+  for (const ctxKey of ["_contexts", "contexts"]) {
+    const contexts = decoder[ctxKey];
+    if (contexts && typeof contexts === "object") {
+      const ctxList =
+        contexts instanceof Map ? contexts.values() : Object.values(contexts);
+      for (const ctx of ctxList) sweepDecoderObject(ctx, visited);
+    }
+  }
+}
+function closeTrackedMediaHandles() {
+  for (const decoder of [...trackedVideoDecoders]) {
+    try {
+      decoder.__omosMarkClosed?.();
+    } catch {}
+    resetAndCloseDecoder(decoder);
+  }
+  trackedVideoDecoders.clear();
+  for (const frame of [...openVideoFrames]) {
+    closeHandle(frame);
+  }
+  openVideoFrames.clear();
+}
+function releaseMediaHandles(
+  rfb,
+  { sealDisplay = false, includeGlobal = true } = {},
+) {
+  if (includeGlobal) closeTrackedMediaHandles();
   if (!rfb || typeof rfb !== "object") return;
   try {
     const queue = rfb._display?._renderQ;
@@ -34,22 +174,37 @@ function releaseMediaHandles(rfb) {
         }
       }
       queue.length = 0;
+      if (sealDisplay && !queue.__omosSealed) {
+        queue.__omosSealed = true;
+        queue.push = (...items) => {
+          for (const item of items) {
+            closeHandle(item);
+            if (item && typeof item === "object") {
+              for (const value of Object.values(item)) closeHandle(value);
+            }
+          }
+          return 0;
+        };
+      }
+    }
+    if (sealDisplay && rfb._display && typeof rfb._display === "object") {
+      for (const fnName of ["videoFrame", "drawImage", "imageRect"]) {
+        if (typeof rfb._display[fnName] === "function") {
+          rfb._display[fnName] = (...args) => {
+            for (const arg of args) closeHandle(arg);
+          };
+        }
+      }
     }
   } catch {}
   try {
     const decoders = rfb._decoders;
     if (decoders && typeof decoders === "object") {
+      const visited = new Set();
       const list =
         decoders instanceof Map ? decoders.values() : Object.values(decoders);
       for (const decoder of list) {
-        if (!decoder || typeof decoder !== "object") continue;
-        closeHandle(decoder._decoder);
-        closeHandle(decoder.decoder);
-        closeHandle(decoder._videoDecoder);
-        if (Array.isArray(decoder._frames)) {
-          for (const frame of decoder._frames) closeHandle(frame);
-          decoder._frames.length = 0;
-        }
+        sweepDecoderObject(decoder, visited);
       }
     }
   } catch {}
@@ -58,6 +213,41 @@ function releaseMediaHandles(rfb) {
       rfb._display.flush();
     }
   } catch {}
+  if (includeGlobal) closeTrackedMediaHandles();
+}
+function closeRfbSocketCleanly(rfb) {
+  const sock = rfb?._sock;
+  const ws = sock?._websocket;
+  if (!ws || typeof ws !== "object") return;
+  const readyState = ws.readyState;
+  if (readyState === 1) {
+    // OPEN: send an explicit RFC 6455 Normal Closure (1000) frame so upstream
+    // websockify closes cleanly without emitting a reserved 1005/1006 status.
+    try {
+      ws.close(1000, "viewer paused");
+    } catch {}
+    return;
+  }
+  if (readyState === 0) {
+    // CONNECTING: detach from RFB and close cleanly once the handshake opens
+    // so Chromium does not emit "closed before the connection is established".
+    try {
+      sock._websocket = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.onopen = () => {
+        try {
+          ws.close(1000, "viewer paused");
+        } catch {}
+      };
+      setTimeout(() => {
+        try {
+          if (ws.readyState === 1) ws.close(1000, "viewer paused");
+        } catch {}
+      }, 2000);
+    } catch {}
+  }
 }
 function clearCanvas(canvas) {
   if (!canvas || typeof canvas !== "object") return;
@@ -102,6 +292,7 @@ function retain(attempt) {
 }
 function teardownAttempt(attempt, { retainFrame = true } = {}) {
   if (!attempt) return;
+  attempt.disposed = true;
   if (retainFrame) retain(attempt);
   clearTimeout(attempt.deadline);
   cancelAnimationFrame(attempt.paint);
@@ -110,11 +301,21 @@ function teardownAttempt(attempt, { retainFrame = true } = {}) {
   if (active === attempt) active = null;
   const rfb = attempt.rfb;
   attempt.rfb = null;
-  releaseMediaHandles(rfb);
+  releaseMediaHandles(rfb, { sealDisplay: true });
+  closeRfbSocketCleanly(rfb);
   try {
     rfb?.disconnect();
   } catch {}
-  releaseMediaHandles(rfb);
+  releaseMediaHandles(rfb, { sealDisplay: true });
+  const drainStale = () =>
+    releaseMediaHandles(rfb, {
+      sealDisplay: true,
+      includeGlobal: stopped || !active || Boolean(active.disposed),
+    });
+  if (typeof queueMicrotask === "function") {
+    queueMicrotask(drainStale);
+  }
+  setTimeout(drainStale, 50);
   clearCanvas(attempt.sample);
   attempt.sample = null;
   if (!retainFrame) clearCanvas(attempt.canvas);

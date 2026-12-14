@@ -198,14 +198,18 @@ export function eventStream(
   session,
   turn,
   sessions,
-  { replay = false, heartbeatIntervalMs = 15_000 } = {},
+  { replay = false, heartbeatIntervalMs = 15_000, headersAlreadySent = false } = {},
 ) {
-  res.writeHead(200, {
-    "content-type": "text/event-stream",
-    "cache-control": "no-cache, no-transform",
-    connection: "keep-alive",
-    "x-accel-buffering": "no",
-  });
+  if (!headersAlreadySent && !res.headersSent) {
+    res.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache, no-transform",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    });
+    res.flushHeaders?.();
+    res.write(": connected\n\n");
+  }
   const emit = (type, data) =>
     res.write("data: " + JSON.stringify({ type, data }) + "\n\n");
   const meta =

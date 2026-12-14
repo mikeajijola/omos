@@ -64,7 +64,7 @@ export function Settings({ section = "workspace" }: { section?: string }) {
           <p>Your agent, connected tools and interface preferences.</p>
         </div>
       </header>
-      <nav className="admin-tabs">
+      <nav className="admin-tabs settings-subnav">
         {tabs.map((tab) => (
           <Link
             href={"/settings/" + tab}

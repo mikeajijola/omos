@@ -1012,7 +1012,63 @@ pub const Manager = struct {
 
     // Only protected control records use this path. Explicit commit filenames
     // preserve every absent base file; generic addremove/commit is forbidden.
-    const SparseCommit = struct { revision: []const u8, tree: ?[]const u8 = null };
+    const SparseCommit = struct { revision: []const u8, tree: ?[]const u8 = null, persistent: bool = false };
+
+    fn parseCommitNewVersion(output: []const u8) ?[]const u8 {
+        var lines = std.mem.splitScalar(u8, output, '\n');
+        while (lines.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \r\t");
+            if (std.mem.startsWith(u8, trimmed, "New_Version:")) {
+                const candidate = std.mem.trim(u8, trimmed["New_Version:".len..], " \r\t");
+                if (immutableRevision(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
+
+    fn checkoutDbPath(alloc: Allocator, tree: []const u8) !?[]const u8 {
+        const unix_db = try join(alloc, tree, ".fslckout");
+        if (exists(unix_db)) return unix_db;
+        const win_db = try join(alloc, tree, "_FOSSIL_");
+        if (exists(win_db)) return win_db;
+        return null;
+    }
+
+    fn isCheckoutDbEntry(name: []const u8) bool {
+        return std.mem.eql(u8, name, ".fslckout") or
+            std.mem.eql(u8, name, ".fslckout-wal") or
+            std.mem.eql(u8, name, ".fslckout-shm") or
+            std.mem.eql(u8, name, ".fslckout-journal") or
+            std.mem.eql(u8, name, "_FOSSIL_") or
+            std.mem.eql(u8, name, "_FOSSIL_-wal") or
+            std.mem.eql(u8, name, "_FOSSIL_-shm") or
+            std.mem.eql(u8, name, "_FOSSIL_-journal");
+    }
+
+    fn sparseCheckoutClean(tree: []const u8) bool {
+        var dir = std.Io.Dir.cwd().openDir(io_mod.getIo(), tree, .{ .iterate = true }) catch return false;
+        defer dir.close(io_mod.getIo());
+        var saw_db = false;
+        var it = dir.iterate();
+        while (it.next(io_mod.getIo()) catch return false) |entry| {
+            if (!isCheckoutDbEntry(entry.name)) return false;
+            if (std.mem.eql(u8, entry.name, ".fslckout") or std.mem.eql(u8, entry.name, "_FOSSIL_")) saw_db = true;
+        }
+        return saw_db;
+    }
+
+    fn tryCheckoutHashDirect(self: Manager, tree: []const u8) !?[]const u8 {
+        if (comptime builtin.target.cpu.arch.isWasm()) return null;
+        const db_path = (try checkoutDbPath(self.alloc, tree)) orelse return null;
+        const state = fossil_sqlite_reader.readCheckoutState(self.alloc, db_path) catch return null;
+        defer state.deinit(self.alloc);
+        const real = io_mod.realpathAlloc(self.alloc, state.repository) catch return null;
+        if (!std.mem.eql(u8, real, self.repository)) return null;
+        if (state.has_pending_merge or state.has_staged_changes) return null;
+        const hash_value = state.checkout_hash orelse return null;
+        if (!immutableRevision(hash_value)) return null;
+        return try self.alloc.dupe(u8, hash_value);
+    }
 
     fn commitCompanyFiles(self: Manager, current: ?[]const u8, files: []const CompanyFile) !SparseCommit {
         return self.commitSparseFiles(current, files, company_branch, "company-scratch", "Record company operation outcome");
@@ -1024,7 +1080,12 @@ pub const Manager = struct {
     }
 
     fn commitSparseFilesAt(self: Manager, base: []const u8, create_branch: bool, files: []const CompanyFile, branch: []const u8, scratch: []const u8, message: []const u8) !SparseCommit {
-        const before = try self.fileManifest(base);
+        var local_reads: @import("immutable_read_cache.zig").Cache = .{ .alloc = self.alloc };
+        defer local_reads.deinit();
+        var worker = self;
+        if (worker.immutable_reads == null) worker.immutable_reads = &local_reads;
+
+        const before = try worker.fileManifest(base);
         var changed: std.ArrayList(CompanyFile) = .empty;
         var added_paths: std.ArrayList([]const u8) = .empty;
         for (files) |file| {
@@ -1039,48 +1100,71 @@ pub const Manager = struct {
                         if (fossil_manifest.verifyObject(art, file.content)) |_| {
                             continue;
                         } else |_| {}
-                    } else if (std.mem.eql(u8, file.content, try self.contentAt(file.path, base))) {
+                    } else if (std.mem.eql(u8, file.content, try worker.contentAt(file.path, base))) {
                         continue;
                     }
                 }
             } else {
-                try added_paths.append(self.alloc, file.path);
+                try added_paths.append(worker.alloc, file.path);
             }
-            try changed.append(self.alloc, file);
+            try changed.append(worker.alloc, file);
         }
         if (!create_branch and changed.items.len == 0) return .{ .revision = base };
-        const tree = try join(self.alloc, self.root, scratch);
+        // Keep company control writes on a disposable per-operation scratch tree
+        // so recovery inspection can archive any interrupted tree cleanly. Reuse
+        // persistent sparse checkouts for high-frequency runtime and task writes.
+        const persistent = !std.mem.eql(u8, branch, company_branch);
+        const tree = try join(worker.alloc, worker.root, scratch);
+        var reused = false;
         if (exists(tree)) {
-            // A successful transaction removes its scratch tree. Anything left
-            // is interrupted or independently edited, including local DB state.
-            var nonce: [16]u8 = undefined;
-            io_mod.getIo().random(&nonce);
-            try std.Io.Dir.rename(std.Io.Dir.cwd(), tree, std.Io.Dir.cwd(), try self.alloc.print("{s}.recovery-{s}", .{ tree, std.fmt.bytesToHex(&nonce, .lower) }), io_mod.getIo());
+            if (persistent and sparseCheckoutClean(tree)) {
+                if (try worker.tryCheckoutHashDirect(tree)) |current_hash| {
+                    if (std.mem.eql(u8, current_hash, base)) {
+                        reused = true;
+                    } else if (worker.run(tree, &.{ "checkout", "--keep", "--force", base })) |_| {
+                        const updated_hash = (try worker.tryCheckoutHashDirect(tree)) orelse try worker.fullRevision(tree, "current");
+                        if (std.mem.eql(u8, updated_hash, base)) reused = true;
+                    } else |_| {}
+                }
+            }
+            if (!reused) {
+                // Any leftover or dirty scratch tree is preserved for recovery
+                // before opening a fresh sparse checkout.
+                var nonce: [16]u8 = undefined;
+                io_mod.getIo().random(&nonce);
+                try std.Io.Dir.rename(std.Io.Dir.cwd(), tree, std.Io.Dir.cwd(), try worker.alloc.print("{s}.recovery-{s}", .{ tree, std.fmt.bytesToHex(&nonce, .lower) }), io_mod.getIo());
+            }
         }
-        try mkdir(tree);
-        _ = try self.run(tree, &.{ "open", "--keep", "--nosync", self.repository, base });
-        if (!std.mem.eql(u8, base, try self.fullRevision(tree, "current"))) return error.WorkspaceRevisionChanged;
+        if (!reused) {
+            try mkdir(tree);
+            _ = try worker.run(tree, &.{ "open", "--keep", "--nosync", worker.repository, base });
+            const opened_hash = (try worker.tryCheckoutHashDirect(tree)) orelse try worker.fullRevision(tree, "current");
+            if (!std.mem.eql(u8, base, opened_hash)) return error.WorkspaceRevisionChanged;
+        }
         var add: std.ArrayList([]const u8) = .empty;
         if (added_paths.items.len > 0) {
-            try add.appendSlice(self.alloc, &.{ "add", "--" });
-            try add.appendSlice(self.alloc, added_paths.items);
+            try add.appendSlice(worker.alloc, &.{ "add", "--" });
+            try add.appendSlice(worker.alloc, added_paths.items);
         }
         var commit_args: std.ArrayList([]const u8) = .empty;
-        try commit_args.appendSlice(self.alloc, &.{ "commit", "--delta", "--hash", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
-        if (create_branch) try commit_args.appendSlice(self.alloc, &.{ "--branch", branch });
-        if (create_branch and changed.items.len == 0) try commit_args.append(self.alloc, "--allow-empty");
+        try commit_args.appendSlice(worker.alloc, &.{ "commit", "--delta", "--hash", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
+        if (create_branch) try commit_args.appendSlice(worker.alloc, &.{ "--branch", branch });
+        if (create_branch and changed.items.len == 0) try commit_args.append(worker.alloc, "--allow-empty");
         for (changed.items) |file| {
-            var parent = try contentParent(self.alloc, tree, file.path);
+            var parent = try contentParent(worker.alloc, tree, file.path);
             defer parent.close(io_mod.getIo());
-            try atomicWriteAt(self.alloc, parent, std.Io.Dir.path.basename(file.path), file.content);
-            try commit_args.append(self.alloc, file.path);
+            try atomicWriteAt(worker.alloc, parent, std.Io.Dir.path.basename(file.path), file.content);
+            try commit_args.append(worker.alloc, file.path);
         }
         if (std.mem.eql(u8, branch, company_branch)) try fault("company-sparse-written");
-        if (add.items.len > 0) _ = try self.run(tree, add.items);
-        _ = try self.run(tree, commit_args.items);
-        const revision_id = try self.fullRevision(tree, "current");
-        const after = try self.fileManifest(revision_id);
-        const changes = try fossil_manifest.compare(self.alloc, before, after);
+        if (add.items.len > 0) _ = try worker.run(tree, add.items);
+        const commit_output = try worker.run(tree, commit_args.items);
+        const revision_id = if (parseCommitNewVersion(commit_output)) |parsed|
+            try worker.alloc.dupe(u8, parsed)
+        else
+            (try worker.tryCheckoutHashDirect(tree)) orelse try worker.fullRevision(tree, "current");
+        const after = try worker.fileManifest(revision_id);
+        const changes = try fossil_manifest.compare(worker.alloc, before, after);
         if (changes.len != changed.items.len) return error.WorkspaceVerificationFailed;
         for (changes) |change| {
             const expected = for (changed.items) |file| {
@@ -1090,14 +1174,18 @@ pub const Manager = struct {
             if (saved.mode != .regular) return error.WorkspaceVerificationFailed;
             const artifact_id = saved.artifact orelse return error.WorkspaceVerificationFailed;
             try fossil_manifest.verifyObject(artifact_id, expected.content);
-            const stored = try self.retrievalArtifact(artifact_id);
+            const stored = try worker.retrievalArtifact(artifact_id);
             if (!std.mem.eql(u8, expected.content, stored)) return error.WorkspaceVerificationFailed;
         }
         if (std.mem.eql(u8, branch, company_branch)) try fault("company-sparse-commit-verified");
-        return .{ .revision = revision_id, .tree = tree };
+        return .{ .revision = revision_id, .tree = tree, .persistent = persistent };
     }
 
     fn cleanCompanyTree(self: Manager, tree: []const u8, files: []const CompanyFile) !void {
+        return self.cleanSparseTree(tree, files, false);
+    }
+
+    fn cleanSparseTree(self: Manager, tree: []const u8, files: []const CompanyFile, persistent: bool) !void {
         for (files) |file| {
             const path = try join(self.alloc, tree, file.path);
             if (!exists(path)) continue;
@@ -1122,6 +1210,7 @@ pub const Manager = struct {
                 directory = std.Io.Dir.path.dirname(directory) orelse break;
             }
         }
+        if (persistent) return;
         _ = try self.run(tree, &.{ "close", "--force" });
         // Unknown files or directories keep the tree for the next recovery
         // archive. Never recursively delete a host working directory.
@@ -2320,27 +2409,46 @@ pub const Manager = struct {
         }
         // An interrupted open may have materialized files before creating its
         // checkout database. Preserve that view through the same recovery path.
-        const information = if (opened) self.run(tree, &.{"info"}) catch "" else "";
         var repository_matches = false;
         var checkout_revision: ?[]const u8 = null;
-        var lines = std.mem.splitScalar(u8, information, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "repository:")) {
-                const reported = std.mem.trim(u8, line[11..], " \t\r");
-                const real = io_mod.realpathAlloc(self.alloc, reported) catch "";
-                repository_matches = std.mem.eql(u8, real, self.repository);
-            } else if (std.mem.startsWith(u8, line, "checkout:")) {
-                const value = std.mem.trimStart(u8, line[9..], " \t");
-                checkout_revision = value[0 .. std.mem.findScalar(u8, value, ' ') orelse value.len];
+        var direct_state_checked = false;
+        if (opened and comptime !builtin.target.cpu.arch.isWasm()) {
+            if (try checkoutDbPath(self.alloc, tree)) |db_path| {
+                if (fossil_sqlite_reader.readCheckoutState(self.alloc, db_path)) |state| {
+                    defer state.deinit(self.alloc);
+                    const real = io_mod.realpathAlloc(self.alloc, state.repository) catch "";
+                    repository_matches = std.mem.eql(u8, real, self.repository);
+                    if (state.checkout_hash) |h| {
+                        if (immutableRevision(h)) checkout_revision = try self.alloc.dupe(u8, h);
+                    }
+                    direct_state_checked = true;
+                } else |_| {}
+            }
+        }
+        if (opened and !direct_state_checked) {
+            const information = self.run(tree, &.{"info"}) catch "";
+            var lines = std.mem.splitScalar(u8, information, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.startsWith(u8, line, "repository:")) {
+                    const reported = std.mem.trim(u8, line[11..], " \t\r");
+                    const real = io_mod.realpathAlloc(self.alloc, reported) catch "";
+                    repository_matches = std.mem.eql(u8, real, self.repository);
+                } else if (std.mem.startsWith(u8, line, "checkout:")) {
+                    const value = std.mem.trimStart(u8, line[9..], " \t");
+                    checkout_revision = value[0 .. std.mem.findScalar(u8, value, ' ') orelse value.len];
+                }
             }
         }
         const target = try self.revision(revision_id);
         const clean = if (repository_matches)
-            (try self.run(tree, &.{ "changes", "--differ", "--merge", "--dotfiles" })).len == 0
+            (try self.run(tree, &.{ "changes", "--merge", "--dotfiles" })).len == 0
         else
             false;
         if (clean) {
-            if (checkout_revision != null and std.mem.eql(u8, try self.fullRevision(tree, "current"), target)) return tree;
+            if (checkout_revision) |rev| {
+                const full_current = if (immutableRevision(rev)) rev else try self.fullRevision(tree, "current");
+                if (std.mem.eql(u8, full_current, target)) return tree;
+            }
             _ = try self.run(tree, &.{ "update", "--nosync", revision_id });
             return tree;
         }
@@ -2423,7 +2531,8 @@ pub const Manager = struct {
             if (!allowedPath(path) and !std.mem.eql(u8, path, "registry.json")) return unexpectedEntry("checkout inventory", path);
         }
         _ = try self.run(tree, &.{ "addremove", "--dotfiles" });
-        _ = try self.run(tree, &.{ "commit", "--delta", "--hash", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
+        const commit_output = try self.run(tree, &.{ "commit", "--delta", "--hash", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
+        if (parseCommitNewVersion(commit_output)) |parsed| return try self.alloc.dupe(u8, parsed);
         return self.fullRevision(tree, "current");
     }
 
@@ -2442,7 +2551,8 @@ pub const Manager = struct {
         try commit_args.appendSlice(self.alloc, &.{ "commit", "--delta" });
         if (full_hash) try commit_args.append(self.alloc, "--hash");
         try commit_args.appendSlice(self.alloc, &.{ "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
-        _ = try self.run(tree, commit_args.items);
+        const commit_output = try self.run(tree, commit_args.items);
+        if (parseCommitNewVersion(commit_output)) |parsed| return try self.alloc.dupe(u8, parsed);
         return self.fullRevision(tree, "current");
     }
 
@@ -2717,8 +2827,8 @@ pub const Manager = struct {
             "";
         if (!std.mem.eql(u8, bytes, existing)) {
             const files = [_]CompanyFile{.{ .path = path, .content = bytes }};
-            const result = try self.commitSparseFiles(runtime_rev, &files, runtime_branch, "runtime-session-scratch", "Record selected workspace task");
-            if (result.tree) |tree| try self.cleanCompanyTree(tree, &files);
+            const result = try self.commitSparseFiles(runtime_rev, &files, runtime_branch, "runtime-sparse", "Record selected workspace task");
+            if (result.tree) |tree| try self.cleanSparseTree(tree, &files, result.persistent);
         }
         try atomicWrite(self.alloc, try self.sessionPath(session), task.id);
     }
@@ -2869,18 +2979,25 @@ pub const Manager = struct {
         return self.saveBackgroundRecordAndSelection(entry, expected_sha256, null, null);
     }
 
-    /// Retain only the requested host record. A sparse checkout avoids hashing
-    /// unrelated documents and execution history for each conversation update.
-    fn retainRuntimeFile(self: Manager, path: []const u8, bytes: []const u8, message: []const u8) !void {
+    /// Retain one or more host diagnostic records in a single sparse commit on
+    /// `omos-runtime`, avoiding redundant Fossil commits and full-tree scans.
+    pub fn retainRuntimeFiles(self: Manager, files: []const CompanyFile, message: []const u8) !void {
+        if (files.len == 0) return;
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         var writer = self;
         writer.alloc = scratch.allocator();
         const lease = try writer.writerLease();
         defer lease.release();
+        const result = try writer.commitSparseFiles(try writer.runtimeRevisionIfPresent(), files, runtime_branch, "runtime-sparse", message);
+        if (result.tree) |tree| try writer.cleanSparseTree(tree, files, result.persistent);
+    }
+
+    /// Retain only the requested host record. A sparse checkout avoids hashing
+    /// unrelated documents and execution history for each conversation update.
+    fn retainRuntimeFile(self: Manager, path: []const u8, bytes: []const u8, message: []const u8) !void {
         const files = [_]CompanyFile{.{ .path = path, .content = bytes }};
-        const result = try writer.commitSparseFiles(try writer.runtimeRevisionIfPresent(), &files, runtime_branch, "runtime-record-scratch", message);
-        if (result.tree) |tree| try writer.cleanCompanyTree(tree, &files);
+        try self.retainRuntimeFiles(&files, message);
     }
 
     pub const CommunicationWrite = struct { key: []const u8, expected: ?[]const u8 = null, content: []const u8 };
@@ -2926,8 +3043,16 @@ pub const Manager = struct {
             } else if (item.expected != null) return error.CommunicationConflict;
             try files.append(writer.alloc, .{ .path = try writer.communicationPath(item.key), .content = item.content });
         }
-        const result = try writer.commitSparseFiles(revision_id, files.items, runtime_branch, "communications-scratch", "Retain contract communications");
-        if (result.tree) |tree| try writer.cleanCompanyTree(tree, files.items);
+        const result = try writer.commitSparseFiles(revision_id, files.items, runtime_branch, "runtime-sparse", "Retain contract communications");
+        if (result.tree) |tree| try writer.cleanSparseTree(tree, files.items, result.persistent);
+    }
+
+    /// Build a portable routing decision file allocated on `self.alloc` so
+    /// callers can batch it with other turn-end runtime records in one commit.
+    pub fn buildRoutingDecisionFile(self: Manager, session: []const u8, message: []const u8, decision: anytype) !CompanyFile {
+        const routing_record = try json(self.alloc, .{ .version = "omos.routing-record/v1", .session = session, .message_sha256 = try hash(self.alloc, message), .at_ms = io_mod.milliTimestamp(), .decision = decision, .authority = "advisory" });
+        const path = try self.alloc.print("runtime/routing/{s}/{s}.json", .{ try hash(self.alloc, session), try hash(self.alloc, routing_record) });
+        return .{ .path = path, .content = routing_record };
     }
 
     /// Host-owned diagnostic records are portable workspace history, not
@@ -2937,9 +3062,8 @@ pub const Manager = struct {
         defer scratch.deinit();
         var writer = self;
         writer.alloc = scratch.allocator();
-        const routing_record = try json(writer.alloc, .{ .version = "omos.routing-record/v1", .session = session, .message_sha256 = try hash(writer.alloc, message), .at_ms = io_mod.milliTimestamp(), .decision = decision, .authority = "advisory" });
-        const path = try writer.alloc.print("runtime/routing/{s}/{s}.json", .{ try hash(writer.alloc, session), try hash(writer.alloc, routing_record) });
-        try writer.retainRuntimeFile(path, routing_record, "Record conversation routing decision");
+        const file = try writer.buildRoutingDecisionFile(session, message, decision);
+        try writer.retainRuntimeFile(file.path, file.content, "Record conversation routing decision");
     }
 
     pub fn retainAttentionEvent(self: Manager, turn: []const u8, cursor: usize, event: std.json.Value) !void {
@@ -2952,14 +3076,26 @@ pub const Manager = struct {
         try writer.retainRuntimeFile(path, bytes, "Retain human attention event");
     }
 
+    pub fn buildLookupDecisionsFile(self: Manager, session: []const u8, message: []const u8, decisions: anytype) !CompanyFile {
+        const bytes = try json(self.alloc, .{ .version = "omos.lookup-record/v1", .session = session, .message_sha256 = try hash(self.alloc, message), .at_ms = io_mod.milliTimestamp(), .decisions = decisions, .authority = "advisory_not_evidence_or_permission" });
+        const path = try self.alloc.print("runtime/lookups/{s}/{s}.json", .{ try hash(self.alloc, session), try hash(self.alloc, bytes) });
+        return .{ .path = path, .content = bytes };
+    }
+
     pub fn retainLookupDecisions(self: Manager, session: []const u8, message: []const u8, decisions: anytype) !void {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         var writer = self;
         writer.alloc = scratch.allocator();
-        const bytes = try json(writer.alloc, .{ .version = "omos.lookup-record/v1", .session = session, .message_sha256 = try hash(writer.alloc, message), .at_ms = io_mod.milliTimestamp(), .decisions = decisions, .authority = "advisory_not_evidence_or_permission" });
-        const path = try writer.alloc.print("runtime/lookups/{s}/{s}.json", .{ try hash(writer.alloc, session), try hash(writer.alloc, bytes) });
-        try writer.retainRuntimeFile(path, bytes, "Retain lookup stopping decisions");
+        const file = try writer.buildLookupDecisionsFile(session, message, decisions);
+        try writer.retainRuntimeFile(file.path, file.content, "Retain lookup stopping decisions");
+    }
+
+    pub fn buildConversationFile(self: Manager, session: []const u8, projection: std.json.Value) !CompanyFile {
+        const bytes = try portableValue(self.alloc, projection);
+        if (bytes.len > 8 * 1024 * 1024) return error.ConversationProjectionTooLarge;
+        const path = try self.alloc.print("runtime/conversations/{s}.json", .{try hash(self.alloc, session)});
+        return .{ .path = path, .content = bytes };
     }
 
     pub fn retainConversation(self: Manager, session: []const u8, projection: std.json.Value) !void {
@@ -2967,10 +3103,8 @@ pub const Manager = struct {
         defer scratch.deinit();
         var writer = self;
         writer.alloc = scratch.allocator();
-        const bytes = try portableValue(writer.alloc, projection);
-        if (bytes.len > 8 * 1024 * 1024) return error.ConversationProjectionTooLarge;
-        const path = try writer.alloc.print("runtime/conversations/{s}.json", .{try hash(writer.alloc, session)});
-        try writer.retainRuntimeFile(path, bytes, "Retain readable conversation history");
+        const file = try writer.buildConversationFile(session, projection);
+        try writer.retainRuntimeFile(file.path, file.content, "Retain readable conversation history");
     }
 
     /// Queue and release selection in one canonical commit. A private recovery
@@ -3078,34 +3212,55 @@ pub const Manager = struct {
         return try self.loadTask(id);
     }
 
+    pub const InitialPlan = struct {
+        capability: []const u8,
+        summary: []const u8,
+        obligations: []const contract.Obligation = &.{},
+        checks: []const []const u8 = &.{},
+    };
+
     /// Starts from an exact parent revision. Each task owns a separate Fossil
     /// checkout; branch changes never affect Git's checkout or another task.
     pub fn start(self: Manager, session: []const u8, project: []const u8, goal: []const u8, parent: ?Task) !Task {
-        return self.startBound(session, project, goal, parent, null, null);
+        return self.startBound(session, project, goal, parent, null, null, null);
     }
 
     /// Starts a task and persists specialist realisation metadata (`realisation_id`,
     /// `required_tools`, and portable `skill_bindings`) from a resolved assignment
     /// on the initial work contract. Recording these fields never grants tool permissions.
     pub fn startWithAssignment(self: Manager, session: []const u8, project: []const u8, goal: []const u8, parent: ?Task, assignment: ?@import("realisation_selection.zig").Assignment) !Task {
-        return self.startBound(session, project, goal, parent, null, assignment);
+        return self.startBound(session, project, goal, parent, null, assignment, null);
+    }
+
+    /// Starts a task with optional specialist assignment and optional initial
+    /// host-validated plan pinned in the same initial `task/<id>` Fossil commit.
+    pub fn startWithAssignmentAndPlan(
+        self: Manager,
+        session: []const u8,
+        project: []const u8,
+        goal: []const u8,
+        parent: ?Task,
+        assignment: ?@import("realisation_selection.zig").Assignment,
+        initial_plan: ?InitialPlan,
+    ) !Task {
+        return self.startBound(session, project, goal, parent, null, assignment, initial_plan);
     }
 
     pub fn startCompany(self: Manager, session: []const u8, project: []const u8, goal: []const u8, authority: @import("company_authority.zig").Binding) !Task {
         if (!self.company_operation_held) return error.CompanyOperationLeaseRequired;
-        return self.startBound(session, project, goal, null, authority, null);
+        return self.startBound(session, project, goal, null, authority, null, null);
     }
 
-    fn startBound(self: Manager, session: []const u8, project: []const u8, goal: []const u8, parent: ?Task, authority: ?@import("company_authority.zig").Binding, assignment: ?@import("realisation_selection.zig").Assignment) !Task {
+    fn startBound(self: Manager, session: []const u8, project: []const u8, goal: []const u8, parent: ?Task, authority: ?@import("company_authority.zig").Binding, assignment: ?@import("realisation_selection.zig").Assignment, initial_plan: ?InitialPlan) !Task {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         var worker = self;
         worker.alloc = scratch.allocator();
-        const created_id = try worker.startBoundInner(session, project, goal, parent, authority, assignment);
+        const created_id = try worker.startBoundInner(session, project, goal, parent, authority, assignment, initial_plan);
         return self.loadTask(created_id);
     }
 
-    fn startBoundInner(self: Manager, session: []const u8, project: []const u8, goal: []const u8, parent: ?Task, authority: ?@import("company_authority.zig").Binding, assignment: ?@import("realisation_selection.zig").Assignment) ![]const u8 {
+    fn startBoundInner(self: Manager, session: []const u8, project: []const u8, goal: []const u8, parent: ?Task, authority: ?@import("company_authority.zig").Binding, assignment: ?@import("realisation_selection.zig").Assignment, initial_plan: ?InitialPlan) ![]const u8 {
         if (goal.len > max_bytes or !std.unicode.utf8ValidateSlice(goal)) return error.WorkspaceGoalTooLarge;
         const lease = try self.writerLease();
         defer lease.release();
@@ -3122,7 +3277,7 @@ pub const Manager = struct {
         var objective_len = @min(request_text.len, 8192);
         while (objective_len > 0 and !std.unicode.utf8ValidateSlice(request_text[0..objective_len])) objective_len -= 1;
         const request_artifact = if (request_text.len > objective_len) try self.alloc.print("artifacts/{s}", .{try hash(self.alloc, request_text)}) else null;
-        const model_basis = if (parent) |p| blk: {
+        var model_basis = if (parent) |p| blk: {
             var basis = p.model_basis;
             if (basis) |*pinned| pinned.capability = null;
             break :blk basis;
@@ -3133,13 +3288,13 @@ pub const Manager = struct {
             .objective = if (request_text.len > 0) request_text[0..objective_len] else "Respond to the user's request and attachments.",
             .obligations = &.{.{ .id = "request_complete", .description = "Fulfil every requested outcome and acceptance criterion, using successful host evidence for actions." }},
         };
+        const declaration: ?model.Declaration = if (model_basis) |basis| self.loadDeclaration(basis.revision) catch null else null;
         if (assignment) |assigned| {
             const selection = @import("realisation_selection.zig");
             const trimmed_realisation = std.mem.trim(u8, assigned.realisation, " \t\r\n");
             if (trimmed_realisation.len > 0) {
                 definition.realisation_id = try self.alloc.dupe(u8, trimmed_realisation);
             }
-            const declaration = if (model_basis) |basis| self.loadDeclaration(basis.revision) catch null else null;
             const raw_tools = if (assigned.required_tools.len > 0)
                 assigned.required_tools
             else if (declaration != null and trimmed_realisation.len > 0)
@@ -3183,6 +3338,61 @@ pub const Manager = struct {
             const checked_definition = try contract.parse(self.alloc, try json(self.alloc, definition));
             checked_definition.deinit();
         }
+        var plan_file: ?CompanyFile = null;
+        if (initial_plan) |plan_cfg| if (authority == null and parent == null and model_basis != null and model_basis.?.capability == null) {
+            if (declaration) |declaration_value| {
+                var found = false;
+                for (model.items(model.spec(declaration_value.value), "capabilities")) |item| found = found or std.mem.eql(u8, model.text(item, "id"), plan_cfg.capability);
+                if (found and model.nativeCapability(declaration_value, plan_cfg.capability) and plan_cfg.obligations.len <= 32 and plan_cfg.summary.len <= 4096 and plan_cfg.checks.len <= 32) {
+                    const operation = if (std.mem.eql(u8, plan_cfg.capability, "coding_task")) "change_code" else "complete_task";
+                    const req_for_plan = if (request_text.len > 0) request_text else definition.objective;
+                    if (model.validateOperation(self.alloc, declaration_value, operation, (try std.json.parseFromSlice(std.json.Value, self.alloc, try json(self.alloc, .{ .request = req_for_plan }), .{})).value, .input)) |_| {
+                        var all: std.ArrayList(contract.Obligation) = .empty;
+                        for (try contract.revisedObligations(self.alloc, definition, plan_cfg.obligations, &.{})) |obligation| {
+                            try all.append(self.alloc, obligation);
+                        }
+                        if (std.mem.eql(u8, plan_cfg.capability, "coding_task")) {
+                            try all.append(self.alloc, .{ .id = "coding_validation", .description = "Run the applicable repository checks against the final changed source. Cite successful validation evidence and disclose any unavailable check or remaining failure." });
+                            try all.append(self.alloc, .{ .id = "coding_summary", .description = "Provide a final answer stating the requested behavior, files changed, checks actually run and material limitations, supported by host evidence." });
+                        }
+                        var planned_definition = definition;
+                        if (all.items.len > definition.obligations.len) {
+                            planned_definition.version = std.math.add(u32, planned_definition.version, 1) catch return error.StaleWorkContract;
+                        }
+                        planned_definition.obligations = all.items;
+                        const checked_plan_def = try contract.parse(self.alloc, try json(self.alloc, planned_definition));
+                        checked_plan_def.deinit();
+                        var planned_basis = model_basis.?;
+                        planned_basis.capability = try self.alloc.dupe(u8, plan_cfg.capability);
+                        const plan_bytes = try json(self.alloc, .{
+                            .kind = "task_plan",
+                            .task = id,
+                            .contract_version = planned_definition.version,
+                            .value = .{
+                                .task = id,
+                                .summary = plan_cfg.summary,
+                                .obligations = planned_definition.obligations,
+                                .checks = plan_cfg.checks,
+                                .basis = planned_basis,
+                            },
+                        });
+                        var plan_record_ok = true;
+                        if (model.hasOperation(declaration_value, "omos_record_plan")) {
+                            const row = (try std.json.parseFromSlice(std.json.Value, self.alloc, plan_bytes, .{})).value;
+                            model.validateOperation(self.alloc, declaration_value, "omos_record_plan", model.field(row, "value").?, .input) catch {
+                                plan_record_ok = false;
+                            };
+                        }
+                        if (plan_record_ok) {
+                            definition = planned_definition;
+                            model_basis = planned_basis;
+                            const plan_path = try self.alloc.print("history/{s}/{s}.json", .{ id, try hash(self.alloc, plan_bytes) });
+                            plan_file = .{ .path = plan_path, .content = plan_bytes };
+                        }
+                    } else |_| {}
+                }
+            }
+        };
         const task: Task = .{
             .id = id,
             .created_at_ms = io_mod.milliTimestamp(),
@@ -3202,8 +3412,9 @@ pub const Manager = struct {
         var files: std.ArrayList(CompanyFile) = .empty;
         if (request_artifact) |path| try files.append(self.alloc, .{ .path = path, .content = request_text });
         try files.append(self.alloc, .{ .path = try self.taskPath(id), .content = try json(self.alloc, task) });
-        const committed = try self.commitSparseFilesAt(base, true, files.items, branch, "task-contract-scratch", "Record task contract");
-        if (committed.tree) |tree| try self.cleanCompanyTree(tree, files.items);
+        if (plan_file) |pf| try files.append(self.alloc, pf);
+        const committed = try self.commitSparseFilesAt(base, true, files.items, branch, "task-sparse", if (plan_file != null) "Record task contract and pinned plan" else "Record task contract");
+        if (committed.tree) |tree| try self.cleanSparseTree(tree, files.items, committed.persistent);
         try self.saveTask(task);
         try self.selectSession(session, task);
         return id;
@@ -3733,8 +3944,8 @@ pub const Manager = struct {
 
     fn commitTaskFilesSparse(self: Manager, task: Task, files: []const CompanyFile, message: []const u8) ![]const u8 {
         const base = try self.revision(task.branch);
-        const result = try self.commitSparseFilesAt(base, false, files, task.branch, "task-sparse-scratch", message);
-        if (result.tree) |tree| try self.cleanCompanyTree(tree, files);
+        const result = try self.commitSparseFilesAt(base, false, files, task.branch, "task-sparse", message);
+        if (result.tree) |tree| try self.cleanSparseTree(tree, files, result.persistent);
         return result.revision;
     }
 
@@ -5474,14 +5685,24 @@ pub const Manager = struct {
         return join(self.alloc, try join(self.alloc, self.root, "publications"), id);
     }
 
+    const PrevalidatedPublication = struct {
+        target_head: []const u8,
+        source: []const u8,
+        runtime_activation: ?@import("capability_runtime.zig").Activation,
+        promotion_activation: ?@import("company_promotion.zig").Activation,
+    };
+
     /// Publication has a durable operation identity. A crash after commit but
     /// before acknowledgement discovers the committed receipt and never reruns
     /// tools or asks the actor to repeat already completed external effects.
     pub fn publish(self: Manager, task: Task, review: Review) ![]const u8 {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
+        var local_reads: @import("immutable_read_cache.zig").Cache = .{ .alloc = scratch.allocator() };
+        defer local_reads.deinit();
         var worker = self;
         worker.alloc = scratch.allocator();
+        if (worker.immutable_reads == null) worker.immutable_reads = &local_reads;
         const accepted_rev = try worker.publishInner(task, review);
         return self.alloc.dupe(u8, accepted_rev);
     }
@@ -5493,7 +5714,8 @@ pub const Manager = struct {
         defer lease.release();
         const latest = try self.refreshTaskContextLocked(try self.loadTask(task.id));
         try @import("company_authority.zig").authorizeTask(self, latest);
-        if (latest.authority != null and !try self.sameRevision(latest.base_revision, try self.revision(latest.parent))) return error.CompanyReconciliationRequired;
+        const target_revision = try self.revision(task.parent);
+        if (latest.authority != null and !try self.sameRevision(latest.base_revision, target_revision)) return error.CompanyReconciliationRequired;
         if (latest.revision_pending) return error.TaskContractRevisionPending;
         try self.checkReviewFence(latest);
         if (self.review_fence == null) if (latest.review_job) |id| {
@@ -5524,10 +5746,9 @@ pub const Manager = struct {
         if (!try self.sameRevision(review.revision, try self.revision(task.branch))) return error.WorkspaceRevisionChanged;
         if ((try self.entries(try self.journalDir(task))).len != 0) return error.WorkspacePendingEvidence;
         if (try self.uiChanged(latest.base_revision, review.revision) and !try self.hasUiReceipt(latest, review.revision)) return error.UiValidationRequired;
-        try self.requireMergeable(latest, review.revision, try self.revision(task.parent));
+        try self.requireMergeable(latest, review.revision, target_revision);
         try self.validateDependencies(latest);
         const operation = try hash(self.alloc, try json(self.alloc, .{ task.id, review.revision, review.contract_version, task.parent }));
-        const target_revision = try self.revision(task.parent);
         const runtime_activation = try @import("capability_runtime.zig").activation(self, latest, review.revision, target_revision);
         const promotion_activation = try @import("company_promotion.zig").activation(self, latest, review.revision, target_revision);
         const publication: Publication = .{
@@ -5546,7 +5767,12 @@ pub const Manager = struct {
         pending.state = .publication_pending;
         try self.saveTask(pending);
         try fault("publication-prepared");
-        return self.finishPublication(publication);
+        return self.finishPublicationInner(publication, .{
+            .target_head = target_revision,
+            .source = review.revision,
+            .runtime_activation = runtime_activation,
+            .promotion_activation = promotion_activation,
+        });
     }
 
     fn publicationClaims(self: Manager, publication: Publication, authority_revision: []const u8, epoch: u64, issued_ms: i64) !company_publication.Claims {
@@ -5645,6 +5871,10 @@ pub const Manager = struct {
     }
 
     fn finishPublication(self: Manager, pending_publication: Publication) ![]const u8 {
+        return self.finishPublicationInner(pending_publication, null);
+    }
+
+    fn finishPublicationInner(self: Manager, pending_publication: Publication, prevalidated: ?PrevalidatedPublication) ![]const u8 {
         var publication = pending_publication;
         const receipt = try self.alloc.print("acceptances/{s}.json", .{publication.operation});
         const already = self.readAtRevision(receipt, publication.target) catch null;
@@ -5654,32 +5884,46 @@ pub const Manager = struct {
             accepted_revision = try self.receiptRevision(try parse(self.alloc, Publication, bytes));
         } else {
             try @import("company_authority.zig").authorizeTask(self, publication.task);
-            if (publication.task.authority != null and !try self.sameRevision(publication.task.base_revision, try self.revision(publication.target))) return error.CompanyReconciliationRequired;
+            const target_head = try self.revision(publication.target);
+            if (publication.task.authority != null and !try self.sameRevision(publication.task.base_revision, target_head)) return error.CompanyReconciliationRequired;
             if (publication.review_fence) |fence| {
                 const job = try self.loadReviewJob(publication.task, fence.job);
                 if (job.kind != .completion) return error.WorkspaceReviewRequired;
                 if (!@import("review_job.zig").owns(job, fence, io_mod.milliTimestamp())) return error.StaleReviewLease;
             }
-            if (!try self.sameRevision(try self.revision(publication.task.branch), publication.source)) return error.WorkspaceRevisionChanged;
-            const target_head = try self.revision(publication.target);
+            const reuse_prevalidated = if (prevalidated) |pre|
+                std.mem.eql(u8, pre.target_head, target_head) and std.mem.eql(u8, pre.source, publication.source)
+            else
+                false;
+            if (!reuse_prevalidated) {
+                if (!try self.sameRevision(try self.revision(publication.task.branch), publication.source)) return error.WorkspaceRevisionChanged;
+            }
             // The lease protects this manager's writers; Fossil's no-fork commit
             // also fences external processes that advance the target branch.
             const tree = try self.checkoutAt("workspace-integration", target_head);
-            try self.requireMergeable(publication.task, publication.source, target_head);
-            try self.validateDependencies(publication.task);
+            if (!reuse_prevalidated) {
+                try self.requireMergeable(publication.task, publication.source, target_head);
+                try self.validateDependencies(publication.task);
+            }
             if (publication.task.authority != null and publication.version >= 2) {
                 const authority_revision = (try self.companyRevision()) orelse return error.CompanyNotInitialized;
                 const current = try record_json.decode(@import("company_authority.zig").State, self.alloc, try self.contentAt("authority/state.json", authority_revision), .{});
                 publication.issuer_proof = try company_publication.seal(self, try self.publicationClaims(publication, authority_revision, current.epoch, io_mod.milliTimestamp()));
             }
-            const runtime_activation = try @import("capability_runtime.zig").activation(self, publication.task, publication.source, target_head);
+            const runtime_activation = if (reuse_prevalidated)
+                prevalidated.?.runtime_activation
+            else
+                try @import("capability_runtime.zig").activation(self, publication.task, publication.source, target_head);
             if (runtime_activation) |activation| {
                 const expected = publication.capability_activation orelse return error.InvalidCapabilityRuntimeProof;
                 if (!std.mem.eql(u8, expected.graph_hash, activation.graph_hash) or !std.mem.eql(u8, expected.receipt, activation.receipt)) return error.CapabilityRuntimeVerificationRequired;
                 const definition = try model.parse(self.alloc, activation.definition);
                 publication.capability_activation.?.definition_hash = definition.hash;
             } else if (publication.capability_activation != null) return error.InvalidCapabilityRuntimeProof;
-            const promotion_activation = try @import("company_promotion.zig").activation(self, publication.task, publication.source, target_head);
+            const promotion_activation = if (reuse_prevalidated)
+                prevalidated.?.promotion_activation
+            else
+                try @import("company_promotion.zig").activation(self, publication.task, publication.source, target_head);
             if (promotion_activation) |activation| {
                 const expected = publication.capability_promotion orelse return error.InvalidCapabilityPromotion;
                 if (!std.mem.eql(u8, expected.graph_hash, activation.graph_hash) or !std.mem.eql(u8, expected.plan, activation.plan_artifact)) return error.InvalidCapabilityPromotion;
@@ -6694,7 +6938,7 @@ test "fossil_workspace: pure reads bypass command.lock and enable WAL on open" {
     try environ.put("HOME", root);
     const prev_environ = io_mod.environMap();
     io_mod.setEnvironMap(&environ);
-    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev);
+    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev) else io_mod.setLibcEnviron();
 
     const fossil_bin = "fossil";
     const runFossil = struct {
@@ -6958,7 +7202,7 @@ test "fossil_workspace: companyViewHeaders sidecar index parity, pagination, col
     if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
     const prev_environ = io_mod.environMap();
     io_mod.setEnvironMap(&environ);
-    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev);
+    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev) else io_mod.setLibcEnviron();
 
     var writer_queue: WriterQueue = .{};
     defer writer_queue.deinit();
@@ -7089,7 +7333,7 @@ test "fossil_workspace: auto-rebase merges disjoint files and non-overlapping li
     if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
     const prev_environ = io_mod.environMap();
     io_mod.setEnvironMap(&environ);
-    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev);
+    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev) else io_mod.setLibcEnviron();
 
     var writer_queue: WriterQueue = .{};
     defer writer_queue.deinit();
@@ -7299,14 +7543,12 @@ test "fossil_workspace: sparse task lifecycle disables repo-cksum, coalesces che
     const project_dir = try join(alloc, root, "project");
     try mkdir(project_dir);
 
-    const EnvFallback = struct {
-        var empty: std.process.Environ.Map = .init(std.heap.page_allocator);
-    };
     var environ = std.process.Environ.Map.init(alloc);
     try environ.put("HOME", root);
     if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io_mod.environMap();
     io_mod.setEnvironMap(&environ);
-    defer io_mod.setEnvironMap(&EnvFallback.empty);
+    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev) else io_mod.setLibcEnviron();
 
     var writer_queue: WriterQueue = .{};
     defer writer_queue.deinit();
@@ -7395,4 +7637,133 @@ test "fossil_workspace detects transient SQLite busy stderr for retry backoff" {
     try std.testing.expect(Manager.isSqliteBusyStderr("Error: database table is locked (SQLITE_LOCKED)"));
     try std.testing.expect(!Manager.isSqliteBusyStderr("fossil: no such file"));
     try std.testing.expect(!Manager.isSqliteBusyStderr(""));
+}
+
+test "fossil_workspace parses New_Version from commit output" {
+    const sha3 = "955089ec12a291a9bba2c9e2e986097be4f2384bd91bbe70d5399e04f49dd01d";
+    try std.testing.expectEqualStrings(
+        sha3,
+        Manager.parseCommitNewVersion("New_Version: " ++ sha3 ++ "\n").?,
+    );
+    try std.testing.expect(Manager.parseCommitNewVersion("New_Version: not-a-hash\n") == null);
+    try std.testing.expect(Manager.parseCommitNewVersion("nothing to commit\n") == null);
+}
+
+test "fossil_workspace reuses persistent sparse checkouts, batches runtime records, and pins initial plan in one commit" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const repo_path = try join(alloc, root, "repo.fossil");
+    const project_dir = try join(alloc, root, "project");
+    try mkdir(project_dir);
+
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io_mod.environMap();
+    io_mod.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev) else io_mod.setLibcEnviron();
+
+    var writer_queue: WriterQueue = .{};
+    defer writer_queue.deinit();
+
+    var manager = try Manager.init(alloc, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    // 1. Batched retainRuntimeFiles commits routing + conversation in ONE commit
+    //    and leaves the persistent `runtime-sparse` checkout ready for reuse.
+    const routing_file = try manager.buildRoutingDecisionFile("sess-batch", "Hello world", .{ .route = "conversation", .reason = "test" });
+    const conv_val = try parse(alloc, std.json.Value, "{\"version\":\"omos.conversation/v1\",\"session\":\"sess-batch\",\"turns\":[]}");
+    const conv_file = try manager.buildConversationFile("sess-batch", conv_val);
+    try manager.retainRuntimeFiles(&.{ routing_file, conv_file }, "Retain readable conversation history and routing decision");
+
+    const runtime_rev_1 = (try manager.runtimeRevisionIfPresent()).?;
+    try std.testing.expect(std.mem.eql(u8, routing_file.content, try manager.readAtRevision(routing_file.path, runtime_rev_1)));
+    try std.testing.expect(std.mem.eql(u8, conv_file.content, try manager.readAtRevision(conv_file.path, runtime_rev_1)));
+    const runtime_sparse = try join(alloc, manager.root, "runtime-sparse");
+    try std.testing.expect(Manager.sparseCheckoutClean(runtime_sparse));
+
+    // A second runtime write reuses the persistent sparse checkout in place.
+    const routing_file_2 = try manager.buildRoutingDecisionFile("sess-batch", "Second prompt", .{ .route = "retrieval", .reason = "test" });
+    try manager.retainRuntimeFiles(&.{routing_file_2}, "Record conversation routing decision");
+    const runtime_rev_2 = (try manager.runtimeRevisionIfPresent()).?;
+    const rt_checkin = try manager.checkinMetadata(runtime_rev_2);
+    try std.testing.expectEqualStrings(runtime_rev_1, rt_checkin.parent.?);
+    try std.testing.expect(Manager.sparseCheckoutClean(runtime_sparse));
+
+    // Any unexpected leftover file in the persistent sparse checkout triggers
+    // safe `.recovery-*` quarantine without data loss.
+    const stray_path = try join(alloc, runtime_sparse, "stray-interrupted.tmp");
+    try atomicWrite(alloc, stray_path, "leftover");
+    try std.testing.expect(!Manager.sparseCheckoutClean(runtime_sparse));
+    const routing_file_3 = try manager.buildRoutingDecisionFile("sess-batch", "Third prompt", .{ .route = "conversation", .reason = "test" });
+    try manager.retainRuntimeFiles(&.{routing_file_3}, "Record conversation routing decision");
+    try std.testing.expect(Manager.sparseCheckoutClean(runtime_sparse));
+    var saw_recovery_archive = false;
+    var root_dir = try std.Io.Dir.cwd().openDir(io_mod.getIo(), manager.root, .{ .iterate = true });
+    defer root_dir.close(io_mod.getIo());
+    var root_it = root_dir.iterate();
+    while (try root_it.next(io_mod.getIo())) |entry| {
+        if (std.mem.startsWith(u8, entry.name, "runtime-sparse.recovery-")) saw_recovery_archive = true;
+    }
+    try std.testing.expect(saw_recovery_archive);
+
+    // 2. startWithAssignmentAndPlan pins model_basis.capability + task_plan in ONE commit.
+    const trunk_before = try manager.revision("trunk");
+    const planned_task = try manager.startWithAssignmentAndPlan(
+        "sess-plan",
+        project_dir,
+        "Inspect live page heading",
+        null,
+        null,
+        .{ .capability = "general_task", .summary = "Pin initial request contract" },
+    );
+    try std.testing.expect(planned_task.model_basis != null);
+    try std.testing.expectEqualStrings("general_task", planned_task.model_basis.?.capability.?);
+    try std.testing.expectEqual(@as(u32, 1), planned_task.definition.version);
+    const task_rev = try manager.revision(planned_task.branch);
+    const task_checkin = try manager.checkinMetadata(task_rev);
+    // Parent is trunk directly: contract + plan landed in a single commit.
+    try std.testing.expectEqualStrings(trunk_before, task_checkin.parent.?);
+    const history_paths = try manager.taskHistoryPaths(planned_task, task_rev);
+    try std.testing.expectEqual(@as(usize, 1), history_paths.len);
+
+    // 3. coding_task initial plan adds native coding obligations and bumps version to 2 in one commit.
+    const coding_task = try manager.startWithAssignmentAndPlan(
+        "sess-coding-plan",
+        project_dir,
+        "Refactor helper and run tests",
+        null,
+        null,
+        .{ .capability = "coding_task", .summary = "Pin coding task contract" },
+    );
+    try std.testing.expectEqualStrings("coding_task", coding_task.model_basis.?.capability.?);
+    try std.testing.expectEqual(@as(u32, 2), coding_task.definition.version);
+    try std.testing.expectEqual(@as(usize, 3), coding_task.definition.obligations.len);
+
+    // 4. Full publish with prevalidated finishPublication preserves merge ancestry & verify().
+    const assessment_json = try std.json.Stringify.valueAlloc(alloc, contract.Assessment{
+        .contractId = planned_task.definition.id,
+        .version = planned_task.definition.version,
+        .obligations = &.{.{ .id = "request_complete", .status = .met, .evidence = &.{"ev-1"}, .note = "Verified" }},
+    }, .{});
+    const assessment_rec = try manager.recordReceipt(planned_task, "review_assessment", .{ .at_ms = io_mod.milliTimestamp(), .data = assessment_json });
+    const reviewed_rev = try manager.checkpoint(planned_task);
+    const accepted_rev = try manager.publish(planned_task, .{
+        .task_id = planned_task.id,
+        .revision = reviewed_rev,
+        .contract_version = planned_task.definition.version,
+        .disposition = "fulfilled",
+        .candidate = "Live page heading verified.",
+        .assessment = assessment_json,
+        .workspace_snapshot = "",
+        .assessment_record = assessment_rec,
+    });
+    try std.testing.expect(try manager.revisionDescendsFrom(accepted_rev, reviewed_rev));
+    try std.testing.expectEqualStrings(accepted_rev, try manager.acceptedRevision(planned_task));
+    try manager.verify();
 }

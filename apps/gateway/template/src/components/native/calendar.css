@@ -339,13 +339,22 @@
   color: var(--primary-foreground, #fff);
 }
 .calendar-day-heading button {
-  display: grid;
+  display: inline-grid;
   place-items: center;
   border: 0;
   background: transparent;
   color: var(--muted-foreground);
-  padding: 4px;
-  border-radius: 4px;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+.calendar-day-heading button:hover {
+  background: var(--secondary);
+  color: var(--foreground);
 }
 .calendar-event {
   display: block;

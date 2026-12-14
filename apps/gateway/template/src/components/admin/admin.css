@@ -1080,11 +1080,19 @@
     max-width: none;
   }
   .admin-tabs {
-    gap: 18px;
+    flex-wrap: wrap;
+    row-gap: 8px;
+    column-gap: 16px;
     margin-bottom: 22px;
     max-width: 100%;
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
+    white-space: normal;
+    overflow-x: visible;
+  }
+  .admin-tabs a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 36px;
+    padding: 4px 0 10px;
   }
   .admin-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));

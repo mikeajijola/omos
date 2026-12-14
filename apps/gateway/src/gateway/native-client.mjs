@@ -712,19 +712,10 @@ export class NativePool extends EventEmitter {
     if (this.closing) throw Error("Gateway pool is shutting down");
     const tier = normalizeTrustTier(trustTier, "private");
     const cleanActorId = this._normalizeActorKey(actorId);
-    let actorHome = null;
 
-    if (cleanActorId) {
-      const homeInfo = await ensureActorNativeHome({
-        actorId: cleanActorId,
-        baseHomeDir: this.baseHomeDir,
-        companyControlPlane: this.companyControlPlane,
-        binary: this.hasCustomCreateClient ? null : this.binary,
-        env: this.env,
-      });
-      actorHome = homeInfo.homeDir;
-    }
-
+    // Fast path: if a warm, healthy idle runner already exists for this actor
+    // and trust tier, reuse it immediately without re-running synchronous
+    // actor-home / capability sync subprocesses on the hot POST /api/chat path.
     const free = this.runners.find(
       (r) =>
         !r.closed &&
@@ -742,6 +733,18 @@ export class NativePool extends EventEmitter {
       free.lastUsedAt = Date.now();
       await free.initPromise;
       return free;
+    }
+
+    let actorHome = null;
+    if (cleanActorId) {
+      const homeInfo = await ensureActorNativeHome({
+        actorId: cleanActorId,
+        baseHomeDir: this.baseHomeDir,
+        companyControlPlane: this.companyControlPlane,
+        binary: this.hasCustomCreateClient ? null : this.binary,
+        env: this.env,
+      });
+      actorHome = homeInfo.homeDir;
     }
 
     if (this.runners.length < this.maxBranchRunners) {

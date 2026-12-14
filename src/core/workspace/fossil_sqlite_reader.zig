@@ -693,6 +693,61 @@ pub fn queryReadOnly(alloc: Allocator, repo_path: []const u8, sql: []const u8) !
     return db.queryReadOnly(alloc, sql);
 }
 
+pub const CheckoutState = struct {
+    repository: []u8,
+    checkout_hash: ?[]u8 = null,
+    has_pending_merge: bool = false,
+    has_staged_changes: bool = false,
+
+    pub fn deinit(self: CheckoutState, alloc: Allocator) void {
+        alloc.free(self.repository);
+        if (self.checkout_hash) |h| alloc.free(h);
+    }
+};
+
+/// Read Fossil checkout database metadata (`.fslckout` or `_FOSSIL_`) directly
+/// via `SQLITE_OPEN_READONLY` without spawning `fossil info` or `fossil whatis`.
+/// Caller owns returned slices via `CheckoutState.deinit`.
+pub fn readCheckoutState(alloc: Allocator, db_path: []const u8) !CheckoutState {
+    var db = try Db.openReadOnly(alloc, db_path);
+    defer db.close();
+
+    const vvar = try db.queryReadOnly(alloc, "SELECT name, CAST(value AS TEXT) FROM vvar WHERE name IN ('repository', 'checkout-hash');");
+    defer vvar.deinit(alloc);
+
+    var repository: ?[]u8 = null;
+    errdefer if (repository) |r| alloc.free(r);
+    var checkout_hash: ?[]u8 = null;
+    errdefer if (checkout_hash) |h| alloc.free(h);
+
+    for (vvar.rows) |row| {
+        if (row.len < 2 or row[0] != .text or row[1] != .text) continue;
+        if (std.mem.eql(u8, row[0].text, "repository")) {
+            if (repository) |prev| alloc.free(prev);
+            repository = try alloc.dupe(u8, row[1].text);
+        } else if (std.mem.eql(u8, row[0].text, "checkout-hash")) {
+            if (checkout_hash) |prev| alloc.free(prev);
+            checkout_hash = try alloc.dupe(u8, row[1].text);
+        }
+    }
+    const repo = repository orelse return error.InvalidFossilDatabase;
+
+    const vmerge = try db.queryReadOnly(alloc, "SELECT COUNT(*) FROM vmerge;");
+    defer vmerge.deinit(alloc);
+    const has_pending_merge = vmerge.rows.len > 0 and vmerge.rows[0].len > 0 and vmerge.rows[0][0] == .integer and vmerge.rows[0][0].integer > 0;
+
+    const vfile = try db.queryReadOnly(alloc, "SELECT COUNT(*) FROM vfile WHERE chnged != 0 OR deleted != 0 OR rid = 0;");
+    defer vfile.deinit(alloc);
+    const has_staged_changes = vfile.rows.len > 0 and vfile.rows[0].len > 0 and vfile.rows[0][0] == .integer and vfile.rows[0][0].integer > 0;
+
+    return .{
+        .repository = repo,
+        .checkout_hash = checkout_hash,
+        .has_pending_merge = has_pending_merge,
+        .has_staged_changes = has_staged_changes,
+    };
+}
+
 /// Inflate a Fossil `blob.content` value (4-byte big-endian uncompressed size
 /// prefix followed by a zlib-compressed stream).
 fn inflateFossilBlob(alloc: Allocator, compressed: []const u8) ![]u8 {
@@ -1427,4 +1482,53 @@ test "fossil_sqlite_reader: disableRepoChecksum sets repo-cksum off and preserve
     const integrity = try runFossilForTest(alloc, root, &.{ fossil_bin, "test-integrity", "-R", repo_path });
     defer alloc.free(integrity);
     try std.testing.expect(std.mem.find(u8, integrity, "0 errors") != null);
+}
+
+test "fossil_sqlite_reader: readCheckoutState reads repository hash merge and staged state without subprocesses" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "repo.fossil" });
+    defer alloc.free(repo_path);
+    const work_dir = try std.Io.Dir.path.join(alloc, &.{ root, "work" });
+    defer alloc.free(work_dir);
+    try tmp.dir.createDir(std.testing.io, "work", .default_dir);
+
+    {
+        const out = try runFossilForTest(alloc, root, &.{ fossil_bin, "init", "--admin-user", "tester", repo_path });
+        alloc.free(out);
+    }
+    {
+        const out = try runFossilForTest(alloc, work_dir, &.{ fossil_bin, "open", "--keep", "--nosync", repo_path });
+        alloc.free(out);
+    }
+    const checkout_db = try std.Io.Dir.path.join(alloc, &.{ work_dir, ".fslckout" });
+    defer alloc.free(checkout_db);
+
+    const trunk_rev = try fullRevision(alloc, repo_path, "trunk");
+    defer alloc.free(trunk_rev);
+
+    const clean = try readCheckoutState(alloc, checkout_db);
+    defer clean.deinit(alloc);
+    try std.testing.expectEqualStrings(repo_path, clean.repository);
+    try std.testing.expect(clean.checkout_hash != null);
+    try std.testing.expectEqualStrings(trunk_rev, clean.checkout_hash.?);
+    try std.testing.expect(!clean.has_pending_merge);
+    try std.testing.expect(!clean.has_staged_changes);
+
+    const work_sub = try tmp.dir.openDir(std.testing.io, "work", .{});
+    defer work_sub.close(std.testing.io);
+    try work_sub.writeFile(std.testing.io, .{ .sub_path = "staged.txt", .data = "pending\n" });
+    {
+        const out = try runFossilForTest(alloc, work_dir, &.{ fossil_bin, "add", "--", "staged.txt" });
+        alloc.free(out);
+    }
+
+    const staged = try readCheckoutState(alloc, checkout_db);
+    defer staged.deinit(alloc);
+    try std.testing.expect(staged.has_staged_changes);
+    try std.testing.expect(!staged.has_pending_merge);
 }

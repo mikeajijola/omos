@@ -813,6 +813,7 @@ export class SessionService extends EventEmitter {
   async _buildCompanyPromotionHint(rawUserText, actorId, trustTier) {
     if (!this.companyControlPlane?.enabled) return "";
     if (normalizeTrustTier(trustTier, "private") !== "private") return "";
+    if (!PROMOTION_PROMPT_RE.test(String(rawUserText || ""))) return "";
     const targetActor = normalizeActorId(actorId) || "local-owner";
     const actorRecord =
       targetActor !== "local-owner" && this.actors?.getActor
@@ -834,7 +835,6 @@ export class SessionService extends EventEmitter {
           : null;
     }
     if (!configPath) return "";
-    if (!PROMOTION_PROMPT_RE.test(String(rawUserText || ""))) return "";
     return [
       `<company_promotion_hint actor="${targetActor}">`,
       `Your central company promotion CONFIG.json path is: ${configPath}`,
@@ -2352,6 +2352,91 @@ export class SessionService extends EventEmitter {
     if (uploadsHint) parts.push(uploadsHint);
     parts.push(speakerBody);
     return parts.join("\n\n");
+  }
+
+  async preflightPrompt({
+    text,
+    conversationId = null,
+    repoId = null,
+    branch = null,
+    replyToTurnId = null,
+    modelId = null,
+    images = [],
+    requestId = null,
+    actorId = null,
+    sender = null,
+    chatType = null,
+    trustTier = null,
+    untrustedMode = null,
+    groupSpeaker = null,
+    groupScope = null,
+  }) {
+    const id = requestId || randomUUID();
+    if (!/^[A-Za-z0-9-]{1,128}$/.test(id))
+      throw Error("Invalid prompt request identity");
+
+    const normGroupSpeaker = normalizeGroupSpeaker(groupSpeaker);
+    const cleanGroupScope =
+      typeof groupScope === "string" && groupScope.trim()
+        ? groupScope.trim().slice(0, 160)
+        : null;
+    const cleanActorId = normalizeActorId(actorId);
+    const billingActorId =
+      cleanActorId ||
+      (!normGroupSpeaker?.isExternal
+        ? normalizeActorId(normGroupSpeaker?.actorId)
+        : null);
+    if (conversationId && cleanActorId) {
+      this._assertActorAccess(conversationId, cleanActorId);
+    }
+    if (billingActorId && this.aiGateway) {
+      await this._enforceActorQuota(billingActorId);
+    }
+
+    const normSender = normalizeSender(sender);
+    const explicitChatType =
+      typeof chatType === "string" && chatType.trim()
+        ? normalizeChatType(chatType)
+        : null;
+    const explicitTrustTier =
+      typeof trustTier === "string" && trustTier.trim()
+        ? normalizeTrustTier(trustTier)
+        : null;
+    const normalizedUntrustedMode =
+      typeof untrustedMode === "string" &&
+      (untrustedMode.trim().toLowerCase() === "reader" ||
+        untrustedMode.trim().toLowerCase() === "chat")
+        ? untrustedMode.trim().toLowerCase()
+        : null;
+
+    const knownSessionRepo =
+      conversationId && this.repos
+        ? this.repos.resolveSession(conversationId)
+        : null;
+    const cleanModelId = normalizeModelId(modelId);
+    const requestSignature = JSON.stringify({
+      text,
+      conversationId: conversationId || null,
+      repoId: repoId || knownSessionRepo?.repoId || null,
+      branch: branch || knownSessionRepo?.branch || null,
+      replyToTurnId: replyToTurnId || null,
+      modelId: cleanModelId,
+      images: images || [],
+      ...(normSender ? { sender: normSender } : {}),
+      ...(explicitChatType ? { chatType: explicitChatType } : {}),
+      ...(explicitTrustTier ? { trustTier: explicitTrustTier } : {}),
+      ...(normalizedUntrustedMode
+        ? { untrustedMode: normalizedUntrustedMode }
+        : {}),
+      ...(normGroupSpeaker ? { groupSpeaker: normGroupSpeaker } : {}),
+      ...(cleanGroupScope ? { groupScope: cleanGroupScope } : {}),
+    });
+    const previous = this.turns.get(id);
+    if (previous?.requestSignature) {
+      if (previous.requestSignature !== requestSignature)
+        throw Error("Prompt identity already names another request");
+    }
+    return { id, cleanActorId, billingActorId };
   }
 
   async prompt({

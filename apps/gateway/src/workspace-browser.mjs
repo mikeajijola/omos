@@ -1,11 +1,181 @@
 import http from "node:http";
 import fs from "node:fs/promises";
+import { Transform } from "node:stream";
 import { build } from "esbuild";
 
 const prefix = "/api/browser/desktop/";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const ACTOR_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const DEFAULT_SURFACE_NAMESPACE = "omos-system";
+
+// RFC 6455 Section 7.4.1: status codes 1004, 1005, 1006, 1015, <1000, 1016-2999,
+// and >=5000 are reserved or invalid on the wire inside a Close frame.
+export function isValidWireCloseCode(code) {
+  if (!Number.isInteger(code)) return false;
+  if (code >= 1000 && code <= 1003) return true;
+  if (code >= 1007 && code <= 1014) return true;
+  if (code >= 3000 && code <= 4999) return true;
+  return false;
+}
+
+export function normalizeWebSocketCloseCode(code) {
+  return isValidWireCloseCode(code) ? code : 1000;
+}
+
+export function sanitizeWebSocketCloseFrame(frame) {
+  if (!Buffer.isBuffer(frame) || frame.length < 2) return frame;
+  const opcode = frame[0] & 0x0f;
+  if (opcode !== 0x08) return frame;
+  const masked = (frame[1] & 0x80) !== 0;
+  const len7 = frame[1] & 0x7f;
+  if (len7 > 125) return frame;
+  const maskOffset = 2;
+  const payloadOffset = masked ? 6 : 2;
+  const payloadLen = len7;
+  if (frame.length < payloadOffset + payloadLen) return frame;
+
+  // Empty close payload (len 0) is valid per RFC 6455 Section 5.5.1.
+  if (payloadLen === 0) return frame;
+
+  const maskKey = masked ? frame.subarray(maskOffset, maskOffset + 4) : null;
+  const unmasked = Buffer.allocUnsafe(payloadLen);
+  for (let i = 0; i < payloadLen; i++) {
+    unmasked[i] = masked
+      ? frame[payloadOffset + i] ^ maskKey[i & 3]
+      : frame[payloadOffset + i];
+  }
+
+  // 1-byte close payload is invalid per RFC 6455; replace with clean 1000.
+  let nextPayload;
+  if (payloadLen === 1) {
+    nextPayload = Buffer.from([0x03, 0xe8]);
+  } else {
+    const code = unmasked.readUInt16BE(0);
+    if (isValidWireCloseCode(code)) {
+      return frame;
+    }
+    const normalized = normalizeWebSocketCloseCode(code);
+    nextPayload = Buffer.from(unmasked);
+    nextPayload.writeUInt16BE(normalized, 0);
+  }
+
+  const out = Buffer.allocUnsafe(payloadOffset + nextPayload.length);
+  out[0] = (frame[0] & 0xf0) | 0x88;
+  out[1] = (masked ? 0x80 : 0x00) | (nextPayload.length & 0x7f);
+  if (masked) {
+    maskKey.copy(out, 2);
+    for (let i = 0; i < nextPayload.length; i++) {
+      out[payloadOffset + i] = nextPayload[i] ^ maskKey[i & 3];
+    }
+  } else {
+    nextPayload.copy(out, payloadOffset);
+  }
+  return out;
+}
+
+export function createWebSocketCloseSanitizer() {
+  let passthroughRemaining = 0;
+  let headerBuf = Buffer.alloc(0);
+  let collectingCloseTotal = null;
+
+  return new Transform({
+    transform(chunk, _encoding, callback) {
+      let offset = 0;
+      while (offset < chunk.length) {
+        if (passthroughRemaining > 0) {
+          const take = Math.min(passthroughRemaining, chunk.length - offset);
+          this.push(chunk.subarray(offset, offset + take));
+          offset += take;
+          passthroughRemaining -= take;
+          continue;
+        }
+        if (collectingCloseTotal !== null) {
+          const need = collectingCloseTotal - headerBuf.length;
+          const take = Math.min(need, chunk.length - offset);
+          headerBuf = Buffer.concat([
+            headerBuf,
+            chunk.subarray(offset, offset + take),
+          ]);
+          offset += take;
+          if (headerBuf.length === collectingCloseTotal) {
+            this.push(sanitizeWebSocketCloseFrame(headerBuf));
+            headerBuf = Buffer.alloc(0);
+            collectingCloseTotal = null;
+          }
+          continue;
+        }
+
+        // Accumulate at least 2 bytes to inspect frame header length.
+        if (headerBuf.length < 2) {
+          const need = 2 - headerBuf.length;
+          const take = Math.min(need, chunk.length - offset);
+          headerBuf = Buffer.concat([
+            headerBuf,
+            chunk.subarray(offset, offset + take),
+          ]);
+          offset += take;
+          if (headerBuf.length < 2) break;
+        }
+
+        const opcode = headerBuf[0] & 0x0f;
+        const masked = (headerBuf[1] & 0x80) !== 0;
+        const len7 = headerBuf[1] & 0x7f;
+        const extLenBytes = len7 === 126 ? 2 : len7 === 127 ? 8 : 0;
+        const headerLen = 2 + extLenBytes + (masked ? 4 : 0);
+
+        if (headerBuf.length < headerLen) {
+          const need = headerLen - headerBuf.length;
+          const take = Math.min(need, chunk.length - offset);
+          headerBuf = Buffer.concat([
+            headerBuf,
+            chunk.subarray(offset, offset + take),
+          ]);
+          offset += take;
+          if (headerBuf.length < headerLen) break;
+        }
+
+        let payloadLen = len7;
+        if (len7 === 126) {
+          payloadLen = headerBuf.readUInt16BE(2);
+        } else if (len7 === 127) {
+          const bigLen = headerBuf.readBigUInt64BE(2);
+          payloadLen =
+            bigLen <= BigInt(Number.MAX_SAFE_INTEGER)
+              ? Number(bigLen)
+              : Number.MAX_SAFE_INTEGER;
+        }
+
+        if (opcode === 0x08 && len7 <= 125) {
+          collectingCloseTotal = headerLen + payloadLen;
+          if (headerBuf.length === collectingCloseTotal) {
+            this.push(sanitizeWebSocketCloseFrame(headerBuf));
+            headerBuf = Buffer.alloc(0);
+            collectingCloseTotal = null;
+          }
+          continue;
+        }
+
+        this.push(headerBuf);
+        headerBuf = Buffer.alloc(0);
+        passthroughRemaining = payloadLen;
+      }
+      callback();
+    },
+    flush(callback) {
+      if (headerBuf.length > 0) {
+        if (collectingCloseTotal !== null) {
+          // Truncated close frame at stream EOF: emit clean 1000 close frame.
+          this.push(Buffer.from([0x88, 0x02, 0x03, 0xe8]));
+        } else {
+          this.push(headerBuf);
+        }
+        headerBuf = Buffer.alloc(0);
+        collectingCloseTotal = null;
+      }
+      callback();
+    },
+  });
+}
 
 function sanitizeDnsLabel(raw, maxLen = 63) {
   return String(raw || "")
@@ -627,12 +797,39 @@ export class WorkspaceBrowser {
         upstream.setTimeout(0);
         peer.setKeepAlive(true, 10000);
         this.sockets.add(peer);
+        const upstreamSanitizer = createWebSocketCloseSanitizer();
+        const downstreamSanitizer = createWebSocketCloseSanitizer();
+        let peerCloseCleanup = null;
+        let socketCloseCleanup = null;
         peer.once("close", () => {
           this.sockets.delete(peer);
+          if (!socket.destroyed) {
+            socket.end();
+            peerCloseCleanup = setTimeout(() => {
+              if (!socket.destroyed) socket.destroy();
+            }, 500);
+            peerCloseCleanup.unref?.();
+          }
+        });
+        peer.on("error", () => {
+          if (peerCloseCleanup) clearTimeout(peerCloseCleanup);
           socket.destroy();
         });
-        peer.on("error", () => socket.destroy());
-        socket.once("close", () => peer.destroy());
+        socket.once("close", () => {
+          if (peerCloseCleanup) clearTimeout(peerCloseCleanup);
+          if (!peer.destroyed) {
+            peer.end();
+            socketCloseCleanup = setTimeout(() => {
+              if (!peer.destroyed) peer.destroy();
+            }, 500);
+            socketCloseCleanup.unref?.();
+          }
+        });
+        peer.once("close", () => {
+          if (socketCloseCleanup) clearTimeout(socketCloseCleanup);
+        });
+        upstreamSanitizer.on("error", () => socket.destroy());
+        downstreamSanitizer.on("error", () => peer.destroy());
         let headers = "HTTP/1.1 101 Switching Protocols\r\n";
         for (const name of [
           "upgrade",
@@ -643,10 +840,12 @@ export class WorkspaceBrowser {
           if (response.headers[name])
             headers += name + ": " + response.headers[name] + "\r\n";
         socket.write(headers + "\r\n");
-        if (upstreamHead.length) socket.write(upstreamHead);
-        if (head.length) peer.write(head);
-        peer.pipe(socket);
-        socket.pipe(peer);
+        upstreamSanitizer.pipe(socket);
+        downstreamSanitizer.pipe(peer);
+        if (upstreamHead.length) upstreamSanitizer.write(upstreamHead);
+        if (head.length) downstreamSanitizer.write(head);
+        peer.pipe(upstreamSanitizer);
+        socket.pipe(downstreamSanitizer);
       });
       upstream.on("response", () => {
         socket.end(

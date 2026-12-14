@@ -217,6 +217,21 @@ pub fn startOrRecycleAssignedTask(
     skills: []const @import("../skills/skill_contract.zig").Skill,
     exclude_id: []const u8,
 ) !AssignedStart {
+    return startOrRecycleAssignedTaskWithPlan(alloc, manager, session, project, goal, parent, capability_override, skills, exclude_id, null);
+}
+
+pub fn startOrRecycleAssignedTaskWithPlan(
+    alloc: std.mem.Allocator,
+    manager: workspace.Manager,
+    session: []const u8,
+    project: []const u8,
+    goal: []const u8,
+    parent: ?workspace.Task,
+    capability_override: ?[]const u8,
+    skills: []const @import("../skills/skill_contract.zig").Skill,
+    exclude_id: []const u8,
+    initial_plan: ?workspace.Manager.InitialPlan,
+) !AssignedStart {
     const selection = @import("realisation_selection.zig");
     const admission = @import("contract_admission.zig");
     const effective_goal = cleanUserGoal(goal);
@@ -247,7 +262,7 @@ pub fn startOrRecycleAssignedTask(
         }
     }
     return .{
-        .task = try manager.startWithAssignment(session, project, effective_goal, parent, assignment),
+        .task = try manager.startWithAssignmentAndPlan(session, project, effective_goal, parent, assignment, initial_plan),
         .recycled = false,
     };
 }
@@ -316,12 +331,30 @@ pub const Turn = struct {
         skills: []const @import("../skills/skill_contract.zig").Skill,
         defer_initial_checkpoint: bool,
     ) !?Turn {
+        return beginResolvedWithPlan(alloc, session, parent_session, project, prompt, continuing, capability_override, skills, defer_initial_checkpoint, null, false);
+    }
+
+    pub fn beginResolvedWithPlan(
+        alloc: std.mem.Allocator,
+        session: []const u8,
+        parent_session: ?[]const u8,
+        project: []const u8,
+        prompt: []const u8,
+        continuing: bool,
+        capability_override: ?[]const u8,
+        skills: []const @import("../skills/skill_contract.zig").Skill,
+        defer_initial_checkpoint: bool,
+        initial_plan: ?workspace.Manager.InitialPlan,
+        newly_created_by_caller: bool,
+    ) !?Turn {
         const manager = try workspace.Manager.ensureBound(alloc);
         const parent = if (parent_session) |id| try manager.active(id) else null;
         var recycled = false;
+        var freshly_started = newly_created_by_caller;
         var task = if (try manager.active(session)) |active| active else blk: {
-            const started = try startOrRecycleAssignedTask(alloc, manager, session, project, prompt, parent, capability_override, skills, "");
+            const started = try startOrRecycleAssignedTaskWithPlan(alloc, manager, session, project, prompt, parent, capability_override, skills, "", initial_plan);
             recycled = started.recycled;
+            freshly_started = !started.recycled;
             break :blk started.task;
         };
         var turn: Turn = .{
@@ -346,9 +379,10 @@ pub const Turn = struct {
                 if (try manager.publicationCommitted(task)) {
                     _ = try manager.retryPublication(task);
                     try manager.acknowledge(task);
-                    const started = try startOrRecycleAssignedTask(alloc, manager, session, project, clean_prompt, parent, capability_override, skills, task.id);
+                    const started = try startOrRecycleAssignedTaskWithPlan(alloc, manager, session, project, clean_prompt, parent, capability_override, skills, task.id, initial_plan);
                     task = started.task;
                     turn.recycled = started.recycled;
+                    freshly_started = !started.recycled;
                     try turn.selectTask(task);
                 } else {
                     task = try manager.reopenUnpublished(task);
@@ -363,12 +397,13 @@ pub const Turn = struct {
         }
         if (task.state == .conflict) return error.WorkspaceMergeConflict;
         if (task.state == .accepted) {
-            const started = try startOrRecycleAssignedTask(alloc, manager, session, project, clean_prompt, parent, capability_override, skills, task.id);
+            const started = try startOrRecycleAssignedTaskWithPlan(alloc, manager, session, project, clean_prompt, parent, capability_override, skills, task.id, initial_plan);
             task = started.task;
             turn.recycled = started.recycled;
+            freshly_started = !started.recycled;
             try turn.selectTask(task);
         }
-        turn.task = try manager.setState(task.id, .active);
+        turn.task = if (task.state == .active) task else try manager.setState(task.id, .active);
         if (continuing or std.ascii.eqlIgnoreCase(std.mem.trim(u8, clean_prompt, " \t\r\n"), "continue")) turn.review_only_candidate = try manager.retainedReviewCandidate(turn.task);
         if (!continuing and !turn.recycled and parent_session == null and !std.mem.eql(u8, clean_prompt, task.definition.objective)) {
             turn.task = try manager.amend(task, clean_prompt);
@@ -382,10 +417,19 @@ pub const Turn = struct {
             });
         }
         try manager.record(turn.task, "user_request", .{ .text = prompt, .origin = if (parent_session == null) "user" else "delegation" });
+        const fresh_initial_plan_pinned = defer_initial_checkpoint and initial_plan != null and freshly_started and
+            !turn.recycled and turn.task.amendments.len == 0 and !turn.task.revision_pending and
+            turn.task.model_basis != null and turn.task.model_basis.?.capability != null;
         const can_defer_checkpoint = defer_initial_checkpoint and !turn.recycled and
             turn.task.amendments.len == 0 and !turn.task.revision_pending and
             turn.task.model_basis != null and turn.task.model_basis.?.capability == null;
-        if (can_defer_checkpoint) {
+        if (fresh_initial_plan_pinned) {
+            // The initial task contract and pinned plan were already committed
+            // together; `user_request` stays durably synced in the local journal
+            // and flushes on the next checkpoint, review, or retain without
+            // adding an extra pre-LLM Fossil commit.
+            turn.initial_checkpoint_deferred = false;
+        } else if (can_defer_checkpoint) {
             turn.initial_checkpoint_deferred = true;
         } else {
             _ = try manager.checkpoint(turn.task);

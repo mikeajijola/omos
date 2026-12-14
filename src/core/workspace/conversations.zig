@@ -5,6 +5,12 @@ const io = @import("../shared/io.zig");
 const store_module = @import("../session/session_store.zig");
 const workspace = @import("fossil_workspace.zig");
 
+pub fn buildProjectionFile(manager: workspace.Manager, session: []const u8) !workspace.Manager.CompanyFile {
+    const snapshot = try project(manager, session, 0, 10001);
+    if (snapshot.object.get("next_offset").? != .null) return error.ConversationProjectionTooLarge;
+    return manager.buildConversationFile(session, snapshot);
+}
+
 pub fn retain(manager: workspace.Manager, session: []const u8) !void {
     const snapshot = try project(manager, session, 0, 10001);
     if (snapshot.object.get("next_offset").? != .null) return error.ConversationProjectionTooLarge;

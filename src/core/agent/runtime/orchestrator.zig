@@ -7339,6 +7339,17 @@ fn resolveManagedActorStepLimit(policy_limit: usize, background_worker: bool, en
     return parsed;
 }
 
+fn lowestAuxiliaryReasoningEffort(capabilities: model_capabilities.Capabilities) ?types.ReasoningEffort {
+    const options = capabilities.reasoning_efforts.slice();
+    if (options.len == 0) return null;
+    for ([_][]const u8{ "none", "minimal", "low" }) |preferred| {
+        for (options) |effort| {
+            if (std.ascii.eqlIgnoreCase(effort.label(), preferred)) return effort;
+        }
+    }
+    return options[0];
+}
+
 fn discardContractEvent(_: *anyopaque, _: agent_stream_provider.Event) void {}
 
 fn processQueuedPromptLoop(
@@ -7435,16 +7446,6 @@ fn processQueuedPromptLoop(
                 job.history,
             ),
     };
-    defer if (comptime !builtin.target.cpu.arch.isWasm()) {
-        if (config.fossil_session_id) |session_id| if (!config.fossil_ephemeral) {
-            if (@import("../../workspace/fossil_workspace.zig").Manager.bound(arena)) |bound| {
-                if (bound) |manager| @import("../../workspace/conversations.zig").retain(manager, session_id) catch |err| {
-                    debug_trace.logf("workspace", "conversation projection pending error={s}", .{@errorName(err)});
-                    deps.push_system_notice(deps.ctx, "The conversation is saved locally, but its readable workspace projection could not be updated.") catch {};
-                };
-            } else |_| {}
-        };
-    };
     var contract_selection: @import("../../workspace/contract_admission.zig").Admission = .{};
     var retrieval_turn = false;
     var conversation_tool_pruned = false;
@@ -7452,18 +7453,71 @@ fn processQueuedPromptLoop(
     var classified_work = false;
     var request_capability: ?@import("../../workspace/request_plan.zig").Capability = null;
     var request_capability_id: ?[]const u8 = null;
+    var pending_routing_decision: ?@import("../../workspace/request_routing.zig").Decision = null;
     var lookup_state: lookup_checkpoint.State = .{};
     const lookup_checkpoints_enabled = if (comptime builtin.target.cpu.arch.isWasm()) false else @import("../../workspace/classification.zig").lookupConfigured();
+    // Batch all host-owned turn-end runtime projections (conversation history,
+    // advisory routing record, and lookup stopping decisions) into a single
+    // sparse `omos-runtime` commit off the pre-TTFT critical path.
     defer if (comptime !builtin.target.cpu.arch.isWasm()) {
-        if (lookup_state.records.items.len > 0 and !config.fossil_ephemeral) {
-            if (config.fossil_session_id) |session_id| {
-                if (@import("../../workspace/fossil_workspace.zig").Manager.bound(arena)) |bound| {
-                    if (bound) |manager| manager.retainLookupDecisions(session_id, job.prompt, lookup_state.records.items) catch {
-                        deps.push_system_notice(deps.ctx, "The lookup finished, but its stopping-decision record could not be retained in the workspace.") catch {};
-                    };
-                } else |_| {}
-            }
-        }
+        if (config.fossil_session_id) |session_id| if (!config.fossil_ephemeral) {
+            if (@import("../../workspace/fossil_workspace.zig").Manager.bound(arena)) |bound| {
+                if (bound) |manager| {
+                    var runtime_scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                    defer runtime_scratch.deinit();
+                    var rt_manager = manager;
+                    rt_manager.alloc = runtime_scratch.allocator();
+                    const workspace_mod = @import("../../workspace/fossil_workspace.zig");
+                    var runtime_files: std.ArrayList(workspace_mod.Manager.CompanyFile) = .empty;
+                    var has_conversation = false;
+                    var has_routing = false;
+                    var has_lookups = false;
+
+                    if (@import("../../workspace/conversations.zig").buildProjectionFile(rt_manager, session_id)) |conv_file| {
+                        runtime_files.append(rt_manager.alloc, conv_file) catch {};
+                        has_conversation = true;
+                    } else |err| {
+                        debug_trace.logf("workspace", "conversation projection pending error={s}", .{@errorName(err)});
+                        deps.push_system_notice(deps.ctx, "The conversation is saved locally, but its readable workspace projection could not be updated.") catch {};
+                    }
+                    if (pending_routing_decision) |routing_decision| {
+                        if (rt_manager.buildRoutingDecisionFile(session_id, job.prompt, routing_decision)) |routing_file| {
+                            runtime_files.append(rt_manager.alloc, routing_file) catch {};
+                            has_routing = true;
+                        } else |err| {
+                            debug_trace.logf("workspace", "routing decision projection pending error={s}", .{@errorName(err)});
+                        }
+                    }
+                    if (lookup_state.records.items.len > 0) {
+                        if (rt_manager.buildLookupDecisionsFile(session_id, job.prompt, lookup_state.records.items)) |lookup_file| {
+                            runtime_files.append(rt_manager.alloc, lookup_file) catch {};
+                            has_lookups = true;
+                        } else |_| {
+                            deps.push_system_notice(deps.ctx, "The lookup finished, but its stopping-decision record could not be retained in the workspace.") catch {};
+                        }
+                    }
+                    if (runtime_files.items.len > 0) {
+                        const commit_msg = if (has_conversation and has_routing)
+                            "Retain readable conversation history and routing decision"
+                        else if (has_conversation)
+                            "Retain readable conversation history"
+                        else if (has_routing)
+                            "Record conversation routing decision"
+                        else
+                            "Retain lookup stopping decisions";
+                        rt_manager.retainRuntimeFiles(runtime_files.items, commit_msg) catch |err| {
+                            if (has_conversation) {
+                                debug_trace.logf("workspace", "conversation projection pending error={s}", .{@errorName(err)});
+                                deps.push_system_notice(deps.ctx, "The conversation is saved locally, but its readable workspace projection could not be updated.") catch {};
+                            }
+                            if (has_lookups) {
+                                deps.push_system_notice(deps.ctx, "The lookup finished, but its stopping-decision record could not be retained in the workspace.") catch {};
+                            }
+                        };
+                    }
+                }
+            } else |_| {}
+        };
     };
     if (comptime !builtin.target.cpu.arch.isWasm()) {
         if (config.origin == .root and config.fossil_session_id != null and !config.fossil_ephemeral and !config.background_worker and job.recovery_checkpoint == null) {
@@ -7530,7 +7584,7 @@ fn processQueuedPromptLoop(
                         .retry_count = 0,
                         .messages = &.{},
                         .tool_choice = .required,
-                        .provider_options = .{},
+                        .provider_options = .{ .reasoning = lowestAuxiliaryReasoningEffort(request_capabilities) },
                         .trace_ctx = .{ .turn_id = turn_id },
                         .content_capture_limit = 8192,
                         .deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(20000) }),
@@ -7647,12 +7701,17 @@ fn processQueuedPromptLoop(
                     }
                     try stable_prefix.append(arena, .{ .role = .system, .content = "This is a bounded read-only conversation turn. Choose the evidence needed to answer the user's question. Cite source paths and distinguish confirmed actions from drafts or claims. Do not create or change tasks. For questions about background work, use workspace_content background list/show/events. Inspect show.activity before paging historical logs; events.next_offset is a byte offset, not an event cursor. A running record means the worker is registered as running; it does not prove current liveness or outcome progress. Use recent event timestamps and recorded interruption or recovery state to describe the last observed activity. Null outcome counts mean unknown, not zero. Checkpoints and tool counts alone never establish progress or completed external actions. workspace_governance_pending means a review did not finish; it does not mean execution completed or that approval is all that remains. In-flight events are visible before publication. Report confirmed outcomes, current activity, and blockers separately. If evidence is absent or coverage incomplete, say so." });
                 }
-                try manager.retainRoutingDecision(config.fossil_session_id.?, job.prompt, decision);
+                pending_routing_decision = decision;
             }
         }
     }
     var execution_lease: ?@import("../../workspace/fossil_workspace.zig").ExecutionLease = null;
     defer if (execution_lease) |lease| lease.release();
+    const initial_request_plan: ?@import("../../workspace/fossil_workspace.zig").Manager.InitialPlan = if (request_capability) |cap| .{
+        .capability = @tagName(cap),
+        .summary = "Retain the complete authenticated request as the work contract; verify every requested outcome independently.",
+    } else null;
+    var newly_created_independent = false;
     if (comptime !builtin.target.cpu.arch.isWasm()) {
         if (!retrieval_turn and config.origin == .root and config.fossil_session_id != null and !config.fossil_ephemeral) {
             const manager = try @import("../../workspace/fossil_workspace.zig").Manager.ensureBound(arena);
@@ -7673,7 +7732,7 @@ fn processQueuedPromptLoop(
                 _ = try manager.startWithAssignment(config.fossil_session_id.?, config.workspace_root, goal, null, assignment);
             } else if (contract_selection.independent) {
                 const previous_active = if (try manager.active(config.fossil_session_id.?)) |prev| prev.id else "";
-                const started = try managed_task.startOrRecycleAssignedTask(
+                const started = try managed_task.startOrRecycleAssignedTaskWithPlan(
                     arena,
                     manager,
                     config.fossil_session_id.?,
@@ -7683,14 +7742,19 @@ fn processQueuedPromptLoop(
                     effective_capability_override,
                     config.skill_catalog.skills,
                     previous_active,
+                    initial_request_plan,
                 );
-                if (started.recycled) contract_selection.continuing = true;
+                if (started.recycled) {
+                    contract_selection.continuing = true;
+                } else {
+                    newly_created_independent = true;
+                }
             }
         }
     }
     const managed_capability_override = request_capability_id orelse if (request_capability) |cap| @tagName(cap) else null;
     var managed: ?managed_task.Turn = if (comptime builtin.target.cpu.arch.isWasm()) null else if (!retrieval_turn and config.fossil_session_id != null and !config.fossil_ephemeral)
-        try managed_task.Turn.beginResolvedWithOptions(
+        try managed_task.Turn.beginResolvedWithPlan(
             arena,
             config.fossil_session_id.?,
             config.fossil_parent_session_id,
@@ -7700,6 +7764,8 @@ fn processQueuedPromptLoop(
             managed_capability_override,
             config.skill_catalog.skills,
             request_capability != null,
+            if (config.fossil_parent_session_id == null) initial_request_plan else null,
+            newly_created_independent,
         )
     else
         null;
@@ -7824,7 +7890,9 @@ fn processQueuedPromptLoop(
     }
     if (managed) |*turn| {
         if (comptime !builtin.target.cpu.arch.isWasm()) {
-            try turn.refreshRecipe(arena, config.skill_bindings, config.workspace_root, config.skill_catalog.skills);
+            if (config.skill_bindings.len > 0) {
+                try turn.refreshRecipe(arena, config.skill_bindings, config.workspace_root, config.skill_catalog.skills);
+            }
         }
     }
     const effective_required_tools = try collectTurnRequiredTools(

@@ -281,10 +281,146 @@ function truthyParam(value) {
   return clean === "1" || clean === "true" || clean === "yes";
 }
 
+export const DEFAULT_WORK_COMPLETED_LIMIT = 40;
+export const DEFAULT_WORK_ARTIFACT_LIMIT = 40;
+export const MAX_WORK_LIMIT = 500;
+export const SUMMARY_INTENT_MAX_CHARS = 200;
+export const SUMMARY_STEP_LABEL_MAX_CHARS = 80;
+export const SUMMARY_MAX_STEPS = 4;
+export const SUMMARY_MAX_AMENDMENTS = 1;
+export const SUMMARY_AMENDMENT_MAX_CHARS = 100;
+export const SUMMARY_MAX_EVIDENCE_PATHS = 6;
+export const SUMMARY_MAX_HISTORY_FILES = 3;
+
+export function isHistoricalWorkStatus(status) {
+  const norm = normalizeState(status);
+  return norm === "completed" || norm === "cancelled";
+}
+
+export function parseWorkQueryOptions(url) {
+  let parsed = null;
+  if (url) {
+    try {
+      parsed =
+        url instanceof URL
+          ? url
+          : new URL(String(url), "http://workspace.invalid");
+    } catch {
+      parsed = null;
+    }
+  }
+  const params = parsed?.searchParams;
+  const rawDetailId = params?.get("id");
+  const detailId =
+    typeof rawDetailId === "string" && rawDetailId.trim().length > 0
+      ? rawDetailId.trim()
+      : null;
+  const includeHistory = Boolean(
+    params &&
+      (truthyParam(params.get("includeHistory")) ||
+        truthyParam(params.get("all"))),
+  );
+  const rawLimit = params?.get("limit");
+  let completedLimit = DEFAULT_WORK_COMPLETED_LIMIT;
+  let hasExplicitLimit = false;
+  if (rawLimit !== null && rawLimit !== undefined && String(rawLimit).trim() !== "") {
+    const parsedLimit = Number(rawLimit);
+    if (Number.isFinite(parsedLimit) && parsedLimit >= 0) {
+      completedLimit = Math.min(Math.floor(parsedLimit), MAX_WORK_LIMIT);
+      hasExplicitLimit = true;
+    }
+  }
+  const artifactLimit = hasExplicitLimit
+    ? Math.max(DEFAULT_WORK_ARTIFACT_LIMIT, completedLimit)
+    : DEFAULT_WORK_ARTIFACT_LIMIT;
+  return {
+    detailId,
+    includeHistory,
+    completedLimit,
+    artifactLimit,
+    hasExplicitLimit,
+  };
+}
+
+export function trimWorkText(text, maxChars) {
+  if (typeof text !== "string") return "";
+  if (!Number.isFinite(maxChars) || maxChars <= 0 || text.length <= maxChars) {
+    return text;
+  }
+  return text.slice(0, Math.max(1, maxChars - 1)).trimEnd() + "…";
+}
+
+export function trimWorkAmendments(
+  amendments,
+  {
+    maxItems = SUMMARY_MAX_AMENDMENTS,
+    maxChars = SUMMARY_AMENDMENT_MAX_CHARS,
+  } = {},
+) {
+  if (!Array.isArray(amendments) || amendments.length === 0) return [];
+  const recent = amendments.slice(-maxItems);
+  return recent.map((item) => {
+    if (typeof item === "string") return trimWorkText(item, maxChars);
+    if (!item || typeof item !== "object") return item;
+    const out = { ...item };
+    for (const key of ["text", "note", "reason", "summary", "content", "objective"]) {
+      if (typeof out[key] === "string" && out[key].length > maxChars) {
+        out[key] = trimWorkText(out[key], maxChars);
+      }
+    }
+    return out;
+  });
+}
+
+export function selectSummaryTasks(
+  entries,
+  {
+    completedLimit = DEFAULT_WORK_COMPLETED_LIMIT,
+    includeHistory = false,
+  } = {},
+) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (includeHistory) {
+    return {
+      selected: list,
+      totalTasks: list.length,
+      omittedCompletedTasks: 0,
+    };
+  }
+  const active = [];
+  const historical = [];
+  for (let i = 0; i < list.length; i++) {
+    const entry = list[i];
+    if (isHistoricalWorkStatus(entry.resolvedStatus)) {
+      historical.push({ entry, idx: i });
+    } else {
+      active.push({ entry, idx: i });
+    }
+  }
+  historical.sort((a, b) => {
+    const aMs = Number(a.entry?.task?.created_at_ms || 0);
+    const bMs = Number(b.entry?.task?.created_at_ms || 0);
+    if (bMs !== aMs) return bMs - aMs;
+    return b.idx - a.idx;
+  });
+  const keptHistorical = historical.slice(0, Math.max(0, completedLimit));
+  const omittedCompletedTasks = Math.max(
+    0,
+    historical.length - keptHistorical.length,
+  );
+  const kept = [...active, ...keptHistorical].sort((a, b) => a.idx - b.idx);
+  return {
+    selected: kept.map((item) => item.entry),
+    totalTasks: list.length,
+    omittedCompletedTasks,
+  };
+}
+
 /**
  * Determine whether GET /api/work should bypass the short-TTL workCache.
  * Bypasses cache on explicit refresh query params, detail item lookups (`?id=`),
- * or while background workers / foreground turns are actively executing.
+ * custom history/limit queries, or while background workers / foreground turns
+ * are actively executing.
  */
 export function shouldBypassWorkCache(
   url,
@@ -305,11 +441,13 @@ export function shouldBypassWorkCache(
   if (
     truthyParam(params.get("fresh")) ||
     truthyParam(params.get("nocache")) ||
-    truthyParam(params.get("refresh"))
+    truthyParam(params.get("refresh")) ||
+    truthyParam(params.get("includeHistory")) ||
+    truthyParam(params.get("all"))
   ) {
     return true;
   }
-  if (params.has("t") || params.has("_")) return true;
+  if (params.has("t") || params.has("_") || params.has("limit")) return true;
   const detailId = params.get("id");
   if (typeof detailId === "string" && detailId.trim().length > 0) {
     return true;

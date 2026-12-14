@@ -62,6 +62,14 @@ fn isCompletedAndPublished(manager: workspace.Manager, task: workspace.Task) !bo
     return task.state == .accepted and !try manager.publicationPending(task);
 }
 
+/// Returns true when the prompt asks for a fresh live external browser or web
+/// lookup (read-only browser inspection of an external URL or live page without
+/// requesting a workspace file deliverable or state mutation). Completed
+/// contracts for such live lookups must never short-circuit fresh execution.
+pub fn isLiveExternalLookupRequest(message: []const u8) bool {
+    return @import("../agent/runtime/completion_review.zig").isReadOnlyBrowserLookupRequest(message);
+}
+
 fn sameRequest(a: []const u8, b: []const u8) bool {
     if (isConversationalGreeting(a)) return false;
     const routing = @import("request_routing.zig");
@@ -274,6 +282,7 @@ pub fn resolveWithRoute(
 
     const continuing = isBareContinue(effective_message);
     const read_only_route = if (precomputed_route) |r| (r == .conversation or r == .retrieval) else false;
+    const live_external_lookup = isLiveExternalLookupRequest(effective_message);
 
     var selected: ?workspace.Task = null;
     var duplicate = false;
@@ -282,11 +291,16 @@ pub fn resolveWithRoute(
     var choices: std.ArrayList(u8) = .empty;
     // Explicit IDs and exact repeated objectives do not require inference.
     // Multiple matches are genuinely ambiguous, even if one is more recent.
+    // Live external browser/web lookups skip already-completed contracts so
+    // repeated live page checks always execute fresh rather than returning
+    // stale cached results, while still deduplicating in-flight/uncompleted
+    // tasks and explicit contract ID references.
     for (try manager.tasks()) |task| {
         if (task.authority != null or task.parent_task_id != null) continue;
         const exact = sameRequest(effective_message, task.definition.objective);
         const has_id = std.mem.find(u8, effective_message, task.id) != null;
         if (!exact and !has_id) continue;
+        if (!has_id and exact and live_external_lookup and try isCompletedAndPublished(manager, task)) continue;
         selected = task;
         duplicate = exact;
         explicit_id_match = explicit_id_match or has_id;
@@ -642,7 +656,7 @@ test "natural follow-up after an accepted published contract clears stale focus 
     if (io.getenv("PATH")) |p| try environ.put("PATH", p);
     const prev_environ = io.environMap();
     io.setEnvironMap(&environ);
-    defer if (prev_environ) |prev| io.setEnvironMap(prev);
+    defer if (prev_environ) |prev| io.setEnvironMap(prev) else io.setLibcEnviron();
 
     var writer_queue: workspace.WriterQueue = .{};
     defer writer_queue.deinit();
@@ -739,7 +753,7 @@ test "read-only status questions never attach an active execution contract while
     if (io.getenv("PATH")) |p| try environ.put("PATH", p);
     const prev_environ = io.environMap();
     io.setEnvironMap(&environ);
-    defer if (prev_environ) |prev| io.setEnvironMap(prev);
+    defer if (prev_environ) |prev| io.setEnvironMap(prev) else io.setLibcEnviron();
 
     var writer_queue: workspace.WriterQueue = .{};
     defer writer_queue.deinit();
@@ -827,7 +841,7 @@ test "retrying a paused or interrupted duplicate contract auto-resumes cleanly a
     if (io.getenv("PATH")) |p| try environ.put("PATH", p);
     const prev_environ = io.environMap();
     io.setEnvironMap(&environ);
-    defer if (prev_environ) |prev| io.setEnvironMap(prev);
+    defer if (prev_environ) |prev| io.setEnvironMap(prev) else io.setLibcEnviron();
 
     var writer_queue: workspace.WriterQueue = .{};
     defer writer_queue.deinit();
@@ -860,4 +874,107 @@ test "retrying a paused or interrupted duplicate contract auto-resumes cleanly a
     const status_text = model.text(status_val, "text");
     try std.testing.expect(std.mem.find(u8, status_text, "<branch_handoff") == null);
     try std.testing.expect(std.mem.find(u8, status_text, "Draft UK Skilled Worker visa sponsorship checklist") != null);
+}
+
+test "live browser lookup prompts bypass completed-contract dedup while preserving deliverable and in-flight dedup" {
+    const io = @import("../shared/io.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, project_dir);
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "omos.fossil" });
+
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io.environMap();
+    io.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io.setEnvironMap(prev) else io.setLibcEnviron();
+
+    var writer_queue: workspace.WriterQueue = .{};
+    defer writer_queue.deinit();
+
+    var manager = try workspace.Manager.init(alloc, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    const browser_prompt = "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and tell me the page heading.";
+    const deliverable_prompt = "Research UK Skilled Worker visa rules and summarize them";
+    try std.testing.expect(isLiveExternalLookupRequest(browser_prompt));
+    try std.testing.expect(!isLiveExternalLookupRequest(deliverable_prompt));
+
+    const completeTask = struct {
+        fn run(mgr: workspace.Manager, a: std.mem.Allocator, sess: []const u8, proj: []const u8, goal: []const u8, doc_path: []const u8) !workspace.Task {
+            const t = try mgr.start(sess, proj, goal, null);
+            try mgr.writeContent(t, doc_path, "verified output");
+            const assessment = try std.json.Stringify.valueAlloc(a, .{
+                .contractId = t.id,
+                .version = t.definition.version,
+                .obligations = &[_]struct {
+                    id: []const u8,
+                    status: []const u8,
+                    evidence: []const []const u8,
+                    note: []const u8,
+                }{.{
+                    .id = "request_complete",
+                    .status = "met",
+                    .evidence = &.{doc_path},
+                    .note = "Verified",
+                }},
+            }, .{});
+            _ = try mgr.publish(t, .{
+                .task_id = t.id,
+                .revision = try mgr.revision(t.branch),
+                .contract_version = t.definition.version,
+                .disposition = "fulfilled",
+                .candidate = "Skilled Worker visa",
+                .assessment = assessment,
+            });
+            try mgr.acknowledge(t);
+            return mgr.loadTask(t.id);
+        }
+    }.run;
+
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // 1. Complete TWO identical live browser lookup contracts (proving neither single
+    //    nor multi-match completed dedup blocks a fresh live browser lookup).
+    const completed_browser_1 = try completeTask(manager, alloc, "sess-browser-1", project_dir, browser_prompt, "documents/b1.md");
+    _ = try completeTask(manager, alloc, "sess-browser-2", project_dir, browser_prompt, "documents/b2.md");
+
+    // Re-asking the exact live browser lookup on a new session bypasses stale completed dedup.
+    const fresh_new_session = try resolveWithRoute(manager, "sess-browser-3", browser_prompt, &.{}, .work, &cancel);
+    try std.testing.expect(fresh_new_session.response == null);
+    try std.testing.expect(fresh_new_session.task == null);
+
+    // Re-asking on the original session with stale focus clears focus and starts independent fresh work.
+    try saveFocus(manager, "sess-browser-1", completed_browser_1.id, false);
+    const fresh_same_session = try resolveWithRoute(manager, "sess-browser-1", browser_prompt, &.{}, .work, &cancel);
+    try std.testing.expect(fresh_same_session.response == null);
+    try std.testing.expect(fresh_same_session.independent);
+    try std.testing.expect(fresh_same_session.task == null);
+
+    // Explicitly naming the completed contract ID still resolves that ID cleanly.
+    const explicit_id_query = try alloc.print("Check status of {s}", .{completed_browser_1.id});
+    const explicit_id_res = try resolveWithRoute(manager, "sess-browser-4", explicit_id_query, &.{}, .retrieval, &cancel);
+    try std.testing.expectEqualStrings(completed_browser_1.id, explicit_id_res.lookup_task.?);
+
+    // 2. Repeating a completed non-browser deliverable STILL triggers completed-contract dedup.
+    const completed_deliverable = try completeTask(manager, alloc, "sess-deliv-1", project_dir, deliverable_prompt, "documents/d1.md");
+    const deduped_deliverable = try resolveWithRoute(manager, "sess-deliv-2", deliverable_prompt, &.{}, .work, &cancel);
+    try std.testing.expect(deduped_deliverable.response != null);
+    try std.testing.expect(std.mem.find(u8, deduped_deliverable.response.?, "This request already has completed contract") != null);
+    try std.testing.expect(std.mem.find(u8, deduped_deliverable.response.?, completed_deliverable.id) != null);
+
+    // 3. An in-flight / uncompleted live browser lookup contract STILL deduplicates double-submits.
+    const inflight_browser = try manager.start("sess-browser-inflight", project_dir, browser_prompt, null);
+    _ = try manager.setState(inflight_browser.id, .paused);
+    const resumed_inflight = try resolveWithRoute(manager, "sess-browser-inflight-2", browser_prompt, &.{}, .work, &cancel);
+    try std.testing.expect(resumed_inflight.response == null);
+    try std.testing.expectEqualStrings(inflight_browser.id, resumed_inflight.task.?);
+    try std.testing.expect(resumed_inflight.continuing);
 }

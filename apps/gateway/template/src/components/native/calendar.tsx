@@ -833,7 +833,7 @@ export function Calendar() {
                       }
                     }}
                   >
-                    <Plus size={12} />
+                    <Plus size={14} />
                   </button>
                 </div>
                 {(grouped.get(dateKey(day)) || []).map((item) => (
