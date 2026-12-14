@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import {
   Link,
   bootstrap,
@@ -12,6 +12,150 @@ import { ProfileSettings } from "./profile-settings";
 import { ChannelsSettings } from "./channels-settings";
 import { providerCatalog } from "../../lib/models/catalog";
 import { useBranding } from "../../lib/ui/branding";
+import {
+  fetchOrganisationTimezone,
+  saveOrganisationTimezone,
+  useOptionalOrganisationTime,
+  type OrganisationTime,
+} from "../layout/time-context";
+
+export const COMMON_ORGANISATION_TIMEZONES = [
+  "Europe/London",
+  "UTC",
+  "America/New_York",
+  "America/Chicago",
+  "America/Denver",
+  "America/Los_Angeles",
+  "Europe/Paris",
+  "Europe/Berlin",
+  "Europe/Dublin",
+  "Asia/Dubai",
+  "Asia/Singapore",
+  "Asia/Tokyo",
+  "Australia/Sydney",
+] as const;
+
+export function buildTimezoneOptions(
+  currentTimezone?: string | null,
+  filterQuery = "",
+): string[] {
+  const seen = new Set<string>();
+  const all: string[] = [];
+  const current =
+    typeof currentTimezone === "string" && currentTimezone.trim()
+      ? currentTimezone.trim()
+      : "";
+  if (current && !seen.has(current)) {
+    seen.add(current);
+    all.push(current);
+  }
+  for (const zone of COMMON_ORGANISATION_TIMEZONES) {
+    if (!seen.has(zone)) {
+      seen.add(zone);
+      all.push(zone);
+    }
+  }
+  const q = filterQuery.trim().toLowerCase();
+  if (!q) return all;
+  const filtered = all.filter((zone) => zone.toLowerCase().includes(q));
+  if (current && !filtered.includes(current)) {
+    return [current, ...filtered];
+  }
+  return filtered.length ? filtered : all;
+}
+
+export interface AdvancedDiagnosticsSummary {
+  sectionKeys: Array<{ key: string; kind: string; detail: string }>;
+  estimatedBytes: number;
+  estimatedKb: number;
+  profile: string | null;
+  schemaVersion: string | null;
+}
+
+export function summarizeAdvancedDiagnostics(
+  data: unknown,
+): AdvancedDiagnosticsSummary {
+  const payload =
+    data &&
+    typeof data === "object" &&
+    "model_data" in (data as Record<string, unknown>) &&
+    (data as Record<string, unknown>).model_data
+      ? (data as Record<string, unknown>).model_data
+      : data;
+  const record =
+    payload && typeof payload === "object" && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : null;
+
+  const sectionKeys: Array<{ key: string; kind: string; detail: string }> = [];
+  let estimatedBytes = 0;
+
+  if (record) {
+    const entries = Object.entries(record);
+    for (const [key, value] of entries.slice(0, 12)) {
+      if (Array.isArray(value)) {
+        sectionKeys.push({
+          key,
+          kind: "list",
+          detail: `${value.length} item${value.length === 1 ? "" : "s"}`,
+        });
+      } else if (value && typeof value === "object") {
+        const subCount = Object.keys(value as Record<string, unknown>).length;
+        sectionKeys.push({
+          key,
+          kind: "object",
+          detail: `${subCount} field${subCount === 1 ? "" : "s"}`,
+        });
+      } else if (typeof value === "string") {
+        const preview =
+          value.length > 64 ? `${value.slice(0, 61)}...` : value;
+        sectionKeys.push({ key, kind: "string", detail: preview || "(empty)" });
+      } else {
+        sectionKeys.push({
+          key,
+          kind: typeof value,
+          detail: String(value),
+        });
+      }
+    }
+    if (entries.length > 12) {
+      sectionKeys.push({
+        key: "more",
+        kind: "summary",
+        detail: `${entries.length - 12} additional top-level keys`,
+      });
+    }
+  }
+
+  try {
+    estimatedBytes = JSON.stringify(payload ?? {}).length;
+  } catch {
+    estimatedBytes = 0;
+  }
+
+  const profile =
+    typeof record?.profile === "string"
+      ? record.profile
+      : typeof record?.mode === "string"
+        ? record.mode
+        : null;
+  const schemaVersion =
+    typeof record?.schema_version === "string" ||
+    typeof record?.schema_version === "number"
+      ? String(record.schema_version)
+      : typeof record?.version === "string" ||
+          typeof record?.version === "number"
+        ? String(record.version)
+        : null;
+
+  return {
+    sectionKeys,
+    estimatedBytes,
+    estimatedKb: Math.max(1, Math.round(estimatedBytes / 1024)),
+    profile,
+    schemaVersion,
+  };
+}
 const tabs = [
   "profile",
   "channels",
@@ -193,6 +337,7 @@ export function Settings({ section = "workspace" }: { section?: string }) {
               Your conversations run in the native agent. The interface source
               and saved work are versioned in this workspace.
             </p>
+            <OrganisationTimezoneSetting />
             <ToolTraceSetting />
             <Link href="/settings/interface">Interface history</Link>
           </section>
@@ -237,13 +382,210 @@ export function Settings({ section = "workspace" }: { section?: string }) {
           </details>
         </section>
           ) : (
-            <section className="admin-panel">
-              <h2>Advanced workspace details</h2>
-              <p>Definition, execution policy and host verification records.</p>
-              <pre>{JSON.stringify(data?.model_data || data, null, 2)}</pre>
-            </section>
+            <AdvancedSettingsPanel data={data} />
           )}
         </>
+      )}
+    </div>
+  );
+}
+
+export function AdvancedSettingsPanel({ data }: { data: any }) {
+  const [showRawDiagnostics, setShowRawDiagnostics] = useState(false);
+  const summary = useMemo(() => summarizeAdvancedDiagnostics(data), [data]);
+  const rawPayload = useMemo(() => {
+    if (!showRawDiagnostics) return "";
+    return JSON.stringify(data?.model_data || data, null, 2);
+  }, [data, showRawDiagnostics]);
+
+  return (
+    <section
+      className="admin-panel"
+      aria-labelledby="advanced-workspace-heading"
+    >
+      <h2 id="advanced-workspace-heading">Advanced workspace details</h2>
+      <p>Definition, execution policy and host verification records.</p>
+      <div className="admin-health-row">
+        <div>
+          <strong>Workspace definition summary</strong>
+          <small>
+            {summary.profile ? `Profile: ${summary.profile} · ` : ""}
+            {summary.schemaVersion
+              ? `Schema: ${summary.schemaVersion} · `
+              : ""}
+            {summary.sectionKeys.length} top-level section
+            {summary.sectionKeys.length === 1 ? "" : "s"} · Raw diagnostics:{" "}
+            {summary.estimatedKb} KB
+          </small>
+        </div>
+        <button
+          type="button"
+          className="workspace-button"
+          aria-expanded={showRawDiagnostics}
+          data-testid="toggle-raw-diagnostics"
+          onClick={() => setShowRawDiagnostics((prev) => !prev)}
+        >
+          {showRawDiagnostics ? "Hide raw diagnostics" : "Show raw diagnostics"}
+        </button>
+      </div>
+      {summary.sectionKeys.length > 0 && (
+        <dl>
+          {summary.sectionKeys.map((entry) => (
+            <div className="admin-health-row" key={entry.key}>
+              <dt>{entry.key.replaceAll("_", " ")}</dt>
+              <dd>{entry.detail}</dd>
+            </div>
+          ))}
+        </dl>
+      )}
+      {showRawDiagnostics && (
+        <pre data-testid="advanced-raw-diagnostics">{rawPayload}</pre>
+      )}
+    </section>
+  );
+}
+
+export function OrganisationTimezoneSetting({
+  initialConfig,
+}: {
+  initialConfig?: OrganisationTime;
+} = {}) {
+  const timeContext = useOptionalOrganisationTime();
+  const [standaloneConfig, setStandaloneConfig] = useState<OrganisationTime>(
+    initialConfig ?? {
+      timezone: "UTC",
+      revision: 1,
+      updatedAt: "",
+      canEdit: false,
+    },
+  );
+  const [filterQuery, setFilterQuery] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [errorMessage, setErrorMessage] = useState("");
+
+  useEffect(() => {
+    if (timeContext || initialConfig) return;
+    let active = true;
+    void fetchOrganisationTimezone()
+      .then((loaded) => {
+        if (active) setStandaloneConfig(loaded);
+      })
+      .catch(() => {
+        // Non-fatal: keep fallback timezone without surfacing an error alert.
+      });
+    return () => {
+      active = false;
+    };
+  }, [timeContext, initialConfig]);
+
+  const config = timeContext?.config ?? standaloneConfig;
+  const options = useMemo(
+    () => buildTimezoneOptions(config.timezone, filterQuery),
+    [config.timezone, filterQuery],
+  );
+
+  async function handleTimezoneChange(nextTimezone: string) {
+    if (!nextTimezone || nextTimezone === config.timezone || saving) return;
+    setSaving(true);
+    setStatusMessage("");
+    setErrorMessage("");
+    try {
+      if (timeContext) {
+        await timeContext.save(nextTimezone);
+      } else {
+        const updated = await saveOrganisationTimezone(nextTimezone, {
+          expectedRevision: standaloneConfig.revision,
+        });
+        setStandaloneConfig(updated);
+      }
+      setStatusMessage(`Organisation timezone updated to ${nextTimezone}.`);
+    } catch (cause) {
+      setErrorMessage(
+        cause instanceof Error
+          ? cause.message
+          : "Unable to update organisation timezone.",
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div
+      className="admin-health-row settings-timezone-row"
+      data-testid="organisation-timezone-setting"
+    >
+      <div>
+        <strong>Organisation timezone</strong>
+        <small>
+          {config.canEdit
+            ? "Used for workspace schedules, timestamps and quiet hours across the organisation."
+            : "Current organisation timezone (managed by your workspace owner or admin)."}
+        </small>
+      </div>
+      {config.canEdit ? (
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "flex-end",
+            gap: "6px",
+            minWidth: "220px",
+          }}
+        >
+          <input
+            type="search"
+            aria-label="Filter timezones"
+            placeholder="Filter timezone..."
+            value={filterQuery}
+            onChange={(event) => setFilterQuery(event.target.value)}
+            style={{
+              width: "100%",
+              padding: "5px 8px",
+              borderRadius: "6px",
+              border: "1px solid var(--border, #d4d4d8)",
+              fontSize: "12px",
+            }}
+          />
+          <select
+            id="organisation-timezone-select"
+            aria-label="Organisation timezone"
+            value={config.timezone}
+            disabled={saving}
+            onChange={(event) => void handleTimezoneChange(event.target.value)}
+            style={{
+              width: "100%",
+              padding: "6px 8px",
+              borderRadius: "6px",
+              border: "1px solid var(--border, #d4d4d8)",
+              fontSize: "13px",
+            }}
+          >
+            {options.map((zone) => (
+              <option key={zone} value={zone}>
+                {zone}
+              </option>
+            ))}
+          </select>
+          {statusMessage && (
+            <small role="status" aria-live="polite">
+              {statusMessage}
+            </small>
+          )}
+          {errorMessage && (
+            <small role="alert" style={{ color: "var(--destructive, #b91c1c)" }}>
+              {errorMessage}
+            </small>
+          )}
+        </div>
+      ) : (
+        <span
+          data-testid="organisation-timezone-readonly"
+          style={{ fontWeight: 500, fontSize: "13px" }}
+        >
+          {config.timezone}
+        </span>
       )}
     </div>
   );

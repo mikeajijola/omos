@@ -1896,14 +1896,31 @@ tbody tr:last-child td {
   border: 0;
   background: transparent;
   color: #9fb0a3;
-  padding: 9px;
+  padding: 6px;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
   border-radius: 5px;
+  opacity: 0;
+  transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+.recent-chat-row:hover .chat-rename-button,
+.recent-chat-row:focus-within .chat-rename-button,
+.chat-rename-button:hover,
+.chat-rename-button:focus-visible {
+  opacity: 1;
 }
 .chat-rename-button:hover,
 .chat-rename-button:focus-visible {
   color: #e3eddd;
   background: #243b2e;
+}
+@media (hover: none), (max-width: 768px) {
+  .chat-rename-button {
+    opacity: 0.78;
+  }
 }
 .chat-title-editor {
   padding: 10px;

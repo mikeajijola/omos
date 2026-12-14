@@ -119,6 +119,16 @@ export function createFingerprintReadCache({
         bucket.inFlight = null;
       }
     },
+    invalidatePrefix(prefix) {
+      if (typeof prefix !== "string" || !prefix) return;
+      for (const [key, bucket] of this.scopes.entries()) {
+        if (key === prefix || key.startsWith(prefix)) {
+          bucket.version += 1;
+          bucket.entry = null;
+          bucket.inFlight = null;
+        }
+      }
+    },
     async waitForInFlight(scopeKey = null) {
       if (scopeKey !== null && scopeKey !== undefined) {
         const bucket = this.scopes.get(scopeKey);

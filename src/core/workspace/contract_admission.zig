@@ -160,6 +160,7 @@ pub fn chooseRecyclableContract(
     request: RecycleRequest,
 ) ?[]const u8 {
     if (isConversationalGreeting(message)) return null;
+    if (isLiveExternalLookupRequest(message)) return null;
     if (std.mem.trim(u8, message, " \t\r\n").len == 0) return null;
 
     const req_realisation = trimmedNonEmpty(request.realisation_id);
@@ -223,6 +224,8 @@ pub fn findRecyclableContractWithAssignment(
     scope: []const u8,
     assignment: ?@import("realisation_selection.zig").Assignment,
 ) !?[]const u8 {
+    if (isConversationalGreeting(message) or isLiveExternalLookupRequest(message)) return null;
+    if (std.mem.trim(u8, message, " \t\r\n").len == 0) return null;
     var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     var reader = manager;
@@ -635,6 +638,25 @@ test "chooseRecyclableContract recycles matching specialist realisation rejects 
             &.{fallback_basis_candidate},
             .{ .capability_id = "job_application", .realisation_id = "job_application_browser" },
         ).?,
+    );
+
+    // 5. Strictly read-only live external URL lookups never cross-recycle paused browser contracts.
+    const paused_browser_candidate = RecyclableCandidate{
+        .id = "task-paused-browser",
+        .objective = "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and tell me the page heading.",
+        .scope = "/Users/example/project",
+        .capability_id = "general_task",
+        .realisation_id = "general_task_native",
+        .skill_bindings = &.{"browseros-neo"},
+    };
+    try std.testing.expect(
+        chooseRecyclableContract(
+            "Using your BrowserOS neo browser, open https://www.gov.uk/check-uk-visa and tell me the page heading.",
+            "/Users/example/project",
+            "task-other",
+            &.{paused_browser_candidate},
+            .{ .capability_id = "general_task", .realisation_id = "general_task_native" },
+        ) == null,
     );
 }
 

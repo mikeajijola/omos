@@ -6,7 +6,7 @@
 #   - gateway (StatefulSet + Litestream init-restore & WAL replication sidecar)
 #   - telegram-bot (Deployment, Recreate)
 #   - whatsapp-bot (Deployment, RollingUpdate, multi-provider webhooks)
-#   - caddy (ConfigMap + Deployment, RollingUpdate maxUnavailable=0 + PDB)
+#   - caddy (ConfigMap + 1Gi PVC caddy-data + Deployment, Recreate + PDB)
 #   - vault-broker (hardened non-root StatefulSet, local-envelope or openbao)
 #   - neo (singleton BrowserOS Neo StatefulSet with bounded resources + /dev/shm)
 ---
@@ -1104,6 +1104,22 @@ spec:
       port: 443
       targetPort: https
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: caddy-data
+  namespace: omos-system
+  labels:
+    app.kubernetes.io/name: caddy
+    app.kubernetes.io/part-of: omos
+    app.kubernetes.io/component: edge
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -1116,10 +1132,7 @@ metadata:
 spec:
   replicas: 1
   strategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: caddy
@@ -1193,8 +1206,8 @@ spec:
           configMap:
             name: caddy-config
         - name: caddy-data
-          emptyDir:
-            sizeLimit: 256Mi
+          persistentVolumeClaim:
+            claimName: caddy-data
         - name: caddy-state
           emptyDir:
             sizeLimit: 64Mi

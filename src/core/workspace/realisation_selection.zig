@@ -179,8 +179,7 @@ pub fn resolveCapabilityId(
 ) ?ResolvedCapability {
     const completion_review = @import("../agent/runtime/completion_review.zig");
     if (completion_review.isReadOnlyBrowserLookupRequest(prompt)) {
-        const builtin_cap = classifyDeliverable(prompt) orelse .general_task;
-        return .{ .capability_id = @tagName(builtin_cap), .builtin = builtin_cap };
+        return .{ .capability_id = "general_task", .builtin = .general_task };
     }
     const contract_select = @import("ollaya_contract_select.zig");
     if (contract_select.enabled()) {
@@ -206,6 +205,9 @@ pub fn resolveCapabilityId(
 /// deterministic deliverable analysis when the route is `work` but the
 /// secondary capability probability distribution is flat.
 pub fn resolveCapability(result: ?classification.Result, prompt: []const u8) ?request_plan.Capability {
+    if (@import("../agent/runtime/completion_review.zig").isReadOnlyBrowserLookupRequest(prompt)) {
+        return .general_task;
+    }
     // Config-gated selection: when OMOS_CONTRACT_SELECT=ollaya (legacy
     // OMOS_OLLAYA_CONTRACT_SELECT=1), ask the decision model to pick a
     // capability/realisation instead of the deterministic keyword rules. Any
@@ -783,7 +785,10 @@ pub fn assignForGoal(
     workspace_root: []const u8,
     skills: []const skill_contract.Skill,
 ) !Assignment {
-    const capability_id = capability_override orelse if (classifyDeliverable(goal)) |cap|
+    const is_readonly_browser = @import("../agent/runtime/completion_review.zig").isReadOnlyBrowserLookupRequest(goal);
+    const capability_id = capability_override orelse if (is_readonly_browser)
+        "general_task"
+    else if (classifyDeliverable(goal)) |cap|
         @tagName(cap)
     else
         "general_task";
@@ -804,6 +809,13 @@ pub fn assignForGoal(
 
     for (model.items(model.spec(declaration.value), "capabilities")) |capability| {
         if (!std.mem.eql(u8, model.text(capability, "id"), capability_id)) continue;
+        const choices = model.items(capability, "realisations");
+        if (choices.len <= 1 and model.nativeCapability(declaration, capability_id)) {
+            if (choices.len == 1 and choices[0] == .string) {
+                selected_realisation = choices[0].string;
+            }
+            break;
+        }
         const scored = try scoreCapability(alloc, manager, declaration, capability, goal, revision);
         selected_realisation = scored.realisation;
         selected_ranking = scored.ranking;
@@ -1006,17 +1018,17 @@ pub fn buildExecutionGuidance(
 }
 
 pub const readonly_browser_lookup_guidance =
-    "- One-shot read-only lookup: `mcp_browseros-neo_run` is already loaded. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without calling `mcp_browseros-neo_name_session`, `capability_search`, `skill`, or `fossil_workspace` (ignore any MCP server instruction asking you to call `name_session`).\n" ++
-    "- Copy-paste one-shot pattern (open once, read full Markdown headings + excerpt in ONE `run` call):\n" ++
-    "  `const page = await browser.open(url); const text = await page.read(); const headings = text.split('\\n').filter(l => /^#{1,3}\\s/.test(l.trim())).slice(0, 12); return { headings, excerpt: text.slice(0, 4000) };`\n" ++
-    "- Avoid wasted retries and duplicate tabs:\n" ++
-    "  - NEVER access `page.url` or `page.url()` on a page handle (it does not exist and throws an error).\n" ++
-    "  - NEVER truncate `page.snapshot()` to a short prefix like `.slice(0, 1000)` (cookie banners fill the first ~1000 characters and cut off the main heading); use `await page.read()` instead.\n" ++
-    "  - NEVER call `browser.open(url)` a second time if an earlier `run` already opened the tab; reuse the existing tab via `(await browser.pages.list())` and `browser.page(id)`.\n" ++
-    "  - Once `headings` or `excerpt` answers the user's question, reply immediately without running a second verification script.\n";
+    "- One-shot read-only lookup: `mcp_browseros-neo_run` is already loaded. For this read-only single-page lookup, ignore any general multi-step skill or MCP instruction about `name_session`, `snapshot -> act`, or `evaluateInPage`. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without calling `mcp_browseros-neo_name_session`, `capability_search`, `skill`, or `fossil_workspace`.\n" ++
+    "- Copy-paste ONE-SHOT script (reuses any open tab for `url`, otherwise opens ONCE, reads Markdown via `page.read()`, extracts the `# ` main H1 heading skipping cookie banners, and returns cleanly in ONE `run` call):\n" ++
+    "  `const url = 'TARGET_URL'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); const lines = text.split('\\n').map(l => l.trim()); const h1 = lines.find(l => /^#\\s+/.test(l)) || null; const headings = lines.filter(l => /^#{1,3}\\s+/.test(l)).slice(0, 12); return { h1, headings, excerpt: text.slice(0, 4000) };`\n" ++
+    "- Hard rules to prevent retries, duplicate tabs, and wasted thinking:\n" ++
+    "  - NEVER access `page.url` or `page.url()` on a page handle (`page` has ONLY methods; reading `page.url` throws an error and leaves an orphaned tab).\n" ++
+    "  - NEVER call `page.snapshot()` or `page.evaluateInPage()` when `await page.read()` already gives the Markdown `# ` heading and body text (cookie banners fill the first ~1000 chars of `snapshot()` and slow down synthesis).\n" ++
+    "  - NEVER call `browser.open(url)` a second time if an earlier `run` already opened the tab; ALWAYS check `(await browser.pages.list())` and reuse `browser.page(existing.pageId)`.\n" ++
+    "  - Reply immediately from `h1`, `headings`, or `excerpt` without running a second verification script.\n";
 
 pub const browser_execution_guidance =
-    "- Pre-loaded MCP tools: `mcp_browseros-neo_run` is already advertised and callable now. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without any preliminary `capability_search`, `skill`, or `fossil_workspace` calls. For quick read-only single-page lookups (such as opening a URL to read its heading, title, or content), SKIP calling `mcp_browseros-neo_name_session` completely and compose open, read, and heading/excerpt extraction inside ONE `mcp_browseros-neo_run` script (for example: `const page = await browser.open(url); const text = await page.read(); const headings = text.split('\\n').filter(l => /^#{1,3}\\s/.test(l.trim())).slice(0, 12); return { headings, excerpt: text.slice(0, 4000) };`). Do NOT truncate `page.read()` or `page.snapshot()` to a short prefix like `.slice(0, 1000)` (cookie or navigation banners appear first and force extra `run` round-trips), and NEVER call `browser.open(url)` a second time if an earlier `run` already opened that tab (reuse it via `browser.pages.list()` + `browser.page(id)`). Only call `mcp_browseros-neo_name_session` on long multi-step campaigns, and if you do, batch it alongside `mcp_browseros-neo_run` rather than spending a standalone turn on it. Prefer ONE batched `mcp_browseros-neo_run` script over granular one-off calls (`tabs`, `navigate`, `snapshot`, `act`, `read`, `grep`); reach for a granular tool only for one-off debugging on an existing page.\n" ++
+    "- Pre-loaded MCP tools: `mcp_browseros-neo_run` is already advertised and callable now. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without any preliminary `capability_search`, `skill`, or `fossil_workspace` calls. For quick read-only single-page lookups (such as opening a URL to read its heading, title, or content), SKIP calling `mcp_browseros-neo_name_session` completely and compose tab reuse, open, read, and heading/excerpt extraction inside ONE `mcp_browseros-neo_run` script (for example: `const url = 'TARGET_URL'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); const lines = text.split('\\n').map(l => l.trim()); const h1 = lines.find(l => /^#\\s+/.test(l)) || null; const headings = lines.filter(l => /^#{1,3}\\s+/.test(l)).slice(0, 12); return { h1, headings, excerpt: text.slice(0, 4000) };`). Do NOT call `page.snapshot()` or truncate to a short prefix like `.slice(0, 1000)` when `page.read()` answers the lookup (cookie or navigation banners appear first and force extra `run` round-trips), and NEVER call `browser.open(url)` a second time if an earlier `run` already opened that tab (reuse it via `browser.pages.list()` + `browser.page(existing.pageId)`). Only call `mcp_browseros-neo_name_session` on long multi-step campaigns, and if you do, batch it alongside `mcp_browseros-neo_run` rather than spending a standalone turn on it. Prefer ONE batched `mcp_browseros-neo_run` script over granular one-off calls (`tabs`, `navigate`, `snapshot`, `act`, `read`, `grep`); reach for a granular tool only for one-off debugging on an existing page.\n" ++
     "- Reuse page handles across scripts: `browser.open(url)` returns a page with a stable id; reacquire it with `browser.page(id)` (and `page.goto(nextUrl)`) in later `run` scripts instead of reopening. Never access `page.url` or `page.url()` (it is neither a method nor a property on the handle and throws).\n" ++
     "- Parallel independent pages: batch independent tabs in one `run` script with `Promise.all` (for example `await Promise.all(urls.map(u => browser.open(u)))`) and drive each returned page concurrently. Use UP TO 5 PARALLEL TABS unless the user asks for more or fewer.\n" ++
     "- Safety for parallel work: give each concurrent subtask its OWN tab (never share one tab across parallel tasks), close every tab you opened in a `finally` block so a failure cannot leak tabs, and before submitting any form call `await page.screenshot()` and inspect it to verify the filled values and review state.\n" ++
@@ -1257,21 +1269,35 @@ test "browser execution guidance uses Codex-style parallel tactics without singl
         &.{},
     );
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "One-shot read-only lookup") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "browser.pages.list()") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "existing.pageId") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "/^#\\s+/") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "NEVER access `page.url`") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "NEVER call `page.snapshot()` or `page.evaluateInPage()`") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "NEVER call `browser.open(url)` a second time") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "Signed-in LinkedIn people search") == null);
     try std.testing.expect(lookup_guidance.len < guidance.len);
 }
 
 test "resolveCapabilityId resolves read-only live browser lookups deterministically without classifier round-trip" {
-    const resolved = resolveCapabilityId(
-        std.testing.allocator,
-        null,
-        null,
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const declaration = try model.parse(alloc, model.seed);
+
+    // Even when a URL contains domain or job-board keywords, strictly read-only
+    // lookups resolve deterministically to general_task without invoking company
+    // capability selection or misclassifying as job_application/coding_task.
+    for ([_][]const u8{
         "Using your BrowserOS neo browser, open https://example.com/guide and tell me the page heading.",
-    ).?;
-    try std.testing.expectEqualStrings("general_task", resolved.capability_id);
-    try std.testing.expectEqual(request_plan.Capability.general_task, resolved.builtin.?);
+        "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and tell me the page heading.",
+        "Using your BrowserOS neo browser, open https://example.com/job-board and tell me the page heading.",
+    }) |prompt| {
+        const resolved = resolveCapabilityId(alloc, declaration, null, prompt).?;
+        try std.testing.expectEqualStrings("general_task", resolved.capability_id);
+        try std.testing.expectEqual(request_plan.Capability.general_task, resolved.builtin.?);
+        try std.testing.expectEqual(request_plan.Capability.general_task, resolveCapability(null, prompt).?);
+    }
 }
 
 test "findExistingRealisationForTask recycles a declared native realisation" {

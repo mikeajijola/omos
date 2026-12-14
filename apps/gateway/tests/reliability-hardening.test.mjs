@@ -10,7 +10,13 @@ import { pathToFileURL } from "node:url";
 import { EventEmitter } from "node:events";
 import { build as esbuild } from "esbuild";
 
-import { createApplication } from "../src/application.mjs";
+import {
+  createApplication,
+  canActorEditOrganisationTimezone,
+  isValidIanaTimezone,
+  resolveHostMutationCacheInvalidation,
+  shouldInvalidateReadCachesForHostMutation,
+} from "../src/application.mjs";
 import { buildNeoSurfaceManifests } from "../src/gateway/surface-lifecycle.mjs";
 import { scheduleBridge } from "../src/schedule-bridge.mjs";
 import {
@@ -3095,6 +3101,617 @@ test("R6-3 & R6-4: Composer textarea auto-grow (<=160px cap, reset on empty) and
       "utf8",
     );
     assert.match(globalsCss, /\.composer textarea[\s\S]*max-height:\s*160px/);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R7-1: shouldInvalidateReadCachesForHostMutation scopes invalidation strictly and preserves warm /api/work and /api/contracts across invites, activity pings, and browser wake/sleep", async () => {
+  // 1. Operational / pairing / surface / auth mutations MUST NOT invalidate read caches.
+  for (const [method, pathname] of [
+    ["GET", "/api/host/contracts"],
+    ["GET", "/api/host/company"],
+    ["POST", "/api/host/actors/alice/invite"],
+    ["POST", "/api/host/actors/alice/activity"],
+    ["POST", "/api/host/actors/alice/verify-session"],
+    ["POST", "/api/host/actors/alice/channels"],
+    ["POST", "/api/host/actors/alice/sandbox"],
+    ["POST", "/api/host/surfaces/alice/browser/wake"],
+    ["POST", "/api/host/surfaces/alice/browser/sleep"],
+    ["POST", "/api/host/surfaces/alice/browser/provision"],
+    ["POST", "/api/host/surfaces/reap-idle"],
+    ["POST", "/api/host/channels/pair/redeem"],
+    ["POST", "/api/host/invites/inspect"],
+    ["POST", "/api/host/apps/verify-ticket"],
+    ["PUT", "/api/host/branding"],
+  ]) {
+    assert.equal(
+      shouldInvalidateReadCachesForHostMutation(method, pathname),
+      false,
+      `Expected ${method} ${pathname} NOT to invalidate read caches`,
+    );
+  }
+
+  // 2. Contract / company / approval / capability / actor mutations MUST invalidate appropriately.
+  for (const [method, pathname] of [
+    ["POST", "/api/host/contracts"],
+    ["PATCH", "/api/host/contracts/c-1"],
+    ["POST", "/api/host/company"],
+    ["POST", "/api/host/company/sync"],
+    ["POST", "/api/host/approvals"],
+    ["POST", "/api/host/proposals"],
+    ["POST", "/api/host/proposals/decide"],
+    ["POST", "/api/host/capabilities/cap-1"],
+    ["POST", "/api/host/actors"],
+    ["POST", "/api/host/actors/mint"],
+    ["DELETE", "/api/host/actors/alice"],
+    ["POST", "/api/host/actors/alice/role"],
+    ["POST", "/api/host/actors/alice/revoke"],
+    ["POST", "/api/host/actors/alice/reset"],
+    ["POST", "/api/host/work"],
+    ["POST", "/api/host/tasks/alice"],
+  ]) {
+    assert.equal(
+      shouldInvalidateReadCachesForHostMutation(method, pathname),
+      true,
+      `Expected ${method} ${pathname} to invalidate read caches`,
+    );
+  }
+
+  // 3. Verify fine-grained scoping in resolveHostMutationCacheInvalidation.
+  const contractPlan = resolveHostMutationCacheInvalidation(
+    "POST",
+    "/api/host/contracts",
+  );
+  assert.equal(contractPlan.invalidateContracts, true);
+  assert.equal(contractPlan.invalidateWork, false);
+
+  const actorDeletePlan = resolveHostMutationCacheInvalidation(
+    "DELETE",
+    "/api/host/actors/alice",
+  );
+  assert.equal(actorDeletePlan.invalidateWork, true);
+  assert.equal(actorDeletePlan.invalidateContracts, true);
+  assert.equal(actorDeletePlan.actorId, "alice");
+
+  const actorRolePlan = resolveHostMutationCacheInvalidation(
+    "POST",
+    "/api/host/actors/alice/role",
+  );
+  assert.equal(actorRolePlan.invalidateContracts, true);
+  assert.equal(actorRolePlan.invalidateWork, false);
+  assert.equal(actorRolePlan.actorId, "alice");
+
+  // 4. Live HTTP check: POST /api/host/actors/:id/invite and /activity keep warm caches intact!
+  const tmpDir = makeTempDir("omos-r7-cache-scope-");
+  let workComputeCalls = 0;
+  let contractComputeCalls = 0;
+  class CountingNativeClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "snapshot" && params?.action === "fossil.status") {
+        workComputeCalls += 1;
+        return { tasks: [], files: [] };
+      }
+      return super.request(method, params);
+    }
+  }
+  const token = "r7-scope-token";
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+      OMOS_CACHE_PREWARM_DELAY_MS: "25",
+    },
+    token,
+    createClient: () => new CountingNativeClient(),
+    buildContractsPayload: async () => {
+      contractComputeCalls += 1;
+      return {
+        actorId: "local-owner",
+        companyContracts: [{ id: "c-1", title: "Contract 1" }],
+        localDrafts: [],
+        personalMemory: [],
+      };
+    },
+  });
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+
+    // Mint an actor first so we can send invite + activity pings for it.
+    const mintRes = await fetch(`http://127.0.0.1:${port}/api/host/actors/mint`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        actorId: "alice",
+        name: "Alice Example",
+        role: "member",
+      }),
+    });
+    assert.equal(mintRes.status, 201);
+
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1]).csrf;
+    const clientId = randomUUID();
+    const bridgeGet = (targetUrl) =>
+      fetch(`http://127.0.0.1:${port}/api/bridge`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: `http://127.0.0.1:${port}`,
+          "x-omos-client": clientId,
+          "x-omos-csrf": csrf,
+        },
+        body: JSON.stringify({ method: "GET", url: targetUrl }),
+      });
+
+    // Warm both caches.
+    assert.equal((await bridgeGet("/api/work")).status, 200);
+    assert.equal((await bridgeGet("/api/contracts")).status, 200);
+    const workAfterWarm = workComputeCalls;
+    const contractsAfterWarm = contractComputeCalls;
+
+    // Fire invite mint + activity ping via bearer API.
+    const inviteRes = await fetch(
+      `http://127.0.0.1:${port}/api/host/actors/alice/invite`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ ttlMinutes: 30 }),
+      },
+    );
+    assert.equal(inviteRes.status, 201);
+
+    const activityRes = await fetch(
+      `http://127.0.0.1:${port}/api/host/actors/alice/activity`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ channel: "telegram" }),
+      },
+    );
+    assert.equal(activityRes.status, 200);
+
+    // Both /api/work and /api/contracts MUST still be cache hits!
+    assert.equal((await bridgeGet("/api/work")).status, 200);
+    assert.equal((await bridgeGet("/api/contracts")).status, 200);
+    assert.equal(
+      workComputeCalls,
+      workAfterWarm,
+      "Invite/activity pings must not wipe warm workCache",
+    );
+    assert.equal(
+      contractComputeCalls,
+      contractsAfterWarm,
+      "Invite/activity pings must not wipe warm contractsCache",
+    );
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R7-3: Settings Advanced collapses raw diagnostics (<15 KB default) and editable organisation timezone enforces owner/admin vs member permissions", async () => {
+  // 1. Backend timezone permissions & persistence via createApplication.
+  assert.equal(canActorEditOrganisationTimezone(null), true);
+  assert.equal(
+    canActorEditOrganisationTimezone({
+      actorId: null,
+      role: "owner",
+      isScopedEmployee: false,
+    }),
+    true,
+  );
+  assert.equal(
+    canActorEditOrganisationTimezone({
+      actorId: "alice",
+      role: "org_admin",
+      isScopedEmployee: true,
+    }),
+    true,
+  );
+  assert.equal(
+    canActorEditOrganisationTimezone({
+      actorId: "bob",
+      role: "member",
+      isScopedEmployee: true,
+    }),
+    false,
+  );
+  assert.equal(isValidIanaTimezone("Europe/London"), true);
+  assert.equal(isValidIanaTimezone("Mars/Olympus_Mons"), false);
+
+  const tmpDir = makeTempDir("omos-r7-settings-tz-");
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+      OMOS_ORG_TIMEZONE: "UTC",
+    },
+    token: "r7-tz-token",
+    createClient: () => new MockNativeClient(),
+  });
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1]).csrf;
+
+    // Single-user owner: direct GET /api/timezone works without x-omos-client and returns canEdit: true.
+    const ownerGet = await fetch(`http://127.0.0.1:${port}/api/timezone`, {
+      headers: { cookie },
+    });
+    assert.equal(ownerGet.status, 200);
+    const ownerTz = await ownerGet.json();
+    assert.equal(ownerTz.timezone, "UTC");
+    assert.equal(ownerTz.canEdit, true);
+
+    // Owner updates timezone via PUT /api/timezone.
+    const ownerPut = await fetch(`http://127.0.0.1:${port}/api/timezone`, {
+      method: "PUT",
+      headers: {
+        cookie,
+        origin: `http://127.0.0.1:${port}`,
+        "x-omos-csrf": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        timezone: "Europe/London",
+        expectedRevision: ownerTz.revision,
+      }),
+    });
+    assert.equal(ownerPut.status, 200);
+    const updatedTz = await ownerPut.json();
+    assert.equal(updatedTz.timezone, "Europe/London");
+    assert.equal(updatedTz.revision, ownerTz.revision + 1);
+    assert.equal(updatedTz.canEdit, true);
+
+    // Invalid IANA timezone returns 400.
+    const badPut = await fetch(`http://127.0.0.1:${port}/api/timezone`, {
+      method: "PUT",
+      headers: {
+        cookie,
+        origin: `http://127.0.0.1:${port}`,
+        "x-omos-csrf": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ timezone: "Not/A_Real_Zone" }),
+    });
+    assert.equal(badPut.status, 400);
+
+    // Non-admin member: GET returns canEdit: false, PUT returns 403.
+    const memberGet = await fetch(`http://127.0.0.1:${port}/api/timezone`, {
+      headers: {
+        cookie,
+        "x-omos-actor-id": "isabel",
+        "x-omos-actor-name": "Isabel Member",
+        "x-omos-actor-role": "member",
+      },
+    });
+    assert.equal(memberGet.status, 200);
+    const memberTz = await memberGet.json();
+    assert.equal(memberTz.timezone, "Europe/London");
+    assert.equal(memberTz.canEdit, false);
+
+    const memberPut = await fetch(`http://127.0.0.1:${port}/api/timezone`, {
+      method: "PUT",
+      headers: {
+        cookie,
+        origin: `http://127.0.0.1:${port}`,
+        "x-omos-csrf": csrf,
+        "content-type": "application/json",
+        "x-omos-actor-id": "isabel",
+        "x-omos-actor-name": "Isabel Member",
+        "x-omos-actor-role": "member",
+      },
+      body: JSON.stringify({ timezone: "America/New_York" }),
+    });
+    assert.equal(memberPut.status, 403);
+
+    // 2. Render Settings -> Advanced and OrganisationTimezoneSetting via React SSR.
+    globalThis.__OMOS_INITIAL__ = {
+      channel: "r7-settings-test",
+      route: "/settings/advanced",
+      state: {},
+      projection: { records: [] },
+      bootstrap: {
+        branding: {
+          companyName: "Example Co",
+          assistantName: "Assistant",
+        },
+      },
+    };
+    const origWindow = globalThis.window;
+    const origAddEvent = globalThis.addEventListener;
+    globalThis.addEventListener = () => {};
+    globalThis.window = {
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      localStorage: { getItem: () => null, setItem: () => {} },
+    };
+    try {
+      const cacheDir = path.join(GATEWAY_ROOT, ".cache-tests");
+      fs.mkdirSync(cacheDir, { recursive: true });
+      const bundleDir = fs.mkdtempSync(path.join(cacheDir, "omos-r7-settings-"));
+      try {
+        const out = await esbuild({
+          entryPoints: [
+            path.join(
+              GATEWAY_ROOT,
+              "template/src/components/native/settings.tsx",
+            ),
+          ],
+          bundle: true,
+          write: false,
+          platform: "node",
+          format: "esm",
+          packages: "external",
+          tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+        });
+        const settingsModPath = path.join(bundleDir, "settings.mjs");
+        fs.writeFileSync(settingsModPath, out.outputFiles[0].text);
+        const React = (await import("react")).default;
+        const { renderToStaticMarkup } = await import("react-dom/server");
+        const {
+          AdvancedSettingsPanel,
+          OrganisationTimezoneSetting,
+          buildTimezoneOptions,
+        } = await import(pathToFileURL(settingsModPath));
+
+        // Huge 400 KB raw diagnostic payload must collapse cleanly to <15 KB on default render.
+        const hugePayload = {
+          profile: "standard",
+          schema_version: 2,
+          execution_policy: { max_steps: 200 },
+          verification_records: Array.from({ length: 400 }, (_, i) => ({
+            id: `rec-${i}`,
+            blob: "X".repeat(950),
+          })),
+        };
+        const advHtml = renderToStaticMarkup(
+          React.createElement(AdvancedSettingsPanel, {
+            data: { model_data: hugePayload },
+          }),
+        );
+        assert.ok(
+          advHtml.length < 15 * 1024,
+          `Expected collapsed Advanced DOM < 15 KB, got ${advHtml.length} chars`,
+        );
+        assert.ok(advHtml.includes("Show raw diagnostics"));
+        assert.ok(advHtml.includes('aria-expanded="false"'));
+        assert.equal(
+          advHtml.includes("X".repeat(200)),
+          false,
+          "Raw 400 KB JSON dump must not render until expanded",
+        );
+
+        // Owner sees editable <select> including common zones + non-preset current zone.
+        const ownerOptions = buildTimezoneOptions("Pacific/Auckland");
+        assert.equal(ownerOptions[0], "Pacific/Auckland");
+        assert.ok(ownerOptions.includes("Europe/London"));
+        assert.ok(ownerOptions.includes("America/New_York"));
+        assert.ok(ownerOptions.includes("Asia/Singapore"));
+
+        const ownerTzHtml = renderToStaticMarkup(
+          React.createElement(OrganisationTimezoneSetting, {
+            initialConfig: {
+              timezone: "Europe/London",
+              revision: 2,
+              updatedAt: "",
+              canEdit: true,
+            },
+          }),
+        );
+        assert.ok(ownerTzHtml.includes('id="organisation-timezone-select"'));
+        assert.ok(ownerTzHtml.includes("Europe/London"));
+        assert.ok(ownerTzHtml.includes("America/New_York"));
+
+        // Member sees read-only timezone without any <select> or alert.
+        const memberTzHtml = renderToStaticMarkup(
+          React.createElement(OrganisationTimezoneSetting, {
+            initialConfig: {
+              timezone: "Europe/London",
+              revision: 2,
+              updatedAt: "",
+              canEdit: false,
+            },
+          }),
+        );
+        assert.ok(memberTzHtml.includes("Europe/London"));
+        assert.ok(
+          memberTzHtml.includes('data-testid="organisation-timezone-readonly"'),
+        );
+        assert.equal(memberTzHtml.includes("<select"), false);
+        assert.equal(memberTzHtml.includes('role="alert"'), false);
+      } finally {
+        await fsp.rm(bundleDir, { recursive: true, force: true });
+      }
+    } finally {
+      globalThis.window = origWindow;
+      globalThis.addEventListener = origAddEvent;
+      delete globalThis.__OMOS_INITIAL__;
+    }
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R7-4: Synchronous optimistic Stop unlocks composer before microtasks, sidebar exposes rename button, and MessageResponse autolinks bare URLs while preserving code blocks", async () => {
+  const cacheDir = path.join(GATEWAY_ROOT, ".cache-tests");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(cacheDir, "omos-r7-chat-ux-"));
+  try {
+    // 1. Synchronous optimistic Stop ordering and stale-finally isolation.
+    const composerOut = await esbuild({
+      entryPoints: [
+        path.join(GATEWAY_ROOT, "template/src/lib/chat/composer-helpers.ts"),
+      ],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+    });
+    const composerModPath = path.join(tmpDir, "composer-helpers.mjs");
+    fs.writeFileSync(composerModPath, composerOut.outputFiles[0].text);
+    const { createOptimisticTurnGuard, executeOptimisticStop } = await import(
+      pathToFileURL(composerModPath)
+    );
+
+    const guard = createOptimisticTurnGuard();
+    const oldTurn = guard.beginTurn("turn-slow");
+    let busy = true;
+    const timeline = [];
+
+    executeOptimisticStop({
+      abort: () => guard.abortOptimistically(),
+      flushUnlock: () => {
+        busy = false;
+        timeline.push("sync-unlock");
+      },
+      onBackgroundCancel: ({ abortedTurnId }) => {
+        timeline.push(`bg-cancel:${abortedTurnId}`);
+      },
+    });
+
+    // Synchronously unlocked BEFORE any microtask runs!
+    assert.equal(busy, false);
+    assert.equal(oldTurn.controller.signal.aborted, true);
+    assert.deepEqual(timeline, ["sync-unlock"]);
+
+    // User immediately starts a follow-up turn before background cancel completes.
+    const nextTurn = guard.beginTurn("turn-fast");
+    busy = true;
+
+    // Late finally from old aborted turn MUST NOT unlock or clobber the new turn.
+    guard.finishTurn(oldTurn.epoch, oldTurn.controller);
+    if (guard.isCurrent(oldTurn.epoch)) {
+      busy = false;
+    }
+    assert.equal(busy, true, "Late aborted turn finally must not clobber active follow-up turn");
+    assert.equal(guard.isCurrent(nextTurn.epoch, "turn-fast"), true);
+
+    await Promise.resolve();
+    assert.deepEqual(timeline, ["sync-unlock", "bg-cancel:turn-slow"]);
+
+    // Verify chat-experience.tsx wires flushSync inside cancel().
+    const chatSrc = fs.readFileSync(
+      path.join(GATEWAY_ROOT, "template/src/components/chat/chat-experience.tsx"),
+      "utf8",
+    );
+    assert.ok(chatSrc.includes('from "react-dom"'));
+    assert.ok(chatSrc.includes("flushSync("));
+    assert.ok(chatSrc.includes("executeOptimisticStop("));
+
+    // 2. Sidebar rename button enabled in ui.json and accessible in recent-conversations.tsx.
+    const uiJson = JSON.parse(
+      fs.readFileSync(path.join(GATEWAY_ROOT, "template/src/ui.json"), "utf8"),
+    );
+    const recentTemplate = uiJson.records
+      .map((r) => r.value)
+      .find((v) => v.type === "template" && v.id === "template.layout.recent-conversations");
+    assert.ok(recentTemplate, "Missing template.layout.recent-conversations in ui.json");
+    assert.equal(recentTemplate.nodes.n4.props.className, "chat-rename-button");
+    assert.notEqual(
+      recentTemplate.nodes.n4.enabled,
+      false,
+      "chat-rename-button (n4) must be enabled in ui.json",
+    );
+    const recentSrc = fs.readFileSync(
+      path.join(
+        GATEWAY_ROOT,
+        "template/src/components/layout/recent-conversations.tsx",
+      ),
+      "utf8",
+    );
+    assert.ok(recentSrc.includes('aria-label="Rename conversation"'));
+    assert.ok(recentSrc.includes('className="chat-rename-button"'));
+
+    // 3. GFM autolinks in MessageResponse render bare URLs as <a> while preserving inline & fenced code blocks.
+    const msgOut = await esbuild({
+      entryPoints: [
+        path.join(
+          GATEWAY_ROOT,
+          "template/src/components/ai-elements/message.tsx",
+        ),
+      ],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      packages: "external",
+      loader: { ".css": "empty" },
+      tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+    });
+    const msgModPath = path.join(tmpDir, "message.mjs");
+    fs.writeFileSync(msgModPath, msgOut.outputFiles[0].text);
+    const React = (await import("react")).default;
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const { MessageResponse } = await import(pathToFileURL(msgModPath));
+
+    const md = [
+      "Visit https://www.gov.uk/check-uk-visa for official guidance.",
+      "Inline code: `https://inline.example.com/path`.",
+      "",
+      "```txt",
+      "https://fenced.example.com/code",
+      "```",
+      "",
+      "Blocked: [click](javascript:alert(1))",
+    ].join("\n");
+    const rendered = renderToStaticMarkup(
+      React.createElement(MessageResponse, { streaming: false }, md),
+    );
+    assert.match(
+      rendered,
+      /<a[^>]+href="https:\/\/www\.gov\.uk\/check-uk-visa"[^>]*rel="noopener noreferrer"[^>]*target="_blank"[^>]*>https:\/\/www\.gov\.uk\/check-uk-visa<\/a>/,
+      "Bare https:// URL must autolink into an external <a> tag with rel=noopener noreferrer target=_blank",
+    );
+    assert.equal(
+      rendered.includes('href="https://inline.example.com/path"'),
+      false,
+      "Inline code URL must not be autolinked",
+    );
+    assert.ok(rendered.includes("https://inline.example.com/path"));
+    assert.equal(
+      rendered.includes('href="https://fenced.example.com/code"'),
+      false,
+      "Fenced code block URL must not be autolinked",
+    );
+    assert.ok(rendered.includes("https://fenced.example.com/code"));
+    assert.equal(
+      rendered.includes('href="javascript:'),
+      false,
+      "javascript: URLs must remain blocked",
+    );
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

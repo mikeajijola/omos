@@ -1447,6 +1447,28 @@ resource "kubernetes_service_v1" "caddy" {
   }
 }
 
+resource "kubernetes_persistent_volume_claim_v1" "caddy_data" {
+  wait_until_bound = false
+
+  metadata {
+    name      = "caddy-data"
+    namespace = kubernetes_namespace_v1.system.metadata[0].name
+    labels = merge(local.common_labels, {
+      "app.kubernetes.io/name"      = "caddy"
+      "app.kubernetes.io/component" = "edge"
+    })
+  }
+
+  spec {
+    access_modes = ["ReadWriteOnce"]
+    resources {
+      requests = {
+        storage = "1Gi"
+      }
+    }
+  }
+}
+
 resource "kubernetes_deployment_v1" "caddy" {
   metadata {
     name      = "caddy"
@@ -1460,11 +1482,7 @@ resource "kubernetes_deployment_v1" "caddy" {
   spec {
     replicas = 1
     strategy {
-      type = "RollingUpdate"
-      rolling_update {
-        max_surge       = "1"
-        max_unavailable = "0"
-      }
+      type = "Recreate"
     }
 
     selector {
@@ -1581,8 +1599,8 @@ resource "kubernetes_deployment_v1" "caddy" {
         }
         volume {
           name = "caddy-data"
-          empty_dir {
-            size_limit = "256Mi"
+          persistent_volume_claim {
+            claim_name = kubernetes_persistent_volume_claim_v1.caddy_data.metadata[0].name
           }
         }
         volume {

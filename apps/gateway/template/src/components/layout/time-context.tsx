@@ -128,6 +128,50 @@ export async function fetchOrganisationTimezone({
   }
 }
 
+export async function saveOrganisationTimezone(
+  timezone: string,
+  {
+    expectedRevision,
+    fetcher = fetch,
+  }: {
+    expectedRevision?: number;
+    fetcher?: TimezoneFetcher;
+  } = {},
+): Promise<OrganisationTime> {
+  const response = await fetcher("/api/timezone", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      timezone,
+      ...(typeof expectedRevision === "number" && expectedRevision > 0
+        ? { expectedRevision }
+        : {}),
+    }),
+  });
+  const result = (await response.json()) as OrganisationTime & {
+    error?: string;
+  };
+  if (!response.ok) {
+    throw new Error(result?.error || "Unable to save organisation timezone");
+  }
+  invalidateTimezoneCache();
+  primeTimezoneCache(result);
+  if (
+    typeof window !== "undefined" &&
+    typeof window.dispatchEvent === "function"
+  ) {
+    dispatchingTimezoneEvent = true;
+    try {
+      window.dispatchEvent(
+        new CustomEvent("omniseedos:timezone-changed", { detail: result }),
+      );
+    } finally {
+      dispatchingTimezoneEvent = false;
+    }
+  }
+  return result;
+}
+
 if (
   typeof window !== "undefined" &&
   typeof window.addEventListener === "function"
@@ -151,6 +195,9 @@ interface TimeContext {
   ) => string;
 }
 const Context = createContext<TimeContext | null>(null);
+export function useOptionalOrganisationTime() {
+  return useContext(Context);
+}
 export function useOrganisationTime() {
   const context = useContext(Context);
   if (!context)

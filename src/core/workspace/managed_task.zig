@@ -84,8 +84,115 @@ fn browserToolActionName(tool_name: []const u8) ?[]const u8 {
     return null;
 }
 
+fn isJsIdentChar(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$';
+}
+
+/// Returns true when `script` contains a property or subscript assignment such
+/// as `el.textContent = ...`, `window.__x = ...`, `obj.count += 1`, or
+/// `arr[0] = ...`, while ignoring equality/comparison operators (`==`, `!=`,
+/// `<=`, `>=`), arrow functions (`=>`), local variable bindings (`const x =`),
+/// and `http://` / `https://` URL query parameters.
+fn hasMemberAssignment(script: []const u8) bool {
+    var i: usize = 0;
+    while (i < script.len) : (i += 1) {
+        if ((script.len - i >= 7 and std.ascii.eqlIgnoreCase(script[i .. i + 7], "http://")) or
+            (script.len - i >= 8 and std.ascii.eqlIgnoreCase(script[i .. i + 8], "https://")))
+        {
+            while (i < script.len) : (i += 1) {
+                const c = script[i];
+                if (c == '\'' or c == '"' or c == '`' or std.ascii.isWhitespace(c) or c == ')' or c == ']' or c == '}') break;
+            }
+            continue;
+        }
+        if (script[i] != '=') continue;
+        if (i + 1 < script.len and (script[i + 1] == '=' or script[i + 1] == '>')) continue;
+        if (i > 0 and (script[i - 1] == '=' or script[i - 1] == '!' or script[i - 1] == '<' or script[i - 1] == '>')) continue;
+
+        var left = i;
+        while (left > 0) {
+            const c = script[left - 1];
+            if (c == '+' or c == '-' or c == '*' or c == '/' or c == '%' or c == '|' or c == '&' or c == '^' or c == '?') {
+                left -= 1;
+                continue;
+            }
+            break;
+        }
+        while (left > 0 and std.ascii.isWhitespace(script[left - 1])) left -= 1;
+        if (left == 0) continue;
+        if (script[left - 1] == ']') return true;
+
+        var ident_start = left;
+        while (ident_start > 0 and isJsIdentChar(script[ident_start - 1])) ident_start -= 1;
+        if (ident_start == left) continue;
+        while (ident_start > 0 and std.ascii.isWhitespace(script[ident_start - 1])) ident_start -= 1;
+        if (ident_start > 0 and script[ident_start - 1] == '.') return true;
+    }
+    return false;
+}
+
+/// Conservatively determines whether a `browseros-neo` `run` script that calls
+/// `evaluateInPage` may mutate page DOM, browser storage, navigation, or
+/// external state. Pure read-only DOM queries (such as reading `document.title`
+/// or `document.querySelector('h1').innerText.trim()`) return false.
+fn evaluateInPageScriptMayMutate(script: []const u8) bool {
+    const dom_mutating_tokens = [_][]const u8{
+        "innerhtml",
+        "outerhtml",
+        "insertadjacent",
+        "setattribute",
+        "removeattribute",
+        "classlist",
+        ".style",
+        "appendchild",
+        "removechild",
+        "insertbefore",
+        "replacechild",
+        "createelement",
+        "dispatchevent",
+        ".remove(",
+        ".append(",
+        ".prepend(",
+        ".after(",
+        ".before(",
+        ".focus(",
+        ".blur(",
+        ".scrollto(",
+        ".scrollby(",
+        "localstorage",
+        "sessionstorage",
+        "indexeddb",
+        "document.cookie",
+        "location.",
+        "location=",
+        "location =",
+        "history.",
+        "window.open",
+        "document.write",
+        "document.writeln",
+        "document.open",
+        "document.close",
+        "eval(",
+        "new function",
+        "import(",
+        "websocket",
+        "eventsource",
+        "postmessage",
+        "object.assign",
+        "defineproperty",
+        "execcommand",
+        "clipboard",
+        "requestsubmit",
+        "delete ",
+    };
+    for (dom_mutating_tokens) |needle| {
+        if (containsIgnoreCase(script, needle)) return true;
+    }
+    return hasMemberAssignment(script);
+}
+
 /// Returns true when a `browseros-neo` `run` script may mutate external state,
-/// write files, or run arbitrary in-page code. Empty/malformed arguments
+/// write files, or run mutating in-page code. Empty/malformed arguments
 /// conservatively return true.
 fn browserRunArgsMayMutate(arguments_json: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
@@ -113,7 +220,6 @@ fn browserRunArgsMayMutate(arguments_json: []const u8) bool {
         ".upload(",
         ".download(",
         ".pdf(",
-        ".evaluateinpage(",
         ".savehelper(",
         ".submit(",
         ".act(",
@@ -127,6 +233,9 @@ fn browserRunArgsMayMutate(arguments_json: []const u8) bool {
     for (mutating_tokens) |needle| {
         if (containsIgnoreCase(script, needle)) return true;
     }
+    if (containsIgnoreCase(script, ".evaluateinpage(") and evaluateInPageScriptMayMutate(script)) {
+        return true;
+    }
 
     const readonly_sdk_calls = [_][]const u8{
         "browser.open(",
@@ -137,6 +246,7 @@ fn browserRunArgsMayMutate(arguments_json: []const u8) bool {
         "page.screenshot(",
         "page.waitfortext(",
         "browser.tabs(",
+        "browser.pages.list(",
         "browser.page(",
     };
     for (readonly_sdk_calls) |needle| {
@@ -473,10 +583,13 @@ pub const Turn = struct {
 
     /// Load ONLY the single winning capability's `rubrics/<capability_id>.json`
     /// from Fossil `trunk` (0 tokens for all other capabilities, and gracefully
-    /// empty when absent for legacy capabilities).
+    /// empty when absent for legacy capabilities). Strictly read-only browser
+    /// lookup prompts skip company rubric injection so coincidental URL/domain
+    /// keyword overlap never forces heavy contract review on a pure page read.
     pub fn loadContractRubric(self: *Turn, alloc: std.mem.Allocator) !void {
         self.contract_rubric_guidance = "";
         self.contract_rubric_review = "";
+        if (review.isReadOnlyBrowserLookupRequest(self.task.definition.objective)) return;
         const capability_id = self.recovered_recipe.capability_id orelse
             (if (self.execution_guidance.capability.len > 0) self.execution_guidance.capability else null) orelse
             (if (self.task.model_basis) |basis| basis.capability else null);
@@ -1767,6 +1880,22 @@ test "managed_task loads only the winning capability rubric from trunk for guida
     defer general_turn.release();
     try std.testing.expectEqualStrings("", general_turn.contract_rubric_guidance);
     try std.testing.expectEqualStrings("", general_turn.contract_rubric_review);
+
+    // 3. Strictly read-only browser URL lookup skips company rubric injection even
+    //    if coincidental domain keyword overlap resolved a promoted capability.
+    var lookup_turn = (try Turn.beginResolvedWithContext(
+        alloc,
+        "sess-readonly-lookup",
+        null,
+        project_dir,
+        "Using your BrowserOS neo browser, open https://example.com/alpha-audit-guide and tell me the page heading.",
+        false,
+        "alpha_audit",
+        &.{},
+    )).?;
+    defer lookup_turn.release();
+    try std.testing.expectEqualStrings("", lookup_turn.contract_rubric_guidance);
+    try std.testing.expectEqualStrings("", lookup_turn.contract_rubric_review);
 }
 
 test "managed_task read-only browser lookup skips mutation checkpoints and fast-verifies cleanly" {
@@ -1787,6 +1916,14 @@ test "managed_task read-only browser lookup skips mutation checkpoints and fast-
 
     const readonly_run_args = "{\"script\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); return await page.read();\"}";
     try std.testing.expect(!toolCallMayMutateWorkspace("mcp_browseros-neo_run", readonly_run_args));
+    try std.testing.expect(!toolCallMayMutateWorkspace(
+        "mcp_browseros-neo_run",
+        "{\"code\":\"const url = 'https://www.gov.uk/check-uk-visa'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); return { h1: text.split('\\\\n').find(l => /^#\\\\s+/.test(l.trim())) };\"}",
+    ));
+    try std.testing.expect(!toolCallMayMutateWorkspace(
+        "mcp_browseros-neo_run",
+        "{\"code\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); const heading = await page.evaluateInPage(() => { const h1 = document.querySelector('h1'); return h1 ? h1.innerText.trim() : null; }); return { heading, title: await page.evaluateInPage(() => document.title) };\"}",
+    ));
 
     for ([_][]const u8{
         "mcp_browseros-neo_act",
@@ -1802,6 +1939,15 @@ test "managed_task read-only browser lookup skips mutation checkpoints and fast-
         "mcp_browseros-neo_run",
         "{\"script\":\"const page = await browser.open('https://example.com'); await page.click('e1');\"}",
     ));
+    for ([_][]const u8{
+        "{\"code\":\"const page = await browser.open('https://example.com'); await page.evaluateInPage(() => { document.body.innerHTML = 'x'; });\"}",
+        "{\"code\":\"const page = await browser.open('https://example.com'); await page.evaluateInPage(() => { document.querySelector('input').value = 'x'; });\"}",
+        "{\"code\":\"const page = await browser.open('https://example.com'); await page.evaluateInPage(() => { window.__state = []; });\"}",
+        "{\"code\":\"const page = await browser.open('https://example.com'); await page.evaluateInPage(() => { localStorage.setItem('a', 'b'); });\"}",
+        "{\"code\":\"const page = await browser.open('https://example.com'); await page.evaluateInPage(() => fetch('/api', { method: 'POST' }));\"}",
+    }) |mutating_eval_args| {
+        try std.testing.expect(toolCallMayMutateWorkspace("mcp_browseros-neo_run", mutating_eval_args));
+    }
 
     // 2. End-to-end read-only browser lookup turn: progressStep skips Fossil checkpoint
     //    and fastVerifyReadOnly + publish accepts cleanly without full projection diffing.

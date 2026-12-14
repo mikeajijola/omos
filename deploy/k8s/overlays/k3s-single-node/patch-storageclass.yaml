@@ -101,3 +101,11 @@ metadata:
   namespace: omos-system
 spec:
   storageClassName: local-path
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: caddy-data
+  namespace: omos-system
+spec:
+  storageClassName: local-path

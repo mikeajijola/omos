@@ -7651,7 +7651,10 @@ fn processQueuedPromptLoop(
                     const clean_prompt = routing.userRequestText(job.prompt);
                     const capability_prompt = if (clean_prompt.len > 0) clean_prompt else job.prompt;
                     if (contract_select.enabled()) {
-                        const live_declaration = manager.loadDeclaration("trunk") catch null;
+                        const live_declaration = if (completion_review.isReadOnlyBrowserLookupRequest(capability_prompt))
+                            null
+                        else
+                            manager.loadDeclaration("trunk") catch null;
                         if (selection.resolveCapabilityId(arena, live_declaration, decision.classification, capability_prompt)) |resolved| {
                             request_capability = resolved.builtin;
                             request_capability_id = resolved.capability_id;

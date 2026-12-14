@@ -2818,11 +2818,23 @@ pub const Manager = struct {
         return join(self.alloc, try join(self.alloc, self.root, "sessions"), try hash(self.alloc, session));
     }
 
+    const KnownTrunkDeclaration = union(enum) {
+        unknown,
+        loaded: ?model.Declaration,
+    };
+
     fn validateSessionBinding(self: Manager, binding: SessionBinding, path: []const u8) !void {
+        return self.validateSessionBindingWithDeclaration(binding, path, .unknown);
+    }
+
+    fn validateSessionBindingWithDeclaration(self: Manager, binding: SessionBinding, path: []const u8, trunk_declaration: KnownTrunkDeclaration) !void {
         if (!safeId(binding.task) or !safeId(binding.payload.session) or !std.mem.eql(u8, binding.payload.version, "omos.session-binding/v1") or !std.mem.eql(u8, binding.payload.workspace, self.manifest.id)) return error.InvalidWorkspaceFormat;
         if (!std.mem.eql(u8, path, try self.alloc.print("runtime/sessions/{s}.json", .{binding.payload.session}))) return error.InvalidWorkspaceFormat;
-        if (try self.modelBasis("trunk")) |basis| {
-            const declaration = try self.loadDeclaration(basis.revision);
+        const resolved_declaration: ?model.Declaration = switch (trunk_declaration) {
+            .loaded => |decl| decl,
+            .unknown => if (try self.modelBasis("trunk")) |basis| try self.loadDeclaration(basis.revision) else null,
+        };
+        if (resolved_declaration) |declaration| {
             // The legacy adapter predates the generic host event bucket.
             model.validateRecord(declaration.semantic, "omos_event", try parse(self.alloc, std.json.Value, try json(self.alloc, binding)), true) catch |err| switch (err) {
                 error.UnknownEntityType => {},
@@ -2834,10 +2846,14 @@ pub const Manager = struct {
     /// The host owns selection events. They are separate from accepted company
     /// content so selecting a task cannot invalidate another task's base.
     fn selectSession(self: Manager, session: []const u8, task: Task) !void {
+        return self.selectSessionWithDeclaration(session, task, .unknown);
+    }
+
+    fn selectSessionWithDeclaration(self: Manager, session: []const u8, task: Task, trunk_declaration: KnownTrunkDeclaration) !void {
         const selected_session = try hash(self.alloc, session);
         const binding: SessionBinding = .{ .task = task.id, .payload = .{ .workspace = self.manifest.id, .session = selected_session } };
         const path = try self.alloc.print("runtime/sessions/{s}.json", .{selected_session});
-        try self.validateSessionBinding(binding, path);
+        try self.validateSessionBindingWithDeclaration(binding, path, trunk_declaration);
         const bytes = try json(self.alloc, binding);
         const runtime_rev = try self.runtimeRevisionIfPresent();
         const existing = if (runtime_rev) |rev|
@@ -3034,6 +3050,14 @@ pub const Manager = struct {
 
     fn communicationAt(self: Manager, key: []const u8, revision_id: []const u8) !?[]const u8 {
         const path = try self.communicationPath(key);
+        if (comptime !builtin.target.cpu.arch.isWasm()) {
+            try self.checkOperation();
+            return fossil_sqlite_reader.readFileAtRevision(self.alloc, self.repository, revision_id, path) catch |err| switch (err) {
+                error.FileNotFoundInRevision => null,
+                error.MissingArtifact => error.MissingArtifact,
+                else => return mapSqliteReaderError(err),
+            };
+        }
         for (try self.fileManifest(revision_id)) |file| {
             if (std.mem.eql(u8, file.path, path)) return try self.retrievalArtifact(file.artifact orelse return error.MissingArtifact);
         }
@@ -3435,7 +3459,11 @@ pub const Manager = struct {
         const committed = try self.commitSparseFilesAt(base, true, files.items, branch, "task-sparse", if (plan_file != null) "Record task contract and pinned plan" else "Record task contract");
         if (committed.tree) |tree| try self.cleanSparseTree(tree, files.items, committed.persistent);
         try self.saveTask(task);
-        try self.selectSession(session, task);
+        const trunk_decl: KnownTrunkDeclaration = if (parent == null)
+            if (declaration) |decl| .{ .loaded = decl } else if (model_basis == null) .{ .loaded = null } else .unknown
+        else
+            .unknown;
+        try self.selectSessionWithDeclaration(session, task, trunk_decl);
         return id;
     }
 
@@ -6952,16 +6980,21 @@ pub const Manager = struct {
         // Definition and policy must come from one immutable check-in, even
         // when the caller supplies a moving selector such as trunk.
         const pinned = if (immutableRevision(revision_id)) revision_id else try self.revision(revision_id);
-        // Presence is checked through inventory, so transport or corruption is
-        // never confused with a legacy workspace.
-        var present = false;
-        for (try self.inventory(pinned)) |path| present = present or std.mem.eql(u8, path, model.declaration_path);
-        if (!present) {
-            const at_revision = try parse(self.alloc, Manifest, try self.contentAt(manifest_path, pinned));
-            if (at_revision.format >= 2) return error.WorkspaceDefinitionMissing;
-            return null;
-        }
-        const declaration_value = try self.loadDeclaration(pinned);
+        const declaration_value = self.loadDeclaration(pinned) catch |err| switch (err) {
+            error.OutOfMemory, error.Cancelled, error.Timeout, error.WorkspaceBusy => return err,
+            else => {
+                // Presence is checked through inventory, so transport or corruption is
+                // never confused with a legacy workspace.
+                var present = false;
+                for (try self.inventory(pinned)) |path| present = present or std.mem.eql(u8, path, model.declaration_path);
+                if (!present) {
+                    const at_revision = try parse(self.alloc, Manifest, try self.contentAt(manifest_path, pinned));
+                    if (at_revision.format >= 2) return error.WorkspaceDefinitionMissing;
+                    return null;
+                }
+                return err;
+            },
+        };
         const execution_bytes = try self.contentAt(model.execution_path, pinned);
         const execution = try model.parseExecution(self.alloc, execution_bytes);
         const execution_value = (try std.json.parseFromSlice(std.json.Value, self.alloc, execution_bytes, .{})).value;

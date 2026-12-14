@@ -881,6 +881,27 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
       assert.ok(caddyCm, `Missing caddy-config ConfigMap for ${cloud}`);
       assert.ok(String(caddyCm.properties.data.Caddyfile).includes("keepalive 60s"));
 
+      const caddyPvc = findK8s(fleet.resources, "PersistentVolumeClaim", "caddy-data");
+      assert.ok(caddyPvc, `Missing caddy-data PersistentVolumeClaim for ${cloud}`);
+      assert.deepEqual(caddyPvc.properties.spec.accessModes, ["ReadWriteOnce"]);
+      assert.equal(caddyPvc.properties.spec.resources.requests.storage, "1Gi");
+
+      const caddyDeploy = findK8s(fleet.resources, "Deployment", "caddy");
+      assert.ok(caddyDeploy, `Missing caddy Deployment for ${cloud}`);
+      assert.equal(caddyDeploy.properties.spec.strategy.type, "Recreate");
+      assert.ok(
+        (caddyDeploy.properties.spec.template.spec.containers[0].volumeMounts || []).some(
+          (m) => m.name === "caddy-data" && m.mountPath === "/data",
+        ),
+        `Caddy must mount caddy-data at /data (${cloud})`,
+      );
+      assert.ok(
+        (caddyDeploy.properties.spec.template.spec.volumes || []).some(
+          (v) => v.name === "caddy-data" && v.persistentVolumeClaim?.claimName === "caddy-data",
+        ),
+        `Caddy must attach caddy-data PVC (${cloud})`,
+      );
+
       const gw = findK8s(fleet.resources, "StatefulSet", "gateway");
       assert.ok(gw, `Missing gateway StatefulSet for ${cloud}`);
       const podSpec = gw.properties.spec.template.spec;

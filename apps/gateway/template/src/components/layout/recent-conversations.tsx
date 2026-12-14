@@ -381,7 +381,9 @@ export function RecentConversations({ path }: { path: string }) {
                           element={
                             <button
                               type="button"
-                              aria-label={`Rename ${chat.title || "conversation"}`}
+                              className="chat-rename-button"
+                              aria-label="Rename conversation"
+                              title={`Rename ${chat.title || "conversation"}`}
                               onClick={() => {
                                 setEditing(chat.id);
                                 setTitle(chat.title ?? "");

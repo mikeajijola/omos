@@ -45,7 +45,9 @@ export function hostFetch(
       "abort",
       () => {
         notify("abort", { id });
-        calls.get(id)?.stream?.close();
+        try {
+          calls.get(id)?.stream?.close();
+        } catch {}
         calls.delete(id);
         reject(new DOMException("Detached stream", "AbortError"));
       },
@@ -70,7 +72,9 @@ addEventListener("message", (event) => {
   } else if (type === "chunk")
     calls.get(data.id)?.stream?.enqueue(new TextEncoder().encode(data.text));
   else if (type === "end") {
-    calls.get(data.id)?.stream?.close();
+    try {
+      calls.get(data.id)?.stream?.close();
+    } catch {}
     calls.delete(data.id);
   } else if (type === "route") {
     route = data.path;

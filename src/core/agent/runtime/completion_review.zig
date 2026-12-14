@@ -1050,6 +1050,34 @@ fn isDeliverableOrMutationWord(word: []const u8) bool {
         "spreadsheet",
         "file",
         "files",
+        "draft",
+        "advise",
+        "advice",
+        "assess",
+        "assessment",
+        "audit",
+        "checklist",
+        "letter",
+        "memo",
+        "memorandum",
+        "report",
+        "template",
+        "email",
+        "compose",
+        "prepare",
+        "analyze",
+        "analyse",
+        "analysis",
+        "recommend",
+        "recommendation",
+        "evaluate",
+        "plan",
+        "brief",
+        "briefing",
+        "contract",
+        "agreement",
+        "policy",
+        "review",
     };
     for (blocked_words) |blocked| {
         if (std.ascii.eqlIgnoreCase(word, blocked)) return true;
@@ -1331,4 +1359,64 @@ test "canFastVerifyReadOnlyBrowserLookup requires read-only browser success and 
         },
     };
     try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(turn2_prompt, "Check if you need a UK visa", &trailing_failure_messages));
+
+    // Read-only DOM query via evaluateInPage (such as extracting H1 and document.title)
+    // still qualifies for fast verify, while mutating evaluateInPage scripts never do.
+    const readonly_eval_messages = [_]types.ChatMessage{
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{
+                    .id = "c1",
+                    .name = "mcp_browseros-neo_run",
+                    .arguments_json = "{\"code\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); const snap = await page.snapshot(); const heading = await page.evaluateInPage(() => { const h1 = document.querySelector('h1'); return h1 ? h1.innerText.trim() : null; }); return { heading, title: await page.evaluateInPage(() => document.title), snapTextSnippet: snap.text.slice(0, 500) };\"}",
+                },
+            },
+        },
+        .{
+            .role = .tool,
+            .tool_call_id = "c1",
+            .tool_name = "mcp_browseros-neo_run",
+            .tool_result_status = .success,
+            .content = "{\"heading\":{\"changed\":false,\"value\":\"Skilled Worker visa\"}}",
+        },
+    };
+    try std.testing.expect(canFastVerifyReadOnlyBrowserLookup(prompt, candidate, &readonly_eval_messages));
+
+    for ([_][]const u8{
+        "{\"code\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); await page.evaluateInPage(() => { document.querySelector('input').value = 'test'; });\"}",
+        "{\"code\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); await page.evaluateInPage(() => { document.body.innerHTML = 'edited'; });\"}",
+        "{\"code\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); await page.evaluateInPage(() => { window.__state = []; });\"}",
+        "{\"code\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); await page.evaluateInPage(() => { document.querySelector('button').click(); });\"}",
+        "{\"code\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); await page.evaluateInPage(() => fetch('/api/submit', { method: 'POST' }));\"}",
+    }) |mutating_eval_args| {
+        const mutating_eval_messages = [_]types.ChatMessage{
+            .{
+                .role = .assistant,
+                .tool_calls = &.{
+                    .{ .id = "c1", .name = "mcp_browseros-neo_run", .arguments_json = mutating_eval_args },
+                },
+            },
+            .{
+                .role = .tool,
+                .tool_call_id = "c1",
+                .tool_name = "mcp_browseros-neo_run",
+                .tool_result_status = .success,
+                .content = "ok",
+            },
+        };
+        try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(prompt, candidate, &mutating_eval_messages));
+    }
+
+    // Company-deliverable / advisory prompts MUST stay on full company-contract review
+    // even if the agent only ran read-only browser calls.
+    for ([_][]const u8{
+        "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and draft client advice on eligibility.",
+        "Open https://www.gov.uk/skilled-worker-visa in BrowserOS neo and prepare a compliance checklist.",
+        "Use BrowserOS neo to open https://www.gov.uk/skilled-worker-visa and write a report for the client.",
+        "Open https://www.gov.uk/skilled-worker-visa and review our sponsorship policy against the guidance.",
+    }) |deliverable_prompt| {
+        try std.testing.expect(!isReadOnlyBrowserLookupRequest(deliverable_prompt));
+        try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(deliverable_prompt, candidate, &readonly_run_messages));
+    }
 }

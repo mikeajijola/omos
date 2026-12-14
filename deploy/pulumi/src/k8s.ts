@@ -1515,6 +1515,29 @@ export function buildK8sFleetResources(
   );
 
   pushK8s(
+    "kubernetes:core/v1:PersistentVolumeClaim",
+    "pvc-caddy-data",
+    "v1",
+    "PersistentVolumeClaim",
+    {
+      metadata: {
+        name: "caddy-data",
+        namespace: nsSys,
+        labels: {
+          "app.kubernetes.io/name": "caddy",
+          "app.kubernetes.io/part-of": "omos",
+          "app.kubernetes.io/component": "edge",
+        },
+      },
+      spec: {
+        accessModes: ["ReadWriteOnce"],
+        resources: { requests: { storage: "1Gi" } },
+      },
+    },
+    nsSys,
+  );
+
+  pushK8s(
     "kubernetes:apps/v1:Deployment",
     "deploy-caddy",
     "apps/v1",
@@ -1523,7 +1546,7 @@ export function buildK8sFleetResources(
       metadata: { name: "caddy", namespace: nsSys },
       spec: {
         replicas: 1,
-        strategy: { type: "RollingUpdate", rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } },
+        strategy: { type: "Recreate" },
         template: {
           metadata: { labels: { "app.kubernetes.io/name": "caddy", "app.kubernetes.io/part-of": "omos" } },
           spec: {
@@ -1541,7 +1564,22 @@ export function buildK8sFleetResources(
                   { name: "PUBLIC_HOST", value: cfg.publicHost },
                   { name: "ADMIN_HOST", value: cfg.adminHost },
                 ],
+                volumeMounts: [
+                  {
+                    name: "caddy-config",
+                    mountPath: "/etc/caddy/Caddyfile",
+                    subPath: "Caddyfile",
+                    readOnly: true,
+                  },
+                  { name: "caddy-data", mountPath: "/data" },
+                  { name: "caddy-state", mountPath: "/config" },
+                ],
               },
+            ],
+            volumes: [
+              { name: "caddy-config", configMap: { name: "caddy-config" } },
+              { name: "caddy-data", persistentVolumeClaim: { claimName: "caddy-data" } },
+              { name: "caddy-state", emptyDir: { sizeLimit: "64Mi" } },
             ],
           },
         },

@@ -5,6 +5,7 @@ import "./message.css";
 
 const remarkPlugins = [...Object.values(defaultRemarkPlugins), definitionLists];
 const controls = { code: { copy: true, download: false }, table: false };
+const linkSafety = { enabled: false };
 
 export const MessageResponse = memo(function MessageResponse({
   children,
@@ -17,6 +18,7 @@ export const MessageResponse = memo(function MessageResponse({
     <Streamdown
       className="markdown-response"
       remarkPlugins={remarkPlugins}
+      linkSafety={linkSafety}
       mode="streaming"
       isAnimating={streaming}
       parseIncompleteMarkdown={streaming}

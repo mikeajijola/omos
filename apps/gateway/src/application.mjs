@@ -723,6 +723,243 @@ export function extractRequestActor(req) {
     isScopedEmployee: false,
   };
 }
+
+const HOST_ACTOR_RESOURCE_RE = /^\/api\/host\/actors\/([^/]+)$/;
+const HOST_ACTOR_ACTION_RE = /^\/api\/host\/actors\/([^/]+)\/([^/]+)$/;
+const HOST_WORK_ACTOR_RE = /^\/api\/host\/(?:work|tasks)\/([^/]+)(?:\/|$)/;
+
+/**
+ * Determine which gateway read caches (if any) must be invalidated after a
+ * non-GET /api/host/* (or shared gateway) mutation.
+ *
+ * Non-mutating operational endpoints (invite minting, activity pings, browser
+ * surface wake/sleep/provision, Telegram pairing, and session/admin checks)
+ * return all-false so warm /api/work and /api/contracts caches stay intact.
+ */
+export function resolveHostMutationCacheInvalidation(method, pathname) {
+  const upperMethod = String(method || "GET").trim().toUpperCase();
+  const cleanPath =
+    String(pathname || "")
+      .split("?")[0]
+      .replace(/\/+$/, "") || "/";
+  const none = {
+    invalidateWork: false,
+    invalidateContracts: false,
+    invalidateCompanyContracts: false,
+    invalidateNativeSnapshot: false,
+    invalidateSessions: false,
+    contractsScopeAll: false,
+    actorId: null,
+  };
+  if (
+    upperMethod === "GET" ||
+    upperMethod === "HEAD" ||
+    upperMethod === "OPTIONS"
+  ) {
+    return none;
+  }
+
+  // Operational, auth, pairing, surface lifecycle, and branding calls never
+  // alter Fossil work or contracts read caches.
+  if (
+    cleanPath === "/api/host/health" ||
+    cleanPath === "/api/host/state" ||
+    cleanPath === "/api/host/surfaces" ||
+    cleanPath.startsWith("/api/host/surfaces/") ||
+    cleanPath === "/api/host/sandboxes" ||
+    cleanPath.startsWith("/api/host/sandboxes/") ||
+    cleanPath === "/api/host/fleet" ||
+    cleanPath.startsWith("/api/host/fleet/") ||
+    cleanPath.startsWith("/api/host/channels/") ||
+    cleanPath.startsWith("/api/host/invites/") ||
+    cleanPath.startsWith("/api/host/apps/") ||
+    cleanPath.startsWith("/api/host/ai-gateway/") ||
+    cleanPath === "/api/host/branding" ||
+    cleanPath.startsWith("/api/host/branding/")
+  ) {
+    return none;
+  }
+
+  // Actor-specific sub-actions: /api/host/actors/:id/:action
+  const actorAction = HOST_ACTOR_ACTION_RE.exec(cleanPath);
+  if (actorAction) {
+    const actorId = decodeURIComponent(actorAction[1]);
+    const action = actorAction[2].toLowerCase();
+    if (
+      action === "invite" ||
+      action === "activity" ||
+      action === "verify-session" ||
+      action === "channels" ||
+      action === "schedule" ||
+      action === "sandbox"
+    ) {
+      return none;
+    }
+    if (action === "role") {
+      return {
+        invalidateWork: false,
+        invalidateContracts: true,
+        invalidateCompanyContracts: false,
+        invalidateNativeSnapshot: false,
+        invalidateSessions: false,
+        contractsScopeAll: false,
+        actorId,
+      };
+    }
+    if (action === "revoke" || action === "reset" || action === "delete") {
+      return {
+        invalidateWork: true,
+        invalidateContracts: true,
+        invalidateCompanyContracts: false,
+        invalidateNativeSnapshot: true,
+        invalidateSessions: true,
+        contractsScopeAll: action !== "reset",
+        actorId,
+      };
+    }
+    return none;
+  }
+
+  // Actor creation / minting
+  if (
+    cleanPath === "/api/host/actors" ||
+    cleanPath === "/api/host/actors/mint"
+  ) {
+    return {
+      invalidateWork: false,
+      invalidateContracts: true,
+      invalidateCompanyContracts: false,
+      invalidateNativeSnapshot: false,
+      invalidateSessions: false,
+      contractsScopeAll: true,
+      actorId: null,
+    };
+  }
+
+  // Actor resource delete or update: /api/host/actors/:id
+  const actorResource = HOST_ACTOR_RESOURCE_RE.exec(cleanPath);
+  if (actorResource) {
+    const actorId = decodeURIComponent(actorResource[1]);
+    if (upperMethod === "DELETE") {
+      return {
+        invalidateWork: true,
+        invalidateContracts: true,
+        invalidateCompanyContracts: false,
+        invalidateNativeSnapshot: true,
+        invalidateSessions: true,
+        contractsScopeAll: true,
+        actorId,
+      };
+    }
+    return {
+      invalidateWork: false,
+      invalidateContracts: true,
+      invalidateCompanyContracts: false,
+      invalidateNativeSnapshot: false,
+      invalidateSessions: false,
+      contractsScopeAll: true,
+      actorId,
+    };
+  }
+
+  // Contract, approval, proposal, and capability mutations invalidate contractsCache.
+  if (
+    cleanPath === "/api/host/contracts" ||
+    cleanPath.startsWith("/api/host/contracts/") ||
+    cleanPath === "/api/host/approvals" ||
+    cleanPath.startsWith("/api/host/approvals/") ||
+    cleanPath === "/api/host/proposals" ||
+    cleanPath.startsWith("/api/host/proposals/") ||
+    cleanPath === "/api/host/capabilities" ||
+    cleanPath.startsWith("/api/host/capabilities/")
+  ) {
+    return {
+      invalidateWork: false,
+      invalidateContracts: true,
+      invalidateCompanyContracts: true,
+      invalidateNativeSnapshot: true,
+      invalidateSessions: false,
+      contractsScopeAll: true,
+      actorId: null,
+    };
+  }
+
+  // Company and company-sync mutations affect both contracts and work caches.
+  if (
+    cleanPath === "/api/host/company" ||
+    cleanPath.startsWith("/api/host/company/")
+  ) {
+    return {
+      invalidateWork: true,
+      invalidateContracts: true,
+      invalidateCompanyContracts: true,
+      invalidateNativeSnapshot: true,
+      invalidateSessions: false,
+      contractsScopeAll: true,
+      actorId: null,
+    };
+  }
+
+  // Explicit work, task, agent, branch, recovery, and document upload mutations.
+  if (
+    cleanPath === "/api/host/work" ||
+    cleanPath.startsWith("/api/host/work/") ||
+    cleanPath === "/api/host/tasks" ||
+    cleanPath.startsWith("/api/host/tasks/") ||
+    cleanPath === "/api/host/agent" ||
+    cleanPath === "/api/host/input" ||
+    cleanPath === "/api/host/cancel" ||
+    cleanPath === "/api/host/branches" ||
+    cleanPath === "/api/host/recovery" ||
+    cleanPath === "/api/host/admin-command" ||
+    cleanPath === "/api/background" ||
+    cleanPath.startsWith("/api/documents/uploads")
+  ) {
+    const scopedMatch = HOST_WORK_ACTOR_RE.exec(cleanPath);
+    const affectsContracts =
+      cleanPath === "/api/host/admin-command" ||
+      cleanPath === "/api/host/recovery";
+    return {
+      invalidateWork: true,
+      invalidateContracts: affectsContracts,
+      invalidateCompanyContracts: affectsContracts,
+      invalidateNativeSnapshot: true,
+      invalidateSessions:
+        cleanPath === "/api/host/agent" ||
+        cleanPath === "/api/host/cancel" ||
+        cleanPath === "/api/host/input" ||
+        cleanPath === "/api/host/branches" ||
+        cleanPath === "/api/host/recovery",
+      contractsScopeAll: affectsContracts,
+      actorId: scopedMatch ? decodeURIComponent(scopedMatch[1]) : null,
+    };
+  }
+
+  return none;
+}
+
+export function shouldInvalidateReadCachesForHostMutation(method, pathname) {
+  const plan = resolveHostMutationCacheInvalidation(method, pathname);
+  return Boolean(plan.invalidateWork || plan.invalidateContracts);
+}
+
+export function canActorEditOrganisationTimezone(requestActor) {
+  if (!requestActor || !requestActor.isScopedEmployee) return true;
+  const role = String(requestActor.role || "").trim().toLowerCase();
+  return role === "owner" || role === "org_admin" || role === "admin";
+}
+
+export function isValidIanaTimezone(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 80) return false;
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone: trimmed });
+    return true;
+  } catch {
+    return false;
+  }
+}
 async function body(req, max = 6 * 1024 * 1024) {
   let size = 0;
   const chunks = [];
@@ -988,6 +1225,21 @@ export async function createApplication({
         bucket.inFlight = null;
       }
     },
+    invalidateActor(actorId) {
+      if (!actorId) {
+        this.invalidate();
+        return;
+      }
+      const suffix = `::${actorId}`;
+      for (const [key, bucket] of this.entries.entries()) {
+        if (key.endsWith(suffix)) {
+          bucket.version += 1;
+          bucket.value = null;
+          bucket.expiresAt = 0;
+          bucket.inFlight = null;
+        }
+      }
+    },
     async get(action, { fresh = false, actorId = null } = {}) {
       const useActorIsolation = Boolean(
         actorId && native?.hasIsolatedActorRuntime?.(actorId),
@@ -1022,12 +1274,67 @@ export async function createApplication({
       return promise;
     },
   };
-  const invalidateReadCaches = () => {
-    workCache.invalidate();
-    contractsCache.invalidate();
-    invalidateCompanyContractsCache();
-    nativeSnapshotCache.invalidate();
-    sessions.invalidateSnapshotCache?.();
+  const invalidateReadCaches = (options = null) => {
+    if (!options) {
+      workCache.invalidate();
+      contractsCache.invalidate();
+      invalidateCompanyContractsCache();
+      nativeSnapshotCache.invalidate();
+      sessions.invalidateSnapshotCache?.();
+      return;
+    }
+    const {
+      invalidateWork = false,
+      invalidateContracts = false,
+      invalidateCompanyContracts = false,
+      invalidateNativeSnapshot = false,
+      invalidateSessions = false,
+      contractsScopeAll = false,
+      actorId = null,
+    } = options;
+    if (invalidateWork) {
+      if (actorId && typeof workCache.invalidatePrefix === "function") {
+        workCache.invalidatePrefix(`${actorId}::`);
+      } else {
+        workCache.invalidate();
+      }
+    }
+    if (invalidateContracts) {
+      if (actorId && !contractsScopeAll) {
+        contractsCache.invalidate(actorId);
+      } else {
+        contractsCache.invalidate();
+      }
+    }
+    if (invalidateCompanyContracts) {
+      invalidateCompanyContractsCache();
+    }
+    if (invalidateNativeSnapshot) {
+      if (actorId) {
+        nativeSnapshotCache.invalidateActor(actorId);
+      } else {
+        nativeSnapshotCache.invalidate();
+      }
+    }
+    if (invalidateSessions) {
+      sessions.invalidateSnapshotCache?.();
+    }
+  };
+  const invalidateReadCachesForHostMutation = (method, pathname, fallbackActorId = null) => {
+    const plan = resolveHostMutationCacheInvalidation(method, pathname);
+    if (
+      !plan.invalidateWork &&
+      !plan.invalidateContracts &&
+      !plan.invalidateCompanyContracts &&
+      !plan.invalidateNativeSnapshot &&
+      !plan.invalidateSessions
+    ) {
+      return;
+    }
+    invalidateReadCaches({
+      ...plan,
+      actorId: plan.actorId || fallbackActorId || null,
+    });
   };
   const parsedBootstrapCacheMs = Number(env.OMOS_BOOTSTRAP_CACHE_MS);
   const bootstrapCacheTtlMs =
@@ -1082,6 +1389,96 @@ export async function createApplication({
       : repoDir
         ? path.join(path.dirname(repoDir), "control-plane")
         : path.join(env?.HOME || os.homedir(), ".fx", "control-plane"));
+  const timezoneFilePath = path.join(uiStateDir, "organisation-timezone.json");
+  const defaultTimezoneCandidate =
+    env?.OMOS_ORG_TIMEZONE ||
+    env?.TZ ||
+    Intl.DateTimeFormat().resolvedOptions().timeZone ||
+    "UTC";
+  const defaultOrganisationTimezone = isValidIanaTimezone(
+    defaultTimezoneCandidate,
+  )
+    ? String(defaultTimezoneCandidate).trim()
+    : "UTC";
+  let organisationTimezoneState = {
+    timezone: defaultOrganisationTimezone,
+    revision: 1,
+    updatedAt: "",
+  };
+  try {
+    if (fsSync.existsSync(timezoneFilePath)) {
+      const raw = JSON.parse(fsSync.readFileSync(timezoneFilePath, "utf8"));
+      if (raw && isValidIanaTimezone(raw.timezone)) {
+        organisationTimezoneState = {
+          timezone: raw.timezone.trim(),
+          revision:
+            Number.isInteger(raw.revision) && raw.revision > 0
+              ? raw.revision
+              : 1,
+          updatedAt:
+            typeof raw.updatedAt === "string" ? raw.updatedAt : "",
+        };
+      }
+    }
+  } catch {
+    // Fall back to default organisation timezone if persisted state is unreadable.
+  }
+  const organisationTimezoneStore = {
+    read(requestActor) {
+      return {
+        ...organisationTimezoneState,
+        canEdit: canActorEditOrganisationTimezone(requestActor),
+      };
+    },
+    async update(requestActor, data = {}) {
+      if (!canActorEditOrganisationTimezone(requestActor)) {
+        const err = new Error(
+          "Only workspace owners and admins can change the organisation timezone",
+        );
+        err.statusCode = 403;
+        throw err;
+      }
+      const nextTimezone =
+        typeof data?.timezone === "string" ? data.timezone.trim() : "";
+      if (!isValidIanaTimezone(nextTimezone)) {
+        const err = new Error(
+          "Choose a valid IANA timezone (for example Europe/London or UTC)",
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+      if (
+        Number.isInteger(data?.expectedRevision) &&
+        data.expectedRevision > 0 &&
+        data.expectedRevision !== organisationTimezoneState.revision
+      ) {
+        const err = new Error(
+          "Organisation timezone changed; reload and try again",
+        );
+        err.statusCode = 409;
+        throw err;
+      }
+      const next = {
+        timezone: nextTimezone,
+        revision: organisationTimezoneState.revision + 1,
+        updatedAt: new Date().toISOString(),
+      };
+      await fs.mkdir(path.dirname(timezoneFilePath), {
+        recursive: true,
+        mode: 0o700,
+      });
+      const tmpFile = `${timezoneFilePath}.${process.pid}.${Date.now()}.tmp`;
+      await fs.writeFile(tmpFile, JSON.stringify(next, null, 2) + "\n", {
+        mode: 0o600,
+      });
+      await fs.rename(tmpFile, timezoneFilePath);
+      organisationTimezoneState = next;
+      return {
+        ...next,
+        canEdit: true,
+      };
+    },
+  };
   let startupError = "",
     initialRetry = null;
   try {
@@ -1597,8 +1994,28 @@ export async function createApplication({
       // contract directly without browser host/cookie/CSRF checks.
       if (url.pathname.startsWith("/api/") && bearerToken(req)) {
         if (await gateway.handle(req, res, url)) {
-          if (req.method !== "GET") invalidateReadCaches();
+          if (req.method !== "GET") {
+            invalidateReadCachesForHostMutation(req.method, url.pathname);
+          }
           return;
+        }
+        if (
+          url.pathname === "/api/timezone" &&
+          gateway.auth.authorize(req)
+        ) {
+          const bearerActor = extractRequestActor(req);
+          if (req.method === "GET") {
+            return send(res, 200, organisationTimezoneStore.read(bearerActor));
+          }
+          if (req.method === "PUT" || req.method === "POST") {
+            const payload = await body(req);
+            return send(
+              res,
+              200,
+              await organisationTimezoneStore.update(bearerActor, payload),
+            );
+          }
+          return send(res, 405, { error: "Method not allowed" });
         }
         if (
           req.method === "GET" &&
@@ -1772,6 +2189,7 @@ export async function createApplication({
           "/api/host/projection",
           "/api/host/recovery",
           "/api/bridge",
+          "/api/timezone",
         ].includes(url.pathname) &&
         !url.pathname.startsWith("/api/host/bundle/") &&
         !isFleetAdminApiPath(url.pathname) &&
@@ -1780,6 +2198,20 @@ export async function createApplication({
         return send(res, 404, {
           error: "Personal workspace routes are disabled on the Admin origin",
         });
+      }
+      if (url.pathname === "/api/timezone") {
+        if (req.method === "GET") {
+          return send(res, 200, organisationTimezoneStore.read(requestActor));
+        }
+        if (req.method === "PUT" || req.method === "POST") {
+          const payload = await body(req);
+          return send(
+            res,
+            200,
+            await organisationTimezoneStore.update(requestActor, payload),
+          );
+        }
+        return send(res, 405, { error: "Method not allowed" });
       }
       if (url.pathname === "/api/workspace/export") {
         await handleWorkspaceExportRequest(req, res, {
@@ -1839,7 +2271,13 @@ export async function createApplication({
           requestActor,
         };
         if (await gateway.handle(req, res, url, directContext)) {
-          if (req.method !== "GET") invalidateReadCaches();
+          if (req.method !== "GET") {
+            invalidateReadCachesForHostMutation(
+              req.method,
+              url.pathname,
+              requestActor.isScopedEmployee ? requestActor.actorId : null,
+            );
+          }
           return;
         }
       }
@@ -1875,7 +2313,13 @@ export async function createApplication({
         },
       };
       if (await gateway.handle(req, res, url, context)) {
-        if (req.method !== "GET") invalidateReadCaches();
+        if (req.method !== "GET") {
+          invalidateReadCachesForHostMutation(
+            req.method,
+            url.pathname,
+            requestActor.isScopedEmployee ? requestActor.actorId : null,
+          );
+        }
         return;
       }
       if (req.method === "GET" && url.pathname === "/api/host/state") {
@@ -2108,7 +2552,42 @@ export async function createApplication({
           });
         }
         const mutating = request.method !== "GET";
-        if (mutating) invalidateReadCaches();
+        const scopedBridgeActorId = requestActor.isScopedEmployee
+          ? requestActor.actorId
+          : null;
+        const invalidateForBridgeMutation = () => {
+          if (!mutating) return;
+          const p = bridgeUrl.pathname;
+          if (p.startsWith("/api/host/")) {
+            invalidateReadCachesForHostMutation(
+              request.method,
+              p,
+              scopedBridgeActorId,
+            );
+            return;
+          }
+          if (
+            p === "/api/timezone" ||
+            p === "/api/profile/photo" ||
+            p.startsWith("/api/checkins")
+          ) {
+            return;
+          }
+          if (scopedBridgeActorId) {
+            invalidateReadCaches({
+              invalidateWork: true,
+              invalidateContracts: true,
+              invalidateCompanyContracts: false,
+              invalidateNativeSnapshot: true,
+              invalidateSessions: true,
+              contractsScopeAll: false,
+              actorId: scopedBridgeActorId,
+            });
+          } else {
+            invalidateReadCaches();
+          }
+        };
+        invalidateForBridgeMutation();
         try {
           return await routeBridge({
             url: bridgeUrl,
@@ -2139,9 +2618,10 @@ export async function createApplication({
             normalizedPublicOrigin,
             assistantName: getAssistantName(),
             brandingStore,
+            organisationTimezoneStore,
           });
         } finally {
-          if (mutating) invalidateReadCaches();
+          invalidateForBridgeMutation();
         }
       }
       send(res, 404, { error: "Unknown host route" });
@@ -2429,6 +2909,7 @@ async function routeBridge({
   normalizedPublicOrigin = null,
   assistantName = "OmniSeed",
   brandingStore = null,
+  organisationTimezoneStore = null,
 }) {
   const pathname = url.pathname;
   const isFleetHostRoute =
@@ -2685,13 +3166,36 @@ async function routeBridge({
   }
   if (method === "POST" && pathname === "/api/profile/photo")
     return send(res, 200, { avatarUrl: await profile.update(data.content) });
-  if (method === "GET" && pathname === "/api/timezone")
-    return send(res, 200, {
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
-      revision: 1,
-      updatedAt: "",
-      canEdit: false,
-    });
+  if (pathname === "/api/timezone") {
+    if (method === "GET") {
+      return send(
+        res,
+        200,
+        organisationTimezoneStore
+          ? organisationTimezoneStore.read(requestActor)
+          : {
+              timezone:
+                Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+              revision: 1,
+              updatedAt: "",
+              canEdit: canActorEditOrganisationTimezone(requestActor),
+            },
+      );
+    }
+    if (method === "PUT" || method === "POST") {
+      if (!organisationTimezoneStore) {
+        return send(res, 503, {
+          error: "Organisation timezone store is unavailable",
+        });
+      }
+      return send(
+        res,
+        200,
+        await organisationTimezoneStore.update(requestActor, data),
+      );
+    }
+    return send(res, 405, { error: "Method not allowed" });
+  }
   if (method === "GET" && pathname === "/api/context/classification")
     return send(res, 200, { enabled: false });
   if (method === "GET" && pathname === "/api/conversations")

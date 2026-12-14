@@ -762,7 +762,7 @@ describe("Control Plane & Litestream configuration", () => {
     assert.ok(lsCfg.includes("${LITESTREAM_S3_ENDPOINT}"));
   });
 
-  it("hardens vault-broker, configures neo /dev/shm, caddy RollingUpdate+PDB, telegram-bot Recreate, and PriorityClass on all control-plane workloads", () => {
+  it("hardens vault-broker, configures neo /dev/shm, caddy Recreate+PVC+PDB, telegram-bot Recreate, and PriorityClass on all control-plane workloads", () => {
     const { docs } = readDocs("base/control-plane.yaml");
 
     const tg = docs.find((d) => d.kind === "Deployment" && d.metadata.name === "telegram-bot");
@@ -794,10 +794,18 @@ describe("Control Plane & Litestream configuration", () => {
     assert.ok(waSvc, "Missing whatsapp-bot Service");
     assert.equal(waSvc.spec.ports[0].port, 3250);
 
+    const caddyPvc = docs.find((d) => d.kind === "PersistentVolumeClaim" && d.metadata.name === "caddy-data");
+    assert.ok(caddyPvc, "Missing caddy-data PersistentVolumeClaim");
+    assert.deepEqual(caddyPvc.spec.accessModes, ["ReadWriteOnce"]);
+    assert.equal(caddyPvc.spec.resources.requests.storage, "1Gi");
+
     const caddy = docs.find((d) => d.kind === "Deployment" && d.metadata.name === "caddy");
     assert.ok(caddy);
-    assert.equal(caddy.spec.strategy.type, "RollingUpdate");
-    assert.equal(caddy.spec.strategy.rollingUpdate.maxUnavailable, 0);
+    assert.equal(caddy.spec.strategy.type, "Recreate");
+    const caddyDataMount = caddy.spec.template.spec.containers[0].volumeMounts.find((m) => m.name === "caddy-data");
+    assert.equal(caddyDataMount?.mountPath, "/data");
+    const caddyDataVol = caddy.spec.template.spec.volumes.find((v) => v.name === "caddy-data");
+    assert.equal(caddyDataVol?.persistentVolumeClaim?.claimName, "caddy-data");
     assert.equal(caddy.spec.template.spec.priorityClassName, "omos-control-plane-critical");
     assert.equal(caddy.spec.template.spec.containers[0].resources.limits.cpu, "1500m");
     assert.equal(caddy.spec.template.spec.containers[0].resources.limits.memory, "1Gi");

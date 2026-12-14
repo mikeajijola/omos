@@ -1043,4 +1043,65 @@ describe("Caddyfile v2.8+ Clean Proxy Directives", () => {
       "deploy/pulumi/src/k8s.ts",
     );
   });
+
+  it("persists Caddy /data ACME certificates on a 1Gi ReadWriteOnce caddy-data PVC with Recreate strategy across K8s base, Terraform, and Pulumi", async () => {
+    // 1. K8s base control-plane.yaml
+    const cpDocs = parseYamlDocuments(
+      fs.readFileSync(path.join(DEPLOY_DIR, "k8s", "base", "control-plane.yaml"), "utf8"),
+      "deploy/k8s/base/control-plane.yaml",
+    );
+    const caddyPvc = cpDocs.find((d) => d.kind === "PersistentVolumeClaim" && d.metadata?.name === "caddy-data");
+    assert.ok(caddyPvc, "control-plane.yaml missing PersistentVolumeClaim caddy-data");
+    assert.deepEqual(caddyPvc.spec?.accessModes, ["ReadWriteOnce"]);
+    assert.equal(caddyPvc.spec?.resources?.requests?.storage, "1Gi");
+    const caddyDeploy = cpDocs.find((d) => d.kind === "Deployment" && d.metadata?.name === "caddy");
+    assert.ok(caddyDeploy, "control-plane.yaml missing Deployment caddy");
+    assert.equal(caddyDeploy.spec?.strategy?.type, "Recreate");
+    const k8sMount = caddyDeploy.spec?.template?.spec?.containers?.[0]?.volumeMounts?.find((m) => m.name === "caddy-data");
+    assert.equal(k8sMount?.mountPath, "/data");
+    const k8sVol = caddyDeploy.spec?.template?.spec?.volumes?.find((v) => v.name === "caddy-data");
+    assert.equal(k8sVol?.persistentVolumeClaim?.claimName, "caddy-data");
+
+    // 2. Terraform omniseed-fleet-k8s/main.tf
+    const tfMain = fs.readFileSync(
+      path.join(TF_DIR, "modules", "omniseed-fleet-k8s", "main.tf"),
+      "utf8",
+    );
+    assert.match(
+      tfMain,
+      /resource\s+"kubernetes_persistent_volume_claim_v1"\s+"caddy_data"[\s\S]*?name\s*=\s*"caddy-data"[\s\S]*?access_modes\s*=\s*\["ReadWriteOnce"\][\s\S]*?storage\s*=\s*"1Gi"/,
+      "main.tf missing 1Gi ReadWriteOnce kubernetes_persistent_volume_claim_v1.caddy_data",
+    );
+    const tfCaddyBlock = /resource\s+"kubernetes_deployment_v1"\s+"caddy"\s*\{[\s\S]*?\n\}/.exec(tfMain)?.[0] || "";
+    assert.ok(tfCaddyBlock, "main.tf missing kubernetes_deployment_v1.caddy");
+    assert.match(tfCaddyBlock, /strategy\s*\{\s*type\s*=\s*"Recreate"\s*\}/, "Terraform caddy deployment must use Recreate strategy");
+    assert.match(tfCaddyBlock, /name\s*=\s*"caddy-data"[\s\S]*?mount_path\s*=\s*"\/data"/, "Terraform caddy must mount caddy-data at /data");
+    assert.match(
+      tfCaddyBlock,
+      /name\s*=\s*"caddy-data"[\s\S]*?persistent_volume_claim\s*\{\s*claim_name\s*=\s*kubernetes_persistent_volume_claim_v1\.caddy_data\.metadata\[0\]\.name\s*\}/,
+      "Terraform caddy-data volume must reference kubernetes_persistent_volume_claim_v1.caddy_data",
+    );
+
+    // 3. Pulumi deploy/pulumi/src/k8s.ts
+    const { buildK8sFleetResources } = await import(path.join(PULUMI_DIR, "src", "index.ts"));
+    const resources = buildK8sFleetResources("caddy-pvc-check", {
+      cloud: "kubernetes",
+      publicHost: "app.example.com",
+    });
+    const pulumiPvc = resources.find(
+      (r) => r.provider === "kubernetes" && r.kind === "PersistentVolumeClaim" && r.properties?.metadata?.name === "caddy-data",
+    );
+    assert.ok(pulumiPvc, "Pulumi missing PersistentVolumeClaim caddy-data");
+    assert.deepEqual(pulumiPvc.properties.spec.accessModes, ["ReadWriteOnce"]);
+    assert.equal(pulumiPvc.properties.spec.resources.requests.storage, "1Gi");
+    const pulumiCaddy = resources.find(
+      (r) => r.provider === "kubernetes" && r.kind === "Deployment" && r.properties?.metadata?.name === "caddy",
+    );
+    assert.ok(pulumiCaddy, "Pulumi missing Deployment caddy");
+    assert.equal(pulumiCaddy.properties.spec.strategy.type, "Recreate");
+    const pulumiMount = pulumiCaddy.properties.spec.template.spec.containers[0].volumeMounts.find((m) => m.name === "caddy-data");
+    assert.equal(pulumiMount?.mountPath, "/data");
+    const pulumiVol = pulumiCaddy.properties.spec.template.spec.volumes.find((v) => v.name === "caddy-data");
+    assert.equal(pulumiVol?.persistentVolumeClaim?.claimName, "caddy-data");
+  });
 });

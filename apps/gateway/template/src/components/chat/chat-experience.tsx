@@ -26,6 +26,7 @@ import {
   type VoiceBrowser,
 } from "@/lib/voice/local";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import {
   AlertCircle,
   ArrowUp,
@@ -55,6 +56,7 @@ import { streamTextBatcher } from "@/lib/chat/stream-text";
 import {
   COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
   createOptimisticTurnGuard,
+  executeOptimisticStop,
   resizeComposerTextarea,
 } from "@/lib/chat/composer-helpers";
 import { MessageResponse } from "@/components/ai-elements/message";
@@ -267,6 +269,18 @@ export function ChatExperience({
     shown: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const updateBusy = (next: boolean) => {
+    busyRef.current = next;
+    setBusy(next);
+  };
+  const safeFlushSync = (fn: () => void) => {
+    try {
+      flushSync(fn);
+    } catch {
+      fn();
+    }
+  };
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const failureAlertHref = runtimeFailureAlertHref(error);
@@ -589,7 +603,7 @@ export function ChatExperience({
       setInput("");
     }
     setError("");
-    setBusy(false);
+    updateBusy(false);
     following.current = true;
     setPendingRequests([]);
     setVoiceChecking(false);
@@ -666,6 +680,7 @@ export function ChatExperience({
       (!text.trim() && !readyAttachments.length) ||
       uploading ||
       busy ||
+      busyRef.current ||
       pendingRequests.length ||
       !modelReady ||
       loading
@@ -677,7 +692,7 @@ export function ChatExperience({
     inputHistory.current = null;
     setInput("");
     setError("");
-    setBusy(true);
+    updateBusy(true);
     setTurnStartedAt(Date.now());
     setActiveWorkId(null);
     following.current = true;
@@ -733,11 +748,19 @@ export function ChatExperience({
         );
     } finally {
       turnGuard.current.finishTurn(turn.epoch, turn.controller);
+      setMessages((m) =>
+        m.filter(
+          (message) =>
+            message.id !== assistantId ||
+            message.text ||
+            message.components.length,
+        ),
+      );
       if (
         epoch === routeEpoch.current &&
         turnGuard.current.isCurrent(turn.epoch)
       ) {
-        setBusy(false);
+        updateBusy(false);
         notifyConversationsUpdated({
           conversationId: currentId.current,
           active: false,
@@ -1011,7 +1034,7 @@ export function ChatExperience({
   async function resume(id: string) {
     const epoch = routeEpoch.current;
     const turn = turnGuard.current.beginTurn(null);
-    setBusy(true);
+    updateBusy(true);
     try {
       await consume(
         await companyFetch(
@@ -1036,7 +1059,7 @@ export function ChatExperience({
         epoch === routeEpoch.current &&
         turnGuard.current.isCurrent(turn.epoch)
       )
-        setBusy(false);
+        updateBusy(false);
     }
   }
   useEffect(() => {
@@ -1065,7 +1088,7 @@ export function ChatExperience({
   async function respond(requestId: string, optionId?: string) {
     const epoch = routeEpoch.current;
     const turn = turnGuard.current.beginTurn(null);
-    setBusy(true);
+    updateBusy(true);
     setError("");
     const assistantId = crypto.randomUUID();
     try {
@@ -1141,58 +1164,70 @@ export function ChatExperience({
         epoch === routeEpoch.current &&
         turnGuard.current.isCurrent(turn.epoch)
       )
-        setBusy(false);
+        updateBusy(false);
     }
   }
   function cancel() {
     const conversationToCancel = currentId.current;
-    const { abortedTurnId, nextEpoch } =
-      turnGuard.current.abortOptimistically();
+    executeOptimisticStop({
+      abort: () => turnGuard.current.abortOptimistically(),
+      flushUnlock: () => {
+        // Synchronously flip busy to false and unlock the textarea + Send button
+        // in the same React render tick before background teardown runs.
+        busyRef.current = false;
+        safeFlushSync(() => {
+          setBusy(false);
+          setPendingRequests([]);
+          setStatus("Stopped");
+          setError("");
+          setTurnStartedAt(null);
+        });
+      },
+      onBackgroundCancel: ({ abortedTurnId, nextEpoch }) => {
+        if (conversationToCancel) {
+          window.dispatchEvent(
+            new CustomEvent("omniseed:ui-activity-disconnected", {
+              detail: { conversationId: conversationToCancel },
+            }),
+          );
+        }
+        notifyConversationsUpdated({
+          conversationId: conversationToCancel,
+          active: false,
+        });
 
-    // Optimistically re-enable the composer and clear busy state immediately
-    // while server-side cancellation runs in the background.
-    setBusy(false);
-    setPendingRequests([]);
-    setStatus("Stopped");
-    setError("");
-    if (conversationToCancel) {
-      window.dispatchEvent(
-        new CustomEvent("omniseed:ui-activity-disconnected", {
-          detail: { conversationId: conversationToCancel },
-        }),
-      );
-    }
-    notifyConversationsUpdated({
-      conversationId: conversationToCancel,
-      active: false,
+        const cancelPayload: Record<string, string> = {};
+        if (conversationToCancel) {
+          cancelPayload.conversationId = conversationToCancel;
+        }
+        if (abortedTurnId) {
+          cancelPayload.turnId = abortedTurnId;
+        }
+        void companyFetch("/api/chat/cancel", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(cancelPayload),
+        })
+          .then(async (response) => {
+            if (
+              response.ok ||
+              response.status === 404 ||
+              response.status === 409
+            ) {
+              return;
+            }
+            const data = await response.json().catch(() => ({}));
+            const message = String(data?.error || "");
+            if (/no active turn/i.test(message)) return;
+            if (turnGuard.current.getEpoch() === nextEpoch && message) {
+              setError(message);
+            }
+          })
+          .catch(() => {
+            // Keep the composer usable even if the background cancel request drops.
+          });
+      },
     });
-
-    const cancelPayload: Record<string, string> = {};
-    if (conversationToCancel) {
-      cancelPayload.conversationId = conversationToCancel;
-    }
-    if (abortedTurnId) {
-      cancelPayload.turnId = abortedTurnId;
-    }
-    void companyFetch("/api/chat/cancel", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(cancelPayload),
-    })
-      .then(async (response) => {
-        if (response.ok || response.status === 404 || response.status === 409) {
-          return;
-        }
-        const data = await response.json().catch(() => ({}));
-        const message = String(data?.error || "");
-        if (/no active turn/i.test(message)) return;
-        if (turnGuard.current.getEpoch() === nextEpoch && message) {
-          setError(message);
-        }
-      })
-      .catch(() => {
-        // Keep the composer usable even if the background cancel request drops.
-      });
   }
   async function voice() {
     if (listening) {

@@ -153,3 +153,38 @@ export function createOptimisticTurnGuard(maxAbortedIds = 32) {
     },
   };
 }
+
+export type OptimisticTurnGuard = ReturnType<typeof createOptimisticTurnGuard>;
+
+/**
+ * Synchronously detaches the active turn epoch and invokes flushUnlock in the
+ * same call stack so the composer textarea and Send button unlock immediately
+ * (<50ms), then runs background stream/server teardown on a microtask.
+ */
+export function executeOptimisticStop({
+  turnGuard,
+  abort,
+  flushUnlock,
+  onBackgroundCancel,
+  scheduleBackground = (fn: () => void) => queueMicrotask(fn),
+}: {
+  turnGuard?: OptimisticTurnGuard;
+  abort?: () => OptimisticAbortOutcome;
+  flushUnlock: (outcome: OptimisticAbortOutcome) => void;
+  onBackgroundCancel?: (outcome: OptimisticAbortOutcome) => void;
+  scheduleBackground?: (fn: () => void) => void;
+}): OptimisticAbortOutcome {
+  const outcome =
+    typeof abort === "function"
+      ? abort()
+      : turnGuard
+        ? turnGuard.abortOptimistically()
+        : { nextEpoch: 0, abortedTurnId: null, wasAborted: false };
+  flushUnlock(outcome);
+  if (typeof onBackgroundCancel === "function") {
+    scheduleBackground(() => {
+      onBackgroundCancel(outcome);
+    });
+  }
+  return outcome;
+}
