@@ -947,6 +947,48 @@ export function shouldInvalidateReadCachesForHostMutation(method, pathname) {
   return Boolean(plan.invalidateWork || plan.invalidateContracts);
 }
 
+const NATIVE_EVENT_MARK_WORK_STALE = new Set([
+  "turn_start",
+  "session",
+  "tool_end",
+  "input_required",
+  "input_resolved",
+]);
+
+const NATIVE_EVENT_INVALIDATE_CONTRACTS = new Set([
+  "contracts_changed",
+  "company_changed",
+  "definition_changed",
+  "capability_changed",
+  "approval_changed",
+  "proposal_changed",
+]);
+
+const NATIVE_EVENT_INVALIDATE_BOOTSTRAP = new Set([
+  "status_changed",
+  "model_changed",
+  "config_changed",
+  "provider_changed",
+]);
+
+/**
+ * Explicit allowlist classifying native host event types into read-cache actions.
+ * Streaming, progress, notice, assistant, tool, thinking, heartbeat, status, and
+ * unknown informational events always return "none" so warm work and contracts
+ * SWR caches are never hard-wiped during live turns.
+ */
+export function classifyNativeEventCacheAction(eventType) {
+  if (typeof eventType !== "string") return "none";
+  const normalized = eventType.trim().toLowerCase();
+  if (!normalized) return "none";
+  if (normalized === "turn_end") return "turn_end";
+  if (NATIVE_EVENT_MARK_WORK_STALE.has(normalized)) return "mark_work_stale";
+  if (NATIVE_EVENT_INVALIDATE_CONTRACTS.has(normalized)) {
+    return "invalidate_contracts";
+  }
+  return "none";
+}
+
 export function canActorEditOrganisationTimezone(requestActor) {
   if (!requestActor || !requestActor.isScopedEmployee) return true;
   const role = String(requestActor.role || "").trim().toLowerCase();
@@ -1628,30 +1670,71 @@ export async function createApplication({
   }
   native.on("event", (event) => {
     const evType = event?.data?.type;
-    if (
-      evType === "text_delta" ||
-      evType === "thinking_delta" ||
-      evType === "reasoning_delta"
+    const cacheAction = classifyNativeEventCacheAction(evType);
+    if (cacheAction !== "none") {
+      const rawTurnId = event?.turn;
+      const canonicalTurnId =
+        (rawTurnId && sessions.turnAliases?.get?.(rawTurnId)) || rawTurnId;
+      const eventTurn = canonicalTurnId
+        ? sessions.turns?.get?.(canonicalTurnId)
+        : null;
+      const rawEventActor =
+        eventTurn?.actorId ||
+        event?.actorId ||
+        event?.actor_id ||
+        event?.data?.actorId ||
+        event?.data?.actor_id ||
+        null;
+      const eventActorId =
+        typeof rawEventActor === "string" &&
+        rawEventActor.trim() &&
+        rawEventActor.trim() !== "local-owner" &&
+        TRUSTED_ACTOR_ID_RE.test(rawEventActor.trim())
+          ? rawEventActor.trim()
+          : null;
+      const scopePrefix = eventActorId ? `${eventActorId}::` : "__owner__::";
+
+      if (cacheAction === "mark_work_stale") {
+        workCache.markStalePrefix?.(scopePrefix);
+        invalidateReadCaches({
+          invalidateWork: false,
+          invalidateContracts: false,
+          invalidateCompanyContracts: false,
+          invalidateNativeSnapshot: true,
+          invalidateSessions: true,
+          actorId: eventActorId,
+        });
+        bootstrapMetaCache.invalidate();
+      } else if (cacheAction === "turn_end") {
+        workCache.markStalePrefix?.(scopePrefix);
+        invalidateReadCaches({
+          invalidateWork: false,
+          invalidateContracts: false,
+          invalidateCompanyContracts: false,
+          invalidateNativeSnapshot: true,
+          invalidateSessions: true,
+          actorId: eventActorId,
+        });
+        schedulePostTurnWorkRefresh(eventActorId);
+        bootstrapMetaCache.invalidate();
+      } else if (cacheAction === "invalidate_contracts") {
+        invalidateReadCaches({
+          invalidateWork: false,
+          invalidateContracts: true,
+          invalidateCompanyContracts: true,
+          invalidateNativeSnapshot: true,
+          invalidateSessions: false,
+          contractsScopeAll: true,
+          actorId: eventActorId,
+        });
+        bootstrapMetaCache.invalidate();
+      }
+    } else if (
+      typeof evType === "string" &&
+      NATIVE_EVENT_INVALIDATE_BOOTSTRAP.has(evType.trim().toLowerCase())
     ) {
-      return;
-    }
-    if (
-      evType === "turn_end" ||
-      evType === "turn_start" ||
-      evType === "session" ||
-      evType === "tool_start" ||
-      evType === "tool_end" ||
-      evType === "result" ||
-      evType === "input_required" ||
-      evType === "input_resolved"
-    ) {
-      // Handled per-actor in sessions.on("update") via SWR mark-stale +
-      // debounced post-turn background refresh so warm work/contracts caches stay fast.
       bootstrapMetaCache.invalidate();
-      return;
     }
-    invalidateReadCaches();
-    bootstrapMetaCache.invalidate();
     if (evType !== "validate_ui") return;
     void (async () => {
       let receipt;
@@ -1966,7 +2049,8 @@ export async function createApplication({
       turn.actorId.trim() !== "local-owner"
         ? turn.actorId.trim()
         : null;
-    if (event.data.type === "turn_end") {
+    const updateCacheAction = classifyNativeEventCacheAction(event?.data?.type);
+    if (updateCacheAction === "turn_end") {
       const scopePrefix = turnActorId ? `${turnActorId}::` : "__owner__::";
       workCache.markStalePrefix?.(scopePrefix);
       invalidateReadCaches({
@@ -1979,15 +2063,7 @@ export async function createApplication({
       });
       schedulePostTurnWorkRefresh(turnActorId);
       publish("message", { type: "activity" });
-    } else if (
-      [
-        "session",
-        "turn_start",
-        "tool_end",
-        "input_required",
-        "input_resolved",
-      ].includes(event.data.type)
-    ) {
+    } else if (updateCacheAction === "mark_work_stale") {
       const scopePrefix = turnActorId ? `${turnActorId}::` : "__owner__::";
       workCache.markStalePrefix?.(scopePrefix);
       invalidateReadCaches({

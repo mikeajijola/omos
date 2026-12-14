@@ -1155,4 +1155,40 @@ describe("Caddyfile v2.8+ Clean Proxy Directives", () => {
       "deploy/pulumi/src/k8s.ts",
     );
   });
+
+  it("enforces Recreate rollout strategy on telegram-bot across K8s base, Terraform, and Pulumi to prevent dual-poller getUpdates conflicts", async () => {
+    // 1. K8s base control-plane.yaml
+    const cpDocs = parseYamlDocuments(
+      fs.readFileSync(path.join(DEPLOY_DIR, "k8s", "base", "control-plane.yaml"), "utf8"),
+      "deploy/k8s/base/control-plane.yaml",
+    );
+    const k8sTg = cpDocs.find((d) => d.kind === "Deployment" && d.metadata?.name === "telegram-bot");
+    assert.ok(k8sTg, "control-plane.yaml missing Deployment telegram-bot");
+    assert.equal(k8sTg.spec?.strategy?.type, "Recreate");
+
+    // 2. Terraform omniseed-fleet-k8s/main.tf
+    const tfMain = fs.readFileSync(
+      path.join(TF_DIR, "modules", "omniseed-fleet-k8s", "main.tf"),
+      "utf8",
+    );
+    const tfTgBlock = /resource\s+"kubernetes_deployment_v1"\s+"telegram_bot"\s*\{[\s\S]*?\n\}/.exec(tfMain)?.[0] || "";
+    assert.ok(tfTgBlock, "main.tf missing kubernetes_deployment_v1.telegram_bot");
+    assert.match(
+      tfTgBlock,
+      /strategy\s*\{\s*type\s*=\s*"Recreate"\s*\}/,
+      "Terraform telegram_bot deployment must use Recreate strategy",
+    );
+
+    // 3. Pulumi deploy/pulumi/src/k8s.ts
+    const { buildK8sFleetResources } = await import(path.join(PULUMI_DIR, "src", "index.ts"));
+    const resources = buildK8sFleetResources("telegram-recreate-check", {
+      cloud: "kubernetes",
+      publicHost: "app.example.com",
+    });
+    const pulumiTg = resources.find(
+      (r) => r.provider === "kubernetes" && r.kind === "Deployment" && r.properties?.metadata?.name === "telegram-bot",
+    );
+    assert.ok(pulumiTg, "Pulumi missing Deployment telegram-bot");
+    assert.equal(pulumiTg.properties.spec.strategy.type, "Recreate");
+  });
 });

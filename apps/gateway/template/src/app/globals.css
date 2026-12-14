@@ -330,7 +330,7 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 11px 12px 18px;
+  padding: 6px 6px 12px 12px;
   font-size: 12px;
 }
 .sidebar-settings a {
@@ -340,7 +340,19 @@ textarea {
 }
 .sidebar-settings button {
   color: #8ea491;
-  display: flex;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+.sidebar-settings button:hover,
+.sidebar-settings button:focus-visible {
+  color: #e3eddd;
+  background: #243b2e;
 }
 .profile {
   border-top: 1px solid #354a3c;
@@ -1458,6 +1470,7 @@ tbody tr:last-child td {
   align-items: center;
   gap: 8px;
   min-width: 0;
+  min-height: 36px;
   color: var(--foreground);
   font-size: 16px;
   font-weight: 600;
@@ -1920,6 +1933,12 @@ tbody tr:last-child td {
 @media (hover: none), (max-width: 768px) {
   .chat-rename-button {
     opacity: 0.78;
+  }
+}
+@media (max-width: 700px) {
+  .chat-rename-button {
+    min-width: 36px;
+    min-height: 36px;
   }
 }
 .chat-title-editor {

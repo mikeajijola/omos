@@ -11,6 +11,7 @@ import { EventEmitter } from "node:events";
 import { build as esbuild } from "esbuild";
 
 import {
+  classifyNativeEventCacheAction,
   createApplication,
   canActorEditOrganisationTimezone,
   isValidIanaTimezone,
@@ -4662,4 +4663,354 @@ test("R9-5: Mobile wide markdown table scroll CSS, Fleet Admin branding >=36px t
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("R10-1: classifyNativeEventCacheAction uses an explicit state-mutation allowlist and native streaming/notice events never hard-wipe warm workCache or contractsCache", async () => {
+  // 1. Unit assertions for classifyNativeEventCacheAction
+  for (const evType of [
+    "notice",
+    "assistant_started",
+    "tool_progress",
+    "text_delta",
+    "thinking_delta",
+    "reasoning_delta",
+    "tool_start",
+    "result",
+    "heartbeat",
+    "status",
+    "validate_ui",
+    "unknown_custom_event",
+    "",
+    null,
+    undefined,
+  ]) {
+    assert.equal(
+      classifyNativeEventCacheAction(evType),
+      "none",
+      `Expected ${String(evType)} to classify as "none"`,
+    );
+  }
+
+  for (const evType of [
+    "turn_start",
+    "session",
+    "tool_end",
+    "input_required",
+    "input_resolved",
+  ]) {
+    assert.equal(
+      classifyNativeEventCacheAction(evType),
+      "mark_work_stale",
+      `Expected ${evType} to classify as "mark_work_stale"`,
+    );
+  }
+
+  assert.equal(classifyNativeEventCacheAction("turn_end"), "turn_end");
+
+  for (const evType of [
+    "contracts_changed",
+    "company_changed",
+    "definition_changed",
+    "capability_changed",
+    "approval_changed",
+    "proposal_changed",
+  ]) {
+    assert.equal(
+      classifyNativeEventCacheAction(evType),
+      "invalidate_contracts",
+      `Expected ${evType} to classify as "invalidate_contracts"`,
+    );
+  }
+
+  // 2. Live integration test: emit notice + assistant_started + tool_progress + text_delta + turn_end
+  // directly on native client during a turn and verify 0ms post-turn /api/work and /api/contracts
+  // both return warm SWR hits immediately without blocking on slow compute gates.
+  const tmpDir = makeTempDir("omos-r10-native-allowlist-");
+  const instancesDir = path.join(tmpDir, ".fx", "instances");
+  await fsp.mkdir(instancesDir, { recursive: true });
+  const personalFossilPath = path.join(instancesDir, "personal.fossil");
+  await fsp.writeFile(personalFossilPath, "v1-fossil-bytes");
+
+  let workVersion = 1;
+  let contractsVersion = 1;
+  let workGate = null;
+  let contractsGate = null;
+  let workComputeCalls = 0;
+  let contractsComputeCalls = 0;
+  let nativeRef = null;
+
+  class AllowlistNativeClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "snapshot" && params?.action === "fossil.status") {
+        workComputeCalls += 1;
+        if (workGate) await workGate;
+        return {
+          tasks: [
+            {
+              id: `r10-task-v${workVersion}`,
+              state: "accepted",
+              created_at_ms: 1700000000000 + workVersion * 1000,
+              session: "sess-r10",
+              definition: {
+                objective: `Work snapshot v${workVersion}`,
+                version: 1,
+                obligations: [],
+              },
+            },
+          ],
+          files: [],
+        };
+      }
+      return super.request(method, params);
+    }
+  }
+
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+      OMOS_CACHE_PREWARM: "0",
+      OMOS_POST_TURN_WORK_REFRESH_MS: "50",
+    },
+    token: "r10-swr-token",
+    createClient: () => {
+      nativeRef = new AllowlistNativeClient();
+      return nativeRef;
+    },
+    buildContractsPayload: async () => {
+      contractsComputeCalls += 1;
+      if (contractsGate) await contractsGate;
+      return {
+        version: contractsVersion,
+        companyContracts: [{ id: `r10-contract-v${contractsVersion}` }],
+        personalContracts: [],
+        drafts: [],
+      };
+    },
+  });
+
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(
+      html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1],
+    ).csrf;
+    const clientId = randomUUID();
+    const bridgeCall = async (method, targetUrl, bodyObj = null) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: `http://127.0.0.1:${port}`,
+          "x-omos-client": clientId,
+          "x-omos-csrf": csrf,
+        },
+        body: JSON.stringify({
+          method,
+          url: targetUrl,
+          ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
+        }),
+      });
+      return { status: res.status, json: await res.json() };
+    };
+
+    // Warm both caches first.
+    const w1 = await bridgeCall("GET", "/api/work");
+    assert.equal(w1.status, 200);
+    assert.equal(w1.json.nodes[0].id, "r10-task-v1");
+    const c1 = await bridgeCall("GET", "/api/contracts");
+    assert.equal(c1.status, 200);
+    assert.equal(c1.json.version, 1);
+    const workCallsAfterWarm = workComputeCalls;
+    const contractsCallsAfterWarm = contractsComputeCalls;
+
+    // Hold both compute gates open so any synchronous hard-wipe rebuild would block forever.
+    let releaseWorkGate;
+    workGate = new Promise((resolve) => {
+      releaseWorkGate = resolve;
+    });
+    let releaseContractsGate;
+    contractsGate = new Promise((resolve) => {
+      releaseContractsGate = resolve;
+    });
+    workVersion = 2;
+    contractsVersion = 2;
+
+    // Emit realistic live native turn event stream directly on native client.
+    for (const ev of [
+      { turn: "t-r10", data: { type: "turn_start" } },
+      { turn: "t-r10", data: { type: "notice", message: "Starting turn" } },
+      { turn: "t-r10", data: { type: "assistant_started" } },
+      { turn: "t-r10", data: { type: "reasoning_delta", text: "thinking..." } },
+      { turn: "t-r10", data: { type: "tool_start", name: "read_file" } },
+      { turn: "t-r10", data: { type: "tool_progress", progress: 50 } },
+      { turn: "t-r10", data: { type: "status", state: "running" } },
+      { turn: "t-r10", data: { type: "tool_end", name: "read_file" } },
+      { turn: "t-r10", data: { type: "text_delta", text: "Hello" } },
+      { turn: "t-r10", data: { type: "turn_end", exit_code: 0 } },
+    ]) {
+      nativeRef.emit("event", ev);
+    }
+
+    // Immediate (0ms) post-turn reads MUST hit warm SWR in <100ms without awaiting slow gates.
+    const tWork = Date.now();
+    const wSwr = await bridgeCall("GET", "/api/work");
+    const workMs = Date.now() - tWork;
+    assert.equal(wSwr.status, 200);
+    assert.equal(wSwr.json.nodes[0].id, "r10-task-v1");
+    assert.ok(
+      workMs < 100,
+      `0ms post-turn /api/work must return warm SWR hit immediately, took ${workMs}ms`,
+    );
+
+    const tContracts = Date.now();
+    const cSwr = await bridgeCall("GET", "/api/contracts");
+    const contractsMs = Date.now() - tContracts;
+    assert.equal(cSwr.status, 200);
+    assert.equal(cSwr.json.version, 1);
+    assert.ok(
+      contractsMs < 100,
+      `0ms post-turn /api/contracts must return warm SWR hit immediately, took ${contractsMs}ms`,
+    );
+    assert.equal(
+      contractsComputeCalls,
+      contractsCallsAfterWarm,
+      "Informational/turn events must not hard-wipe or synchronously recompute contractsCache",
+    );
+
+    // Release gates and let debounced post-turn refresh complete.
+    releaseWorkGate();
+    releaseContractsGate();
+    workGate = null;
+    contractsGate = null;
+    await app.workCache.waitForInFlight();
+    await app.contractsCache.waitForInFlight();
+    await new Promise((r) => setTimeout(r, 80));
+    await app.workCache.waitForInFlight();
+    await app.contractsCache.waitForInFlight();
+    assert.ok(workComputeCalls > workCallsAfterWarm);
+
+    // Genuine native contracts_changed mutation MUST invalidate contractsCache while keeping workCache warm.
+    contractsVersion = 3;
+    nativeRef.emit("event", { turn: "t-r10", data: { type: "contracts_changed" } });
+    // Verify workCache still retains its warm scope entry after contracts_changed.
+    const warmWorkScopes = [...app.workCache.scopes.values()].filter(
+      (bucket) => Boolean(bucket?.entry),
+    );
+    assert.ok(
+      warmWorkScopes.length > 0,
+      "contracts_changed must not wipe warm workCache entries",
+    );
+    const cAfterMut = await bridgeCall("GET", "/api/contracts");
+    assert.equal(cAfterMut.status, 200);
+    assert.equal(cAfterMut.json.version, 3);
+    const workCallsBeforeWorkRead = workComputeCalls;
+    const wAfterContractsMut = await bridgeCall("GET", "/api/work");
+    assert.equal(wAfterContractsMut.status, 200);
+    assert.equal(
+      workComputeCalls,
+      workCallsBeforeWorkRead,
+      "GET /api/work after contracts_changed must hit warm workCache with 0 extra computes",
+    );
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R10-2, R10-3, R10-4: telegram-bot Recreate rollout across IaC, Employee >=32px/36px controls, and Desktop Fleet Admin 32px branding swatches", () => {
+  const globalsCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/app/globals.css"),
+    "utf8",
+  );
+  const nativeCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/native/native.css"),
+    "utf8",
+  );
+  const adminCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/admin/admin.css"),
+    "utf8",
+  );
+
+  // R10-3: Mobile .chat-rename-button >=36px inside @media (max-width: 700px)
+  assert.match(
+    globalsCss,
+    /@media\s*\(max-width:\s*700px\)\s*\{[^}]*\.chat-rename-button\s*\{[^}]*min-width:\s*36px[^}]*min-height:\s*36px/s,
+    "Expected mobile .chat-rename-button >=36px inside @media (max-width: 700px)",
+  );
+  // R10-3: Mobile .mobile-topbar-brand >=36px height
+  assert.match(
+    globalsCss,
+    /\.mobile-topbar-brand\s*\{[^}]*min-height:\s*36px/s,
+    "Expected .mobile-topbar-brand min-height: 36px",
+  );
+  // R10-3: Desktop sidebar theme toggle button >=32px
+  assert.match(
+    globalsCss,
+    /\.sidebar-settings button\s*\{[^}]*min-width:\s*32px[^}]*min-height:\s*32px/s,
+    "Expected desktop .sidebar-settings button >=32px",
+  );
+
+  // R10-4: Desktop Fleet Admin Branding swatches 32x32px (while keeping mobile 36x36px)
+  for (const [label, css] of [
+    ["native.css", nativeCss],
+    ["admin.css", adminCss],
+  ]) {
+    assert.match(
+      css,
+      /\.branding-swatch\s*\{[^}]*min-width:\s*32px[^}]*min-height:\s*32px[^}]*width:\s*32px[^}]*height:\s*32px/s,
+      `Expected Desktop .branding-swatch 32x32px in ${label}`,
+    );
+    assert.match(
+      css,
+      /@media\s*\(max-width:\s*700px\)[\s\S]*?\.branding-swatch\s*\{[^}]*min-width:\s*36px[^}]*min-height:\s*36px/s,
+      `Expected Mobile .branding-swatch 36x36px preserved in ${label}`,
+    );
+  }
+
+  // R10-2: telegram-bot Recreate strategy across Terraform, K8s base, and Pulumi
+  const repoRoot = path.resolve(GATEWAY_ROOT, "../..");
+  const tfMain = fs.readFileSync(
+    path.join(repoRoot, "deploy/terraform/modules/omniseed-fleet-k8s/main.tf"),
+    "utf8",
+  );
+  const tfTgBlock =
+    /resource\s+"kubernetes_deployment_v1"\s+"telegram_bot"\s*\{[\s\S]*?\n\}/.exec(
+      tfMain,
+    )?.[0] || "";
+  assert.match(
+    tfTgBlock,
+    /strategy\s*\{\s*type\s*=\s*"Recreate"\s*\}/,
+    "Terraform telegram_bot must use strategy Recreate",
+  );
+
+  const k8sControlPlane = fs.readFileSync(
+    path.join(repoRoot, "deploy/k8s/base/control-plane.yaml"),
+    "utf8",
+  );
+  assert.match(
+    k8sControlPlane,
+    /kind:\s*Deployment\s*\nmetadata:\s*\n\s*name:\s*telegram-bot[\s\S]*?strategy:\s*\n\s*type:\s*Recreate/,
+    "K8s base control-plane.yaml telegram-bot must use strategy Recreate",
+  );
+
+  const pulumiK8s = fs.readFileSync(
+    path.join(repoRoot, "deploy/pulumi/src/k8s.ts"),
+    "utf8",
+  );
+  assert.match(
+    pulumiK8s,
+    /"deploy-telegram-bot"[\s\S]*?strategy:\s*\{\s*type:\s*"Recreate"\s*\}/,
+    "Pulumi deploy-telegram-bot must use strategy Recreate",
+  );
 });

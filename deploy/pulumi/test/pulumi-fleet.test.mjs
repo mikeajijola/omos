@@ -889,6 +889,14 @@ describe("@omniseed/pulumi OmniSeedFleet SDK", () => {
       const caddyDeploy = findK8s(fleet.resources, "Deployment", "caddy");
       assert.ok(caddyDeploy, `Missing caddy Deployment for ${cloud}`);
       assert.equal(caddyDeploy.properties.spec.strategy.type, "Recreate");
+
+      const telegramDeploy = findK8s(fleet.resources, "Deployment", "telegram-bot");
+      assert.ok(telegramDeploy, `Missing telegram-bot Deployment for ${cloud}`);
+      assert.equal(
+        telegramDeploy.properties.spec.strategy.type,
+        "Recreate",
+        `telegram-bot must use Recreate rollout strategy to avoid getUpdates dual-poller conflicts (${cloud})`,
+      );
       assert.ok(
         (caddyDeploy.properties.spec.template.spec.containers[0].volumeMounts || []).some(
           (m) => m.name === "caddy-data" && m.mountPath === "/data",
