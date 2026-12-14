@@ -5,6 +5,8 @@ export const DEFAULT_FINGERPRINT_CACHE_TTL_MS = 5 * 60 * 1000;
 export const DEFAULT_FINGERPRINT_MAX_STALE_AGE_MS = 60 * 1000;
 export const DEFAULT_STARTUP_PREWARM_DELAY_MS = 1500;
 export const DEFAULT_STARTUP_PREWARM_MAX_ACTORS = 32;
+export const DEFAULT_STARTUP_PREWARM_CONCURRENCY = 2;
+export const DEFAULT_POST_TURN_REFRESH_DELAY_MS = 250;
 
 function statSignature(filePath) {
   if (typeof filePath !== "string" || !filePath.trim()) return "0:0:0";
@@ -129,6 +131,73 @@ export function createFingerprintReadCache({
         }
       }
     },
+    markStalePrefix(prefix = null) {
+      for (const [key, bucket] of this.scopes.entries()) {
+        if (!prefix || key === prefix || key.startsWith(prefix)) {
+          if (bucket.entry) {
+            bucket.entry.forceRevalidate = true;
+          }
+        }
+      }
+    },
+    async revalidate({
+      scopeKey,
+      fingerprint,
+      cacheable = true,
+      compute,
+    }) {
+      if (!cacheable || this.ttlMs <= 0) {
+        return compute({ fingerprintChanged: true });
+      }
+      const bucket = this.getScope(scopeKey);
+      const currentTime = clock();
+      if (
+        bucket.entry &&
+        !bucket.entry.forceRevalidate &&
+        bucket.entry.fingerprint === fingerprint &&
+        bucket.entry.expiresAt > currentTime
+      ) {
+        return bucket.entry.value;
+      }
+      if (bucket.inFlight && bucket.inFlight.fingerprint === fingerprint) {
+        return bucket.inFlight.promise;
+      }
+      const version = bucket.version;
+      const run = Promise.resolve().then(() =>
+        compute({ fingerprintChanged: true }),
+      );
+      let inFlightRecord = null;
+      const tracked = run
+        .then((value) => {
+          const doneAt = clock();
+          if (cacheable && this.ttlMs > 0 && bucket.version === version) {
+            bucket.entry = {
+              value,
+              fingerprint,
+              createdAt: doneAt,
+              lastVerifiedAt: doneAt,
+              expiresAt: doneAt + this.ttlMs,
+              forceRevalidate: false,
+            };
+          }
+          return value;
+        })
+        .finally(() => {
+          if (inFlightRecord && bucket.inFlight === inFlightRecord) {
+            bucket.inFlight = null;
+          }
+        });
+      tracked.catch((err) => {
+        if (typeof onBackgroundError === "function") {
+          try {
+            onBackgroundError(err, { scopeKey, fingerprint });
+          } catch {}
+        }
+      });
+      inFlightRecord = { fingerprint, promise: tracked };
+      bucket.inFlight = inFlightRecord;
+      return tracked;
+    },
     async waitForInFlight(scopeKey = null) {
       if (scopeKey !== null && scopeKey !== undefined) {
         const bucket = this.scopes.get(scopeKey);
@@ -162,6 +231,7 @@ export function createFingerprintReadCache({
       if (
         canUseCache &&
         bucket.entry &&
+        !bucket.entry.forceRevalidate &&
         bucket.entry.fingerprint === fingerprint &&
         bucket.entry.expiresAt > currentTime
       ) {
@@ -177,7 +247,9 @@ export function createFingerprintReadCache({
       }
 
       const fingerprintChanged = Boolean(
-        bucket.entry && bucket.entry.fingerprint !== fingerprint,
+        bucket.entry &&
+          (bucket.entry.fingerprint !== fingerprint ||
+            bucket.entry.forceRevalidate),
       );
 
       const staleEligible =
@@ -307,15 +379,16 @@ export function createFingerprintReadCache({
 }
 
 /**
- * Schedule a non-blocking, bounded, error-isolated sequential cache pre-warm
- * shortly after gateway boot so startup readiness probes are never delayed and
- * the very first user click on /work or /contracts hits warm memory.
+ * Schedule a non-blocking, bounded, error-isolated cache pre-warm shortly after
+ * gateway boot so startup readiness probes are never delayed and the very first
+ * user click on /work or /contracts hits warm memory.
  */
 export function scheduleStartupCachePrewarm({
   listTargets,
   warmTarget,
   delayMs = DEFAULT_STARTUP_PREWARM_DELAY_MS,
   maxTargets = DEFAULT_STARTUP_PREWARM_MAX_ACTORS,
+  concurrency = 1,
   isClosed = () => false,
   onError = null,
 } = {}) {
@@ -327,12 +400,20 @@ export function scheduleStartupCachePrewarm({
     Number.isFinite(Number(maxTargets)) && Number(maxTargets) > 0
       ? Math.floor(Number(maxTargets))
       : DEFAULT_STARTUP_PREWARM_MAX_ACTORS;
+  const normalizedConcurrency =
+    Number.isFinite(Number(concurrency)) && Number(concurrency) >= 1
+      ? Math.floor(Number(concurrency))
+      : 1;
 
   let cancelled = false;
   let timer = null;
   let activeRun = null;
 
   const runNow = async () => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
     if (cancelled || isClosed()) {
       return { warmed: 0, failed: 0, skipped: true };
     }
@@ -350,17 +431,28 @@ export function scheduleStartupCachePrewarm({
       }
       let warmed = 0;
       let failed = 0;
-      for (const target of targets) {
-        if (cancelled || isClosed()) break;
-        try {
-          await warmTarget(target);
-          warmed += 1;
-        } catch (err) {
-          failed += 1;
+      let nextIndex = 0;
+      const workerCount = Math.min(normalizedConcurrency, targets.length);
+      const runWorker = async () => {
+        while (nextIndex < targets.length) {
+          if (cancelled || isClosed()) break;
+          const target = targets[nextIndex];
+          nextIndex += 1;
           try {
-            onError?.(err, target);
-          } catch {}
+            await warmTarget(target);
+            warmed += 1;
+          } catch (err) {
+            failed += 1;
+            try {
+              onError?.(err, target);
+            } catch {}
+          }
         }
+      };
+      if (workerCount > 0) {
+        await Promise.all(
+          Array.from({ length: workerCount }, () => runWorker()),
+        );
       }
       return { warmed, failed, skipped: false };
     })();

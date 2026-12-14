@@ -802,6 +802,44 @@ async function uploadGatewayBrandingLogo({ dataBase64, mimeType, actorId, channe
 // Both services live strictly on the internal sandbox network with Bearer auth.
 // Zero secrets ever enter Telegram chat or the LLM context.
 
+function resolveMenuButtonPublicUrl(env = process.env) {
+  const raw =
+    typeof env?.OMOS_PUBLIC_URL === "string" ? env.OMOS_PUBLIC_URL.trim() : "";
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "https:" || !parsed.hostname) return "";
+    return parsed.toString().replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+function buildChatMenuButtonPayload({ env = process.env, branding = null } = {}) {
+  const mode = String(env?.TELEGRAM_MENU_BUTTON_MODE || "")
+    .trim()
+    .toLowerCase();
+  if (mode === "commands") return null;
+  const publicUrl = resolveMenuButtonPublicUrl(env);
+  if (!publicUrl) return null;
+  const rawShortName =
+    typeof branding?.shortName === "string" ? branding.shortName.trim() : "";
+  const rawCompanyName =
+    typeof branding?.companyName === "string" ? branding.companyName.trim() : "";
+  const candidateBrand =
+    rawShortName ||
+    (rawCompanyName && rawCompanyName !== "OmniSeed" ? rawCompanyName : "");
+  const text =
+    candidateBrand && candidateBrand.length <= 20 ? candidateBrand : "Open App";
+  return {
+    menu_button: {
+      type: "web_app",
+      text,
+      web_app: { url: publicUrl },
+    },
+  };
+}
+
 function getPublicOrigin() {
   const host = (process.env.PUBLIC_HOST || "").trim();
   if (host) {
@@ -11692,6 +11730,17 @@ async function startPolling() {
   await tgCall("setMyCommands", {
     commands: buildBotCommandsList(startupBranding),
   }).catch(() => {});
+  const menuButtonPayload = buildChatMenuButtonPayload({
+    env: process.env,
+    branding: startupBranding,
+  });
+  if (menuButtonPayload) {
+    await tgCall("setChatMenuButton", menuButtonPayload).catch((err) => {
+      console.warn(
+        `[telegram-bot] setChatMenuButton skipped: ${err?.message || err}`,
+      );
+    });
+  }
 
   console.log(`Telegram bot @${me.username} started (gateway mode)...`);
   let offset = 0;
@@ -11895,5 +11944,7 @@ if (require.main === module) {
     POLLING_BACKOFF_SCHEDULE_MS,
     computePollingBackoffMs,
     isTransientPollingError,
+    resolveMenuButtonPublicUrl,
+    buildChatMenuButtonPayload,
   };
 }

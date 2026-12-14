@@ -22,6 +22,7 @@ const Allocator = std.mem.Allocator;
 pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
     const context: *anyopaque = @ptrCast(@constCast(definition));
     return .{
+        .fallback_model_capabilities_fn = model_capabilities.configuredFallbackCapabilities,
         .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = project_replay },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
@@ -228,7 +229,7 @@ fn consumeWithOptions(alloc: Allocator, reader: *std.Io.Reader, request: streams
 
 /// The returned entry borrows its strings; fetch_catalog replaces them with owned copies.
 fn metadata_entry(metadata: *const definitions.ModelMetadata) catalog.ModelCatalogEntry {
-    const vision = metadata.supports_vision orelse false;
+    const vision = metadata.supports_vision orelse model_capabilities.supportsNativeImageInput(metadata.id);
     return .{
         .id = @constCast(metadata.id),
         .model_type = @constCast("language"),
@@ -245,7 +246,7 @@ fn metadata_entry(metadata: *const definitions.ModelMetadata) catalog.ModelCatal
 }
 
 fn lookup_capabilities(raw: ?*anyopaque, model: []const u8) model_capabilities.Capabilities {
-    const metadata = definition_at(raw).model(model) orelse return .{};
+    const metadata = definition_at(raw).model(model) orelse return model_capabilities.configuredFallbackCapabilities(model);
     return model_capabilities.mergeCapabilities(.{}, model_catalog_metadata.fromCatalogEntry(metadata_entry(metadata)));
 }
 
@@ -484,4 +485,103 @@ test "configured reasoning catalog and permission reviewer preserve independent 
     const default_body = try build_review(&state, alloc, "model", "", &instructions, &messages, "target", deadline, &cancel);
     defer alloc.free(default_body);
     try std.testing.expect(std.mem.find(u8, default_body, "reasoning_effort") == null);
+}
+
+test "configured gemini provider resolves native image capability for omitted multimodal models and serializes PNG payloads" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"gemini":{"protocol":"openai-chat-completions","base_url":"https://generativelanguage.googleapis.com/v1beta/openai","auth":{"type":"none"},"tool_choice_mode":"send","model_metadata":{"gemini-2.5-flash":{"supports_tool_use":true,"supports_vision":true},"gemini-2.0-flash":{"context_window":1048576},"gemini-2.5-pro-disabled":{"supports_vision":false}}}}
+    );
+    defer registry.deinit(alloc);
+    const definition = registry.get("gemini").?;
+    const prov_bundle = bundle(definition);
+    const cat = prov_bundle.model_catalog.?;
+
+    // Omitted multimodal model (`gemini-2.5-pro`, bare and provider-prefixed)
+    // resolves native image support through both fallback and resolver paths.
+    var resolver: gateway_provider.CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    for ([_][]const u8{
+        "gemini-2.5-pro",
+        "google/gemini-2.5-pro",
+        "vertex/gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.0-flash",
+        "gpt-4o",
+        "claude-3-5-sonnet",
+    }) |model_id| {
+        const resolved = try resolver.resolve(
+            alloc,
+            cat,
+            .{ .endpoint = "unused" },
+            model_id,
+            prov_bundle.fallbackModelCapabilities(model_id),
+        );
+        try std.testing.expect(resolved.supports_vision);
+        try std.testing.expect(resolved.supports_file_input);
+        try std.testing.expectEqual(model_capabilities.ImageInputSupport.native, resolved.image_input_support);
+        try std.testing.expectEqual(model_capabilities.ImageInputSupport.native, cat.lookupCapabilities(model_id).?.image_input_support);
+    }
+
+    // Explicit `supports_vision: false` still blocks native images, and unknown
+    // text-only models stay `.unknown`.
+    const disabled = try resolver.resolve(
+        alloc,
+        cat,
+        .{ .endpoint = "unused" },
+        "gemini-2.5-pro-disabled",
+        prov_bundle.fallbackModelCapabilities("gemini-2.5-pro-disabled"),
+    );
+    try std.testing.expectEqual(model_capabilities.ImageInputSupport.non_native, disabled.image_input_support);
+    const text_only = try resolver.resolve(
+        alloc,
+        cat,
+        .{ .endpoint = "unused" },
+        "deepseek-chat",
+        prov_bundle.fallbackModelCapabilities("deepseek-chat"),
+    );
+    try std.testing.expectEqual(model_capabilities.ImageInputSupport.unknown, text_only.image_input_support);
+
+    // End-to-end PNG attachment serialization over OpenAI-compatible chat completions.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aU9sAAAAASUVORK5CYII=";
+    const png = try alloc.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(png_b64));
+    defer alloc.free(png);
+    try std.base64.standard.Decoder.decode(png, png_b64);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dot.png", .data = png });
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const abs = try io.dirRealpathAlloc(arena, tmp.dir, "dot.png");
+    const snapshot_dir = std.Io.Dir.path.dirname(abs).?;
+    var attachment: types.ImageAttachment = .{
+        .id = 1,
+        .path = try arena.dupe(u8, abs),
+        .media_type = try arena.dupe(u8, "image/png"),
+    };
+    const image_attachments = @import("../core/images/image_attachments.zig");
+    try image_attachments.captureImageSnapshot(arena, &attachment, snapshot_dir);
+
+    const payload = try build_for(definition, alloc, .{
+        .model = "gemini-2.5-pro",
+        .instructions = &.{.{ .role = .system, .content = "Describe attached images concisely." }},
+        .messages = &.{.{ .role = .user, .content = "Describe this PNG.", .images = &.{attachment} }},
+        .tool_choice = .auto,
+        .provider_options = .{},
+    });
+    defer alloc.free(payload);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, payload, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("gemini-2.5-pro", parsed.value.object.get("model").?.string);
+    const wire_messages = parsed.value.object.get("messages").?.array.items;
+    const user_parts = wire_messages[wire_messages.len - 1].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), user_parts.len);
+    try std.testing.expectEqualStrings("text", user_parts[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("image_url", user_parts[1].object.get("type").?.string);
+    const data_url = user_parts[1].object.get("image_url").?.object.get("url").?.string;
+    try std.testing.expect(std.mem.startsWith(u8, data_url, "data:image/png;base64,"));
+    try std.testing.expect(data_url.len > "data:image/png;base64,".len + 20);
 }

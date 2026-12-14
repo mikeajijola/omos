@@ -46,6 +46,8 @@ import {
 import {
   DEFAULT_FINGERPRINT_CACHE_TTL_MS,
   DEFAULT_FINGERPRINT_MAX_STALE_AGE_MS,
+  DEFAULT_POST_TURN_REFRESH_DELAY_MS,
+  DEFAULT_STARTUP_PREWARM_CONCURRENCY,
   DEFAULT_STARTUP_PREWARM_DELAY_MS,
   DEFAULT_STARTUP_PREWARM_MAX_ACTORS,
   createFingerprintReadCache,
@@ -1274,8 +1276,28 @@ export async function createApplication({
       return promise;
     },
   };
+  const postTurnWorkRefreshTimers = new Map();
+  const cancelPostTurnWorkRefresh = (actorId = null) => {
+    if (actorId) {
+      const key =
+        typeof actorId === "string" && actorId.trim() && actorId.trim() !== "local-owner"
+          ? actorId.trim()
+          : "__owner__";
+      const timer = postTurnWorkRefreshTimers.get(key);
+      if (timer) {
+        clearTimeout(timer);
+        postTurnWorkRefreshTimers.delete(key);
+      }
+      return;
+    }
+    for (const timer of postTurnWorkRefreshTimers.values()) {
+      clearTimeout(timer);
+    }
+    postTurnWorkRefreshTimers.clear();
+  };
   const invalidateReadCaches = (options = null) => {
     if (!options) {
+      cancelPostTurnWorkRefresh();
       workCache.invalidate();
       contractsCache.invalidate();
       invalidateCompanyContractsCache();
@@ -1293,6 +1315,7 @@ export async function createApplication({
       actorId = null,
     } = options;
     if (invalidateWork) {
+      cancelPostTurnWorkRefresh(actorId);
       if (actorId && typeof workCache.invalidatePrefix === "function") {
         workCache.invalidatePrefix(`${actorId}::`);
       } else {
@@ -1335,6 +1358,79 @@ export async function createApplication({
       ...plan,
       actorId: plan.actorId || fallbackActorId || null,
     });
+  };
+  let appClosing = false;
+  const parsedPostTurnRefreshMs = Number(env.OMOS_POST_TURN_WORK_REFRESH_MS);
+  const postTurnWorkRefreshDelayMs =
+    env.OMOS_POST_TURN_WORK_REFRESH_MS !== undefined &&
+    env.OMOS_POST_TURN_WORK_REFRESH_MS !== "" &&
+    Number.isFinite(parsedPostTurnRefreshMs) &&
+    parsedPostTurnRefreshMs >= 0
+      ? parsedPostTurnRefreshMs
+      : DEFAULT_POST_TURN_REFRESH_DELAY_MS;
+  const buildActorRequestContext = (actorId = null) => {
+    const cleanActorId =
+      typeof actorId === "string" &&
+      actorId.trim() &&
+      actorId.trim() !== "local-owner" &&
+      TRUSTED_ACTOR_ID_RE.test(actorId.trim())
+        ? actorId.trim()
+        : null;
+    if (!cleanActorId) {
+      return {
+        actorId: null,
+        name: "Workspace owner",
+        role: "owner",
+        isScopedEmployee: false,
+      };
+    }
+    const actorRecord =
+      gateway?.actors?.getActor?.(cleanActorId) ||
+      gateway?.actors
+        ?.listActors?.()
+        ?.find((item) => item?.actorId === cleanActorId) ||
+      null;
+    const roleRaw = actorRecord?.fleetRole || actorRecord?.role;
+    return {
+      actorId: cleanActorId,
+      name:
+        typeof actorRecord?.name === "string" && actorRecord.name.trim()
+          ? actorRecord.name.trim().slice(0, 128)
+          : cleanActorId,
+      role:
+        typeof roleRaw === "string" && roleRaw.trim()
+          ? roleRaw.trim().slice(0, 64)
+          : "member",
+      isScopedEmployee: true,
+    };
+  };
+  const schedulePostTurnWorkRefresh = (actorId = null) => {
+    if (appClosing || native.offline) return;
+    const requestActor = buildActorRequestContext(actorId);
+    const scopeKey = requestActor.isScopedEmployee
+      ? requestActor.actorId
+      : "__owner__";
+    const existingTimer = postTurnWorkRefreshTimers.get(scopeKey);
+    if (existingTimer) clearTimeout(existingTimer);
+    const timer = setTimeout(() => {
+      postTurnWorkRefreshTimers.delete(scopeKey);
+      if (appClosing || native.offline) return;
+      void resolveWorkEntry({
+        url: new URL("/api/work", "http://workspace.invalid"),
+        requestActor,
+        native,
+        nativeSnapshotCache,
+        sessions,
+        background,
+        gateway,
+        workCache,
+        env,
+        prewarm: true,
+        backgroundRevalidate: true,
+      }).catch(() => {});
+    }, postTurnWorkRefreshDelayMs);
+    timer.unref?.();
+    postTurnWorkRefreshTimers.set(scopeKey, timer);
   };
   const parsedBootstrapCacheMs = Number(env.OMOS_BOOTSTRAP_CACHE_MS);
   const bootstrapCacheTtlMs =
@@ -1517,9 +1613,23 @@ export async function createApplication({
     startupError = e.message;
   }
   native.on("event", (event) => {
+    const evType = event?.data?.type;
+    if (
+      evType === "text_delta" ||
+      evType === "thinking_delta" ||
+      evType === "reasoning_delta"
+    ) {
+      return;
+    }
+    if (evType === "turn_end") {
+      // Handled per-actor in sessions.on("update") via SWR mark-stale +
+      // debounced background /api/work refresh so warm caches stay fast.
+      bootstrapMetaCache.invalidate();
+      return;
+    }
     invalidateReadCaches();
     bootstrapMetaCache.invalidate();
-    if (event.data.type !== "validate_ui") return;
+    if (evType !== "validate_ui") return;
     void (async () => {
       let receipt;
       try {
@@ -1812,17 +1922,44 @@ export async function createApplication({
             client,
           );
       }
-    if (
+    const turnActorId =
+      typeof turn?.actorId === "string" &&
+      turn.actorId.trim() &&
+      turn.actorId.trim() !== "local-owner"
+        ? turn.actorId.trim()
+        : null;
+    if (event.data.type === "turn_end") {
+      const scopePrefix = turnActorId ? `${turnActorId}::` : "__owner__::";
+      workCache.markStalePrefix?.(scopePrefix);
+      invalidateReadCaches({
+        invalidateWork: false,
+        invalidateContracts: false,
+        invalidateCompanyContracts: false,
+        invalidateNativeSnapshot: true,
+        invalidateSessions: true,
+        actorId: turnActorId,
+      });
+      schedulePostTurnWorkRefresh(turnActorId);
+      publish("message", { type: "activity" });
+    } else if (
       [
         "session",
         "turn_start",
-        "turn_end",
         "tool_end",
         "input_required",
         "input_resolved",
       ].includes(event.data.type)
     ) {
-      invalidateReadCaches();
+      const scopePrefix = turnActorId ? `${turnActorId}::` : "__owner__::";
+      workCache.invalidatePrefix?.(scopePrefix);
+      invalidateReadCaches({
+        invalidateWork: false,
+        invalidateContracts: false,
+        invalidateCompanyContracts: false,
+        invalidateNativeSnapshot: true,
+        invalidateSessions: true,
+        actorId: turnActorId,
+      });
       publish("message", { type: "activity" });
     }
     if (event.data.type === "tool_end") {
@@ -2734,28 +2871,39 @@ export async function createApplication({
     parsedPrewarmDelayMs >= 0
       ? parsedPrewarmDelayMs
       : DEFAULT_STARTUP_PREWARM_DELAY_MS;
+  const parsedPrewarmConcurrency = Number(env?.OMOS_CACHE_PREWARM_CONCURRENCY);
+  const prewarmConcurrency =
+    env?.OMOS_CACHE_PREWARM_CONCURRENCY !== undefined &&
+    env?.OMOS_CACHE_PREWARM_CONCURRENCY !== "" &&
+    Number.isFinite(parsedPrewarmConcurrency) &&
+    parsedPrewarmConcurrency >= 1
+      ? Math.floor(parsedPrewarmConcurrency)
+      : DEFAULT_STARTUP_PREWARM_CONCURRENCY;
   const prewarmEnabled =
     String(env?.OMOS_CACHE_PREWARM ?? "1").trim() !== "0";
   const startupPrewarmer = prewarmEnabled
     ? scheduleStartupCachePrewarm({
         delayMs: prewarmDelayMs,
         maxTargets: DEFAULT_STARTUP_PREWARM_MAX_ACTORS,
+        concurrency: prewarmConcurrency,
         isClosed: () => backgroundClosed || Boolean(native.offline),
         listTargets: () => {
           const targets = [];
           const seen = new Set();
+          const revoked = new Set();
           const actors = gateway?.actors?.listActors?.();
           if (Array.isArray(actors)) {
             for (const actor of actors) {
               if (!actor) continue;
+              const actorId =
+                typeof actor.actorId === "string" ? actor.actorId.trim() : "";
               if (
                 actor.status &&
                 String(actor.status).toLowerCase() !== "active"
               ) {
+                if (actorId) revoked.add(actorId);
                 continue;
               }
-              const actorId =
-                typeof actor.actorId === "string" ? actor.actorId.trim() : "";
               if (
                 !actorId ||
                 actorId === "local-owner" ||
@@ -2780,6 +2928,42 @@ export async function createApplication({
               });
             }
           }
+          // Also include any active provisioned actor homes on disk not yet in registry.
+          try {
+            const actorsRoot = path.join(env?.HOME || os.homedir(), "actors");
+            if (fsSync.existsSync(actorsRoot)) {
+              for (const entry of fsSync.readdirSync(actorsRoot, {
+                withFileTypes: true,
+              })) {
+                if (!entry.isDirectory()) continue;
+                const actorId = entry.name.trim();
+                if (
+                  !actorId ||
+                  actorId === "local-owner" ||
+                  !TRUSTED_ACTOR_ID_RE.test(actorId) ||
+                  seen.has(actorId) ||
+                  revoked.has(actorId)
+                ) {
+                  continue;
+                }
+                const personalFossil = path.join(
+                  actorsRoot,
+                  actorId,
+                  ".fx",
+                  "instances",
+                  "personal.fossil",
+                );
+                if (!fsSync.existsSync(personalFossil)) continue;
+                seen.add(actorId);
+                targets.push({
+                  actorId,
+                  name: actorId,
+                  role: "member",
+                  isScopedEmployee: true,
+                });
+              }
+            }
+          } catch {}
           targets.push({
             actorId: null,
             name: "Workspace owner",
@@ -2790,8 +2974,8 @@ export async function createApplication({
         },
         warmTarget: async (requestActor) => {
           if (backgroundClosed || native.offline) return;
-          try {
-            await resolveWorkEntry({
+          await Promise.allSettled([
+            resolveWorkEntry({
               url: new URL("/api/work", "http://workspace.invalid"),
               requestActor,
               native,
@@ -2802,11 +2986,8 @@ export async function createApplication({
               workCache,
               env,
               prewarm: true,
-            });
-          } catch {}
-          if (backgroundClosed || native.offline) return;
-          try {
-            await resolveContractsEntry({
+            }),
+            resolveContractsEntry({
               url: new URL("/api/contracts", "http://workspace.invalid"),
               requestActor,
               project,
@@ -2816,14 +2997,19 @@ export async function createApplication({
               contractsCache,
               buildContractsPayload,
               env,
-            });
-          } catch {}
+            }),
+          ]);
         },
       })
     : null;
   const close = async () => {
+    appClosing = true;
     backgroundClosed = true;
     startupPrewarmer?.cancel();
+    for (const timer of postTurnWorkRefreshTimers.values()) {
+      clearTimeout(timer);
+    }
+    postTurnWorkRefreshTimers.clear();
     clearTimeout(backgroundTimer);
     sessions.off("update", nudgeBackgroundPoll);
     background.off("update", nudgeBackgroundPoll);
@@ -3750,6 +3936,7 @@ async function resolveWorkEntry({
   workCache = null,
   env = process.env,
   prewarm = false,
+  backgroundRevalidate = false,
 }) {
   const queryOpts = parseWorkQueryOptions(url);
   const isScoped = Boolean(
@@ -4104,10 +4291,25 @@ async function resolveWorkEntry({
     };
   };
 
+  const scopeKey = `${actorScope}::${queryKey}`;
+  if (
+    backgroundRevalidate &&
+    isDefaultSummary &&
+    workCache &&
+    typeof workCache.revalidate === "function"
+  ) {
+    return await workCache.revalidate({
+      scopeKey,
+      fingerprint: workFp,
+      cacheable: true,
+      compute: computeWorkEntry,
+    });
+  }
+
   const { value: entry } =
     workCache && typeof workCache.getOrCompute === "function"
       ? await workCache.getOrCompute({
-          scopeKey: `${actorScope}::${queryKey}`,
+          scopeKey,
           fingerprint: workFp,
           fresh,
           cacheable: isDefaultSummary,

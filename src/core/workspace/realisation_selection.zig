@@ -1020,21 +1020,21 @@ pub fn buildExecutionGuidance(
 pub const readonly_browser_lookup_guidance =
     "- One-shot read-only lookup: `mcp_browseros-neo_run` is already loaded. For this read-only single-page lookup, ignore any general multi-step skill or MCP instruction about `name_session`, `snapshot -> act`, or `evaluateInPage`. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without calling `mcp_browseros-neo_name_session`, `capability_search`, `skill`, or `fossil_workspace`.\n" ++
     "- Copy-paste ONE-SHOT script (reuses any open tab for `url`, otherwise opens ONCE, reads Markdown via `page.read()`, extracts the `# ` main H1 heading skipping cookie banners, and returns cleanly in ONE `run` call):\n" ++
-    "  `const url = 'TARGET_URL'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); const lines = text.split('\\n').map(l => l.trim()); const h1 = lines.find(l => /^#\\s+/.test(l)) || null; const headings = lines.filter(l => /^#{1,3}\\s+/.test(l)).slice(0, 12); return { h1, headings, excerpt: text.slice(0, 4000) };`\n" ++
+    "  `const url = 'TARGET_URL'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); const lines = text.split('\\n').map(l => l.trim()); const h1 = lines.find(l => /^#\\s+/.test(l)) || null; const headings = lines.filter(l => /^#{1,3}\\s+/.test(l)).slice(0, 12); return { url, h1, headings, excerpt: text.slice(0, 4000) };`\n" ++
     "- Hard rules to prevent retries, duplicate tabs, and wasted thinking:\n" ++
-    "  - NEVER access `page.url` or `page.url()` on a page handle (`page` has ONLY methods; reading `page.url` throws an error and leaves an orphaned tab).\n" ++
+    "  - NEVER access `page.url`, `page.url()`, `page.title`, or `page.title()` on a page handle (they do not exist and throw an error after opening a tab, leaving an orphaned tab). A page handle has `page.id` and async methods (`await page.read()`, `await page.info()` returning `{ pageId, url, title }`, `await page.snapshot()`, `await page.goto(url)`). Use `url` or `await page.info()` instead.\n" ++
     "  - NEVER call `page.snapshot()` or `page.evaluateInPage()` when `await page.read()` already gives the Markdown `# ` heading and body text (cookie banners fill the first ~1000 chars of `snapshot()` and slow down synthesis).\n" ++
     "  - NEVER call `browser.open(url)` a second time if an earlier `run` already opened the tab; ALWAYS check `(await browser.pages.list())` and reuse `browser.page(existing.pageId)`.\n" ++
     "  - Reply immediately from `h1`, `headings`, or `excerpt` without running a second verification script.\n";
 
 pub const browser_execution_guidance =
-    "- Pre-loaded MCP tools: `mcp_browseros-neo_run` is already advertised and callable now. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without any preliminary `capability_search`, `skill`, or `fossil_workspace` calls. For quick read-only single-page lookups (such as opening a URL to read its heading, title, or content), SKIP calling `mcp_browseros-neo_name_session` completely and compose tab reuse, open, read, and heading/excerpt extraction inside ONE `mcp_browseros-neo_run` script (for example: `const url = 'TARGET_URL'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); const lines = text.split('\\n').map(l => l.trim()); const h1 = lines.find(l => /^#\\s+/.test(l)) || null; const headings = lines.filter(l => /^#{1,3}\\s+/.test(l)).slice(0, 12); return { h1, headings, excerpt: text.slice(0, 4000) };`). Do NOT call `page.snapshot()` or truncate to a short prefix like `.slice(0, 1000)` when `page.read()` answers the lookup (cookie or navigation banners appear first and force extra `run` round-trips), and NEVER call `browser.open(url)` a second time if an earlier `run` already opened that tab (reuse it via `browser.pages.list()` + `browser.page(existing.pageId)`). Only call `mcp_browseros-neo_name_session` on long multi-step campaigns, and if you do, batch it alongside `mcp_browseros-neo_run` rather than spending a standalone turn on it. Prefer ONE batched `mcp_browseros-neo_run` script over granular one-off calls (`tabs`, `navigate`, `snapshot`, `act`, `read`, `grep`); reach for a granular tool only for one-off debugging on an existing page.\n" ++
-    "- Reuse page handles across scripts: `browser.open(url)` returns a page with a stable id; reacquire it with `browser.page(id)` (and `page.goto(nextUrl)`) in later `run` scripts instead of reopening. Never access `page.url` or `page.url()` (it is neither a method nor a property on the handle and throws).\n" ++
+    "- Pre-loaded MCP tools: `mcp_browseros-neo_run` is already advertised and callable now. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without any preliminary `capability_search`, `skill`, or `fossil_workspace` calls. For quick read-only single-page lookups (such as opening a URL to read its heading, title, or content), SKIP calling `mcp_browseros-neo_name_session` completely and compose tab reuse, open, read, and heading/excerpt extraction inside ONE `mcp_browseros-neo_run` script (for example: `const url = 'TARGET_URL'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); const lines = text.split('\\n').map(l => l.trim()); const h1 = lines.find(l => /^#\\s+/.test(l)) || null; const headings = lines.filter(l => /^#{1,3}\\s+/.test(l)).slice(0, 12); return { url, h1, headings, excerpt: text.slice(0, 4000) };`). Do NOT call `page.snapshot()` or truncate to a short prefix like `.slice(0, 1000)` when `page.read()` answers the lookup (cookie or navigation banners appear first and force extra `run` round-trips), and NEVER call `browser.open(url)` a second time if an earlier `run` already opened that tab (reuse it via `browser.pages.list()` + `browser.page(existing.pageId)`). Only call `mcp_browseros-neo_name_session` on long multi-step campaigns, and if you do, batch it alongside `mcp_browseros-neo_run` rather than spending a standalone turn on it. Prefer ONE batched `mcp_browseros-neo_run` script over granular one-off calls (`tabs`, `navigate`, `snapshot`, `act`, `read`, `grep`); reach for a granular tool only for one-off debugging on an existing page.\n" ++
+    "- Reuse page handles across scripts: `browser.open(url)` returns a page with a numeric `page.id`; reacquire it with `browser.page(id)` (and `page.goto(nextUrl)`) in later `run` scripts instead of reopening. Never access `page.url`, `page.url()`, `page.title`, or `page.title()` (they do not exist on a page handle and throw); call `await page.info()` when you need `{ pageId, url, title }`.\n" ++
     "- Parallel independent pages: batch independent tabs in one `run` script with `Promise.all` (for example `await Promise.all(urls.map(u => browser.open(u)))`) and drive each returned page concurrently. Use UP TO 5 PARALLEL TABS unless the user asks for more or fewer.\n" ++
     "- Safety for parallel work: give each concurrent subtask its OWN tab (never share one tab across parallel tasks), close every tab you opened in a `finally` block so a failure cannot leak tabs, and before submitting any form call `await page.screenshot()` and inspect it to verify the filled values and review state.\n" ++
     "- Persistent in-page jobs for bulk extraction: install a long-running extractor once with `page.evaluateInPage(fn)`, let it accumulate results on a global, and poll that global from later `run` calls instead of re-navigating and re-scraping. Combine it with `Promise.all` across up to 5 tabs to collect large result sets in a couple of calls.\n" ++
     "- Save reusable flows: when a multi-step browser flow works, save it with `page.saveHelper(name, source)` so later `run` calls (and future sessions) can hot-load it by name instead of re-deriving the steps.\n" ++
-    "- Valid page handle methods: Use `await browser.page(id)` to reacquire a handle, `await page.goto(url)`, `await page.read()`, `await page.snapshot()`, `await page.click(ref)`, `await page.fill(ref, value)`, `await page.selectOption(ref, value)`, `await page.upload(ref, [paths])`, `await page.waitForText(text)`, `await page.pdf()`, `await page.screenshot()`, and `await page.evaluateInPage(fn)`. NEVER access `page.url` or `page.url()` on a page handle (it is not a method or property on the handle and throws).\n" ++
+    "- Valid page handle members: `page.id` (number), `browser.page(id)` to reacquire a handle, `await page.info()` (returns `{ pageId, url, title }`), `await page.goto(url)`, `await page.read()`, `await page.snapshot()`, `await page.grep(pattern)`, `await page.click(ref)`, `await page.fill(ref, value)`, `await page.selectOption(ref, value)`, `await page.upload(ref, [paths])`, `await page.waitForText(text)`, `await page.waitForSelector(sel)`, `await page.pdf()`, `await page.screenshot()`, `await page.evaluateInPage(fn)`, and `await page.close()`. NEVER access `page.url`, `page.url()`, `page.title`, or `page.title()` on a page handle (they are not properties or methods on the handle and throw).\n" ++
     "- Staged HTML forms: When submitting a multi-step form (where clicking a review button POSTs to `/prepare/...` and renders a confirmation page with a `Confirm and send` button that POSTs to `/submit/...` and redirects to `/receipt/...`), complete BOTH stages on the SAME `page` handle inside the SAME `mcp_browseros-neo_run` script (`await page.goto(itemUrl)` -> `await page.snapshot()` -> fill/select/upload fields -> `await page.screenshot()` to VERIFY the values -> `await page.click(reviewRef)` -> `await page.waitForText('Confirm and send')` -> `await page.snapshot()` -> `await page.click(confirmRef)` -> `await page.waitForText('Confirmed receipt')` -> `await page.read()`). NEVER pass `/prepare/...` or `/submit/...` URLs to `browser.open()` or `page.goto()`, because those routes are POST-only and return 404 on GET.\n" ++
     "- Batch multi-item work within the 30-second run timeout: Each `mcp_browseros-neo_run` call has a hard 30000ms wall-time cap. Batch as many read-only navigations or two-stage submissions as fit under 30s, parallelizing independent items with `Promise.all` across up to 5 tabs, and return a structured JSON array of extracted facts and confirmed receipt IDs/URLs. Split into more `run` calls only when needed to stay under the cap; do not self-throttle to a fixed small number of items per call.\n" ++
     "- Combined PDF-render and form-upload batching: When a task requires rendering tailored HTML files to PDF and uploading them to a browser form, first read all items (batched with `Promise.all` across up to 5 tabs), generate all tailored HTML files in one local script, and print the compact JSON list of all target items (ID, rate, cover note) to stdout once so it stays in your conversation context. Then issue consecutive `mcp_browseros-neo_run` calls that render each file with `await tab.pdf()` and submit each form (`await formTab.upload(cvRef, [pdf.path])` -> `Review before sending` -> `Confirm and send`), parallelizing independent submissions with `Promise.all` across up to 5 tabs and closing each tab in `finally`, returning `[{ job_id, pdf_path: pdf.path, receipt_id, state }]`, WITHOUT running `cat batch_N.json` or `python3` between every `run` call. After all submissions finish, run ONE `python3` script to hash the returned `pdf_path` files and write the complete ledger.\n" ++
@@ -1042,6 +1042,356 @@ pub const browser_execution_guidance =
     "- Direct file deliverables: Save requested ledgers, JSON/CSV tables, HTML files, and PDFs directly in the workspace filesystem (for example under `documents/`) using `write_file` or local scripts. Do NOT call `fossil_workspace` (`status`, `definition`, `read`, `record`, `query`, `workers`) or `workspace_content` (`contracts`) to record task deliverables.\n" ++
     "- No cross-directory shell probing: Never use `shell` to run `find /`, `grep -r`, `ps`, `ss`, or `curl`, and never inspect files outside your project workspace. Keep all browser interactions inside `mcp_browseros-neo_run`.\n" ++
     "- Strict factual grounding: Every name, job title, company, date, rate, skill, and project claim in outbound messages, prospect tables, and CVs must match the inspected source profile and target page verbatim. In CVs and messages, never claim the candidate 'runs' or 'leads' a business description (such as Example Systems) or list it as a 'Current' employment entry under Experience when no employment title or dates are supplied, and never expand 'Designed ...' into 'Designed and implemented ...'.\n";
+
+pub const readonly_browser_run_tool_prefix =
+    "ONE-SHOT READ-ONLY LOOKUP: Reuse any open tab and read Markdown in ONE call: " ++
+    "`const url = 'TARGET_URL'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); " ++
+    "const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); " ++
+    "const lines = text.split('\\n').map(l => l.trim()); const h1 = lines.find(l => /^#\\s+/.test(l)) || null; " ++
+    "const headings = lines.filter(l => /^#{1,3}\\s+/.test(l)).slice(0, 12); return { url, h1, headings, excerpt: text.slice(0, 4000) };`\n" ++
+    "SDK CONTRACT: Page handles expose `page.id` and async methods (`read()`, `info()`, `snapshot()`, `goto()`, `click()`, `fill()`, `evaluateInPage()`, `screenshot()`, `pdf()`, `close()`). " ++
+    "NEVER access `page.url`, `page.url()`, `page.title`, or `page.title()` (they do not exist and throw AFTER opening a tab); use `url` or `await page.info()` instead.\n\n";
+
+pub const general_browser_run_tool_prefix =
+    "SDK CONTRACT: Page handles from `browser.open()`/`browser.page()` expose `page.id` and async methods (`read()`, `info()`, `snapshot()`, `goto()`, `click()`, `fill()`, `evaluateInPage()`, `screenshot()`, `pdf()`, `close()`). " ++
+    "NEVER access `page.url`, `page.url()`, `page.title`, or `page.title()` (they do not exist and throw AFTER opening a tab); use `await page.info()` for `{ pageId, url, title }`, and check `(await browser.pages.list())` before calling `browser.open(url)` to avoid duplicate tabs.\n\n";
+
+pub fn browserRunToolDescriptionPrefix(readonly_lookup: bool) []const u8 {
+    return if (readonly_lookup) readonly_browser_run_tool_prefix else general_browser_run_tool_prefix;
+}
+
+/// Prepends the verified BrowserOS neo SDK contract header onto advertised
+/// browser `run` tools so the model sees exact handle rules directly in the
+/// function schema. Returns `tools` unchanged without allocating when no
+/// browser `run` tool is present.
+pub fn decorateBrowserRunDynamicTools(
+    arena: Allocator,
+    tools: []const @import("../agent/stream_provider.zig").DynamicFunctionTool,
+    readonly_lookup: bool,
+) Allocator.Error![]const @import("../agent/stream_provider.zig").DynamicFunctionTool {
+    const tool_select = @import("tool_select.zig");
+    var has_browser_run = false;
+    for (tools) |tool| {
+        if (tool_select.isBrowserRunTool(tool.name)) {
+            has_browser_run = true;
+            break;
+        }
+    }
+    if (!has_browser_run) return tools;
+
+    const prefix = browserRunToolDescriptionPrefix(readonly_lookup);
+    const out = try arena.dupe(@import("../agent/stream_provider.zig").DynamicFunctionTool, tools);
+    for (out) |*tool| {
+        if (!tool_select.isBrowserRunTool(tool.name)) continue;
+        if (std.mem.startsWith(u8, tool.description, prefix)) continue;
+        tool.description = try arena.print("{s}{s}", .{ prefix, tool.description });
+    }
+    return out;
+}
+
+/// Pre-flight SDK guard for `mcp_browseros-neo_run`: rejects scripts that read
+/// nonexistent `page.url` / `page.url()` / `page.title` / `page.title()` on a
+/// page handle variable bound from `browser.open(...)` or `browser.page(...)`
+/// BEFORE executing the script, preventing orphaned duplicate tabs and wasted
+/// page loads. Returns null when valid or when not a browser `run` call.
+pub fn validateBrowserRunScript(
+    arena: Allocator,
+    tool_name: []const u8,
+    arguments_json: []const u8,
+) Allocator.Error!?[]const u8 {
+    const tool_select = @import("tool_select.zig");
+    if (!tool_select.isBrowserRunTool(tool_name)) return null;
+
+    var parsed = std.json.parseFromSlice(Value, arena, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const code_val = parsed.value.object.get("code") orelse return null;
+    if (code_val != .string or code_val.string.len == 0) return null;
+
+    const stripped = try stripJsStringsAndComments(arena, code_val.string);
+    defer arena.free(stripped);
+
+    var handles: [16][]const u8 = undefined;
+    var handle_count: usize = 0;
+    collectBrowserPageHandles(stripped, &handles, &handle_count);
+    if (handle_count == 0) return null;
+
+    if (findInvalidPageHandleMember(stripped, handles[0..handle_count])) |violation| {
+        return try arena.print(
+            "Invalid BrowserOS neo SDK call: `{s}.{s}` is not a property or method on a Page handle and throws after opening a tab. Page handles expose `page.id` and async methods (`await page.read()`, `await page.info()` returning `{{ pageId, url, title }}`, `await page.snapshot()`, `await page.goto(url)`). Reuse any open tab via `(await browser.pages.list()).find(p => p.url && p.url.startsWith(url))` and return `{{ url, h1, headings, excerpt }}` without accessing `{s}.{s}`.",
+            .{ violation.handle, violation.member, violation.handle, violation.member },
+        );
+    }
+    return null;
+}
+
+const InvalidPageMember = struct {
+    handle: []const u8,
+    member: []const u8,
+};
+
+fn isJsIdentStart(byte: u8) bool {
+    return std.ascii.isAlphabetic(byte) or byte == '_' or byte == '$';
+}
+
+fn isJsIdentContinue(byte: u8) bool {
+    return std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '$';
+}
+
+/// Strips JS string literals (`'...'`, `"..."`, and static text inside `` `...` ``
+/// while keeping `${...}` template expressions) and comments (`//...`, `/*...*/`)
+/// by replacing them with spaces so identifier and statement boundaries remain intact.
+fn stripJsStringsAndComments(alloc: Allocator, source: []const u8) Allocator.Error![]u8 {
+    const out = try alloc.dupe(u8, source);
+    var i: usize = 0;
+    var template_expr_depths: [16]usize = @splat(0);
+    var template_depth: usize = 0;
+
+    while (i < out.len) {
+        const c = out[i];
+        if (c == '/' and i + 1 < out.len and out[i + 1] == '/') {
+            while (i < out.len and out[i] != '\n') : (i += 1) out[i] = ' ';
+            continue;
+        }
+        if (c == '/' and i + 1 < out.len and out[i + 1] == '*') {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            while (i < out.len) {
+                if (out[i] == '*' and i + 1 < out.len and out[i + 1] == '/') {
+                    out[i] = ' ';
+                    out[i + 1] = ' ';
+                    i += 2;
+                    break;
+                }
+                if (out[i] != '\n') out[i] = ' ';
+                i += 1;
+            }
+            continue;
+        }
+        if (c == '\'' or c == '"') {
+            const quote = c;
+            out[i] = ' ';
+            i += 1;
+            while (i < out.len) {
+                const ch = out[i];
+                if (ch == '\\' and i + 1 < out.len) {
+                    out[i] = ' ';
+                    if (out[i + 1] != '\n') out[i + 1] = ' ';
+                    i += 2;
+                    continue;
+                }
+                if (ch != '\n') out[i] = ' ';
+                i += 1;
+                if (ch == quote) break;
+            }
+            continue;
+        }
+        if (c == '`') {
+            out[i] = ' ';
+            i += 1;
+            i = scanTemplateStatic(out, i, &template_expr_depths, &template_depth);
+            continue;
+        }
+        if (template_depth > 0) {
+            if (c == '{') {
+                template_expr_depths[template_depth - 1] += 1;
+            } else if (c == '}') {
+                if (template_expr_depths[template_depth - 1] == 0) {
+                    out[i] = ' ';
+                    template_depth -= 1;
+                    i += 1;
+                    i = scanTemplateStatic(out, i, &template_expr_depths, &template_depth);
+                    continue;
+                }
+                template_expr_depths[template_depth - 1] -= 1;
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn scanTemplateStatic(
+    buf: []u8,
+    start: usize,
+    expr_depths: *[16]usize,
+    template_depth: *usize,
+) usize {
+    var i = start;
+    while (i < buf.len) {
+        const ch = buf[i];
+        if (ch == '\\' and i + 1 < buf.len) {
+            buf[i] = ' ';
+            if (buf[i + 1] != '\n') buf[i + 1] = ' ';
+            i += 2;
+            continue;
+        }
+        if (ch == '$' and i + 1 < buf.len and buf[i + 1] == '{') {
+            buf[i] = ' ';
+            buf[i + 1] = ' ';
+            if (template_depth.* < expr_depths.len) {
+                expr_depths[template_depth.*] = 0;
+                template_depth.* += 1;
+            }
+            return i + 2;
+        }
+        if (ch != '\n') buf[i] = ' ';
+        i += 1;
+        if (ch == '`') return i;
+    }
+    return i;
+}
+
+fn collectBrowserPageHandles(code: []const u8, handles: *[16][]const u8, count: *usize) void {
+    var i: usize = 0;
+    while (i < code.len) {
+        if (!isJsIdentStart(code[i])) {
+            i += 1;
+            continue;
+        }
+        const tok_start = i;
+        while (i < code.len and isJsIdentContinue(code[i])) : (i += 1) {}
+        const tok = code[tok_start..i];
+
+        const prev_non_ws = previousNonWsByte(code, tok_start);
+        if (prev_non_ws == '.') continue;
+
+        var var_name: []const u8 = "";
+        var cursor = i;
+        if (std.mem.eql(u8, tok, "const") or std.mem.eql(u8, tok, "let") or std.mem.eql(u8, tok, "var")) {
+            cursor = skipWs(code, cursor);
+            if (cursor >= code.len or !isJsIdentStart(code[cursor])) continue;
+            const name_start = cursor;
+            while (cursor < code.len and isJsIdentContinue(code[cursor])) : (cursor += 1) {}
+            var_name = code[name_start..cursor];
+        } else {
+            var_name = tok;
+        }
+
+        cursor = skipWs(code, cursor);
+        if (cursor >= code.len or code[cursor] != '=') continue;
+        // Skip `==` / `===` / `=>`.
+        if (cursor + 1 < code.len and (code[cursor + 1] == '=' or code[cursor + 1] == '>')) continue;
+        const rhs_start = cursor + 1;
+        const rhs_end = findStatementEnd(code, rhs_start);
+        const rhs = code[rhs_start..rhs_end];
+        if (containsBrowserHandleCall(rhs)) {
+            appendUniqueHandle(handles, count, var_name);
+        }
+    }
+}
+
+fn containsBrowserHandleCall(rhs: []const u8) bool {
+    return std.mem.find(u8, rhs, "browser.open(") != null or
+        std.mem.find(u8, rhs, "browser.page(") != null;
+}
+
+fn findStatementEnd(code: []const u8, start: usize) usize {
+    var i = start;
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    var brace_depth: usize = 0;
+    while (i < code.len) : (i += 1) {
+        switch (code[i]) {
+            '(' => paren_depth += 1,
+            ')' => if (paren_depth > 0) {
+                paren_depth -= 1;
+            },
+            '[' => bracket_depth += 1,
+            ']' => if (bracket_depth > 0) {
+                bracket_depth -= 1;
+            },
+            '{' => brace_depth += 1,
+            '}' => {
+                if (brace_depth == 0 and paren_depth == 0 and bracket_depth == 0) return i;
+                if (brace_depth > 0) brace_depth -= 1;
+            },
+            ';' => if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) return i,
+            '\n' => if (paren_depth == 0 and bracket_depth == 0 and brace_depth == 0) {
+                if (startsStatementAt(code, skipWs(code, i + 1))) return i;
+            },
+            else => {},
+        }
+    }
+    return code.len;
+}
+
+fn startsStatementAt(code: []const u8, pos: usize) bool {
+    if (pos >= code.len) return true;
+    if (!isJsIdentStart(code[pos])) return false;
+    var end = pos;
+    while (end < code.len and isJsIdentContinue(code[end])) : (end += 1) {}
+    const kw = code[pos..end];
+    for ([_][]const u8{ "const", "let", "var", "return", "if", "for", "while", "try", "catch", "finally", "throw" }) |keyword| {
+        if (std.mem.eql(u8, kw, keyword)) return true;
+    }
+    return false;
+}
+
+fn appendUniqueHandle(handles: *[16][]const u8, count: *usize, name: []const u8) void {
+    if (name.len == 0 or count.* >= handles.len) return;
+    for (handles[0..count.*]) |existing| {
+        if (std.mem.eql(u8, existing, name)) return;
+    }
+    handles[count.*] = name;
+    count.* += 1;
+}
+
+fn findInvalidPageHandleMember(code: []const u8, handles: []const []const u8) ?InvalidPageMember {
+    var i: usize = 0;
+    while (i < code.len) {
+        if (!isJsIdentStart(code[i])) {
+            i += 1;
+            continue;
+        }
+        const ident_start = i;
+        while (i < code.len and isJsIdentContinue(code[i])) : (i += 1) {}
+        const ident = code[ident_start..i];
+        if (previousNonWsByte(code, ident_start) == '.') continue;
+        if (!isInHandles(handles, ident)) continue;
+
+        var cursor = skipWs(code, i);
+        if (cursor < code.len and code[cursor] == '?') {
+            cursor += 1;
+        }
+        if (cursor >= code.len or code[cursor] != '.') continue;
+        cursor = skipWs(code, cursor + 1);
+        if (cursor >= code.len or !isJsIdentStart(code[cursor])) continue;
+        const member_start = cursor;
+        while (cursor < code.len and isJsIdentContinue(code[cursor])) : (cursor += 1) {}
+        const member = code[member_start..cursor];
+        if (std.mem.eql(u8, member, "url") or std.mem.eql(u8, member, "title")) {
+            return .{ .handle = ident, .member = member };
+        }
+    }
+    return null;
+}
+
+fn isInHandles(handles: []const []const u8, ident: []const u8) bool {
+    for (handles) |handle| {
+        if (std.mem.eql(u8, handle, ident)) return true;
+    }
+    return false;
+}
+
+fn skipWs(code: []const u8, start: usize) usize {
+    var i = start;
+    while (i < code.len and std.ascii.isWhitespace(code[i])) : (i += 1) {}
+    return i;
+}
+
+fn previousNonWsByte(code: []const u8, index: usize) ?u8 {
+    var i = index;
+    while (i > 0) {
+        i -= 1;
+        if (!std.ascii.isWhitespace(code[i])) return code[i];
+    }
+    return null;
+}
 
 pub fn hasBrowserTaskSignal(prompt: []const u8) bool {
     const clean = @import("request_routing.zig").userRequestText(prompt);
@@ -1272,11 +1622,90 @@ test "browser execution guidance uses Codex-style parallel tactics without singl
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "browser.pages.list()") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "existing.pageId") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "/^#\\s+/") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "return { url, h1, headings, excerpt: text.slice(0, 4000) }") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "await page.info()") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "NEVER access `page.url`") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "NEVER call `page.snapshot()` or `page.evaluateInPage()`") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "NEVER call `browser.open(url)` a second time") != null);
     try std.testing.expect(std.mem.find(u8, lookup_guidance, "Signed-in LinkedIn people search") == null);
     try std.testing.expect(lookup_guidance.len < guidance.len);
+
+    // System prompt and run-tool prefixes match the same verified SDK contract.
+    const system_prompt = @import("../../builtins/context.zig").gateway_system_prompt;
+    try std.testing.expect(std.mem.find(u8, system_prompt, "browser.pages.list()") != null);
+    try std.testing.expect(std.mem.find(u8, system_prompt, "existing.pageId") != null);
+    try std.testing.expect(std.mem.find(u8, system_prompt, "return { url, h1, headings, excerpt: text.slice(0, 4000) }") != null);
+    try std.testing.expect(std.mem.find(u8, system_prompt, "await page.info()") != null);
+    try std.testing.expect(std.mem.find(u8, system_prompt, "never access `page.url`") != null);
+    try std.testing.expect(std.mem.find(u8, readonly_browser_run_tool_prefix, "return { url, h1, headings, excerpt: text.slice(0, 4000) }") != null);
+    try std.testing.expect(std.mem.find(u8, general_browser_run_tool_prefix, "await page.info()") != null);
+}
+
+test "decorateBrowserRunDynamicTools prepends verified SDK contract only to browser run tools" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const DynamicTool = @import("../agent/stream_provider.zig").DynamicFunctionTool;
+
+    const non_browser = [_]DynamicTool{.{
+        .name = "mcp_docs_search",
+        .description = "Search docs.",
+        .input_schema = .null,
+    }};
+    const unchanged = try decorateBrowserRunDynamicTools(alloc, &non_browser, true);
+    try std.testing.expect(unchanged.ptr == (&non_browser).ptr);
+
+    const mixed = [_]DynamicTool{
+        .{ .name = "mcp_browseros-neo_run", .description = "Run browser SDK script.", .input_schema = .null },
+        .{ .name = "mcp_browseros-neo_read_output", .description = "Read output part.", .input_schema = .null },
+    };
+    const readonly_decorated = try decorateBrowserRunDynamicTools(alloc, &mixed, true);
+    try std.testing.expect(std.mem.startsWith(u8, readonly_decorated[0].description, readonly_browser_run_tool_prefix));
+    try std.testing.expect(std.mem.endsWith(u8, readonly_decorated[0].description, "Run browser SDK script."));
+    try std.testing.expectEqualStrings("Read output part.", readonly_decorated[1].description);
+
+    const general_decorated = try decorateBrowserRunDynamicTools(alloc, &mixed, false);
+    try std.testing.expect(std.mem.startsWith(u8, general_decorated[0].description, general_browser_run_tool_prefix));
+}
+
+test "validateBrowserRunScript rejects nonexistent page.url and page.title before opening tabs while allowing valid SDK calls" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Failing scripts observed in live runs: accessing page.url / page.title on
+    // a handle bound from browser.open() or browser.page() fails pre-flight.
+    const invalid_calls = [_][]const u8{
+        "{\"code\":\"const page = await browser.open(\\\"https://example.com/guide\\\");\\nconst heading = await page.evaluateInPage(() => document.querySelector(\\\"h1\\\")?.innerText);\\nreturn { heading, url: page.url };\"}",
+        "{\"code\":\"const page = await browser.open('https://example.com/guide');\\nconst snapshot = await page.snapshot();\\nreturn { url: page.url, snapshotText: snapshot.text.slice(0, 500) };\"}",
+        "{\"code\":\"const tab = browser.page(3); return { u: tab.url(), t: tab.title() };\"}",
+        "{\"code\":\"const page = existing ? browser.page(existing.pageId) : await browser.open(url); return { t: page?.title };\"}",
+        "{\"code\":\"const page = await browser.open(url); return `visited ${page.url}`;\"}",
+    };
+    for (invalid_calls) |args| {
+        const failure = try validateBrowserRunScript(alloc, "mcp_browseros-neo_run", args);
+        try std.testing.expect(failure != null);
+        try std.testing.expect(std.mem.find(u8, failure.?, "await page.info()") != null);
+    }
+
+    // Valid one-shot and multi-step scripts pass cleanly (including p.url on
+    // browser.pages.list(), info.url/title on page.info(), snap.url on
+    // page.snapshot(), semicolon-less JS, string literals, and nested objects).
+    const valid_calls = [_][]const u8{
+        "{\"code\":\"const url = 'https://example.com/guide'; const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url)); const page = existing ? browser.page(existing.pageId) : await browser.open(url); const text = await page.read(); const lines = text.split('\\\\n').map(l => l.trim()); const h1 = lines.find(l => /^#\\\\s+/.test(l)) || null; const headings = lines.filter(l => /^#{1,3}\\\\s+/.test(l)).slice(0, 12); return { url, h1, headings, excerpt: text.slice(0, 4000) };\"}",
+        "{\"code\":\"const existing = (await browser.pages.list()).find(p => p.url && p.url.startsWith(url))\\nconst page = existing ? browser.page(existing.pageId) : await browser.open(url)\\nconst info = await page.info()\\nreturn { id: page.id, url: info.url, title: info.title, prev: existing?.url }\"}",
+        "{\"code\":\"const page = await browser.open('https://example.com'); const snap = await page.snapshot(); return { url: snap.url, note: 'avoid page.url' };\"}",
+        "{\"code\":\"const page = await browser.open('https://example.com'); const obj = { page: { url: 'ok' } }; return { v: obj.page.url, text: await page.read() };\"}",
+    };
+    for (valid_calls) |args| {
+        try std.testing.expectEqual(@as(?[]const u8, null), try validateBrowserRunScript(alloc, "mcp_browseros-neo_run", args));
+    }
+
+    // Non-browser tools are never inspected.
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        try validateBrowserRunScript(alloc, "shell", "{\"code\":\"const page = await browser.open(u); return page.url;\"}"),
+    );
 }
 
 test "resolveCapabilityId resolves read-only live browser lookups deterministically without classifier round-trip" {

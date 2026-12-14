@@ -179,6 +179,7 @@ locals {
 
     {$PUBLIC_HOST} {
     	encode zstd gzip
+    	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
     	redir /neo /neo/ permanent
 
     	# Strip client-supplied actor identity headers at the edge; only verified
@@ -306,6 +307,7 @@ locals {
     # Dedicated Fleet Admin Console origin (zero cookie sharing with {$PUBLIC_HOST}).
     {$ADMIN_HOST} {
     	encode zstd gzip
+    	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 
     	request_header -X-Omos-Actor-Id
     	request_header -X-Omos-Actor-Name

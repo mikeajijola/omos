@@ -7,6 +7,7 @@ import {
 
 type BrowserConnectionState =
   | "connecting"
+  | "waking"
   | "connected"
   | "recovering"
   | "offline"
@@ -17,9 +18,69 @@ type FramebufferSize = {
   height: number;
 };
 
+export const BROWSER_WAKE_POLL_INTERVAL_MS = 1800;
+
+const WAKING_NATIVE_STATUSES = new Set([
+  "waking",
+  "starting",
+  "provisioning",
+  "sleeping",
+]);
+const READY_NATIVE_STATUSES = new Set(["ready", "running"]);
+
+export function classifyNativeBrowserStatus(data: unknown): {
+  phase: "ready" | "waking" | "offline";
+  ready: boolean;
+  waking: boolean;
+  message: string;
+} {
+  const payload =
+    data && typeof data === "object"
+      ? (data as Record<string, unknown>)
+      : null;
+  const rawStatus =
+    typeof payload?.status === "string"
+      ? payload.status.trim().toLowerCase()
+      : "";
+  const rawMessage =
+    typeof payload?.message === "string" ? payload.message.trim() : "";
+
+  if (
+    payload?.available === true ||
+    (READY_NATIVE_STATUSES.has(rawStatus) && payload?.available !== false)
+  ) {
+    return {
+      phase: "ready",
+      ready: true,
+      waking: false,
+      message: rawMessage || "Workspace browser available",
+    };
+  }
+  if (
+    payload?.waking === true ||
+    WAKING_NATIVE_STATUSES.has(rawStatus) ||
+    payload?.reason === "dedicated_browser_waking"
+  ) {
+    return {
+      phase: "waking",
+      ready: false,
+      waking: true,
+      message: rawMessage || "Waking your private browser...",
+    };
+  }
+  return {
+    phase: "offline",
+    ready: false,
+    waking: false,
+    message:
+      rawMessage ||
+      "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+  };
+}
+
 function pillClassFor(status: BrowserConnectionState) {
   if (status === "connected") return "admin-console-pill is-active";
-  if (status === "connecting" || status === "recovering")
+  if (status === "connecting" || status === "waking" || status === "recovering")
     return "admin-console-pill is-warn";
   if (status === "offline" || status === "error")
     return "admin-console-pill is-revoked";
@@ -27,10 +88,12 @@ function pillClassFor(status: BrowserConnectionState) {
 }
 
 function pillLabelFor(status: BrowserConnectionState, reconnecting: boolean) {
-  if (reconnecting) return "Reconnecting…";
+  if (reconnecting && status !== "waking") return "Reconnecting…";
   switch (status) {
     case "connected":
       return "Connected";
+    case "waking":
+      return "Waking browser…";
     case "connecting":
       return "Connecting…";
     case "recovering":
@@ -46,12 +109,15 @@ export function Browser() {
   const surface = useRef<HTMLDivElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const reconnectTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const wakePollTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
   const [connectionState, setConnectionState] =
     useState<BrowserConnectionState>("connecting");
   const [statusMessage, setStatusMessage] = useState(
     "Connecting to BrowserOS neo…",
   );
   const [reconnecting, setReconnecting] = useState(false);
+  const [surfaceReady, setSurfaceReady] = useState(false);
   const [framebuffer, setFramebuffer] = useState<FramebufferSize | null>(null);
 
   const clearReconnectGuard = useCallback(() => {
@@ -61,27 +127,46 @@ export function Browser() {
     }
   }, []);
 
-  const probeAvailability = useCallback(async () => {
+  const clearWakePoll = useCallback(() => {
+    if (wakePollTimer.current !== null) {
+      clearTimeout(wakePollTimer.current);
+      wakePollTimer.current = null;
+    }
+  }, []);
+
+  const probeAvailability = useCallback(async ({ wake = false } = {}) => {
     try {
-      const response = await hostFetch("/api/native/browser", {
-        cache: "no-store",
-      });
+      const response = await hostFetch(
+        wake ? "/api/native/browser?wake=1" : "/api/native/browser",
+        {
+          cache: "no-store",
+        },
+      );
       const data = await response.json().catch(() => null);
-      if (!response.ok || data?.available === false) {
+      if (!response.ok) {
         return {
+          phase: "offline" as const,
           available: false,
+          ready: false,
+          waking: false,
+          error: false,
           message:
-            data?.message ||
+            (data && typeof data.message === "string" && data.message.trim()) ||
             "The workspace browser is offline. Start BrowserOS neo to reconnect.",
         };
       }
+      const classified = classifyNativeBrowserStatus(data);
       return {
-        available: true,
-        message: data?.message || "Workspace browser available",
+        ...classified,
+        available: classified.ready,
+        error: false,
       };
     } catch (error) {
       return {
+        phase: "offline" as const,
         available: false,
+        ready: false,
+        waking: false,
         error: true,
         message:
           error instanceof Error
@@ -91,16 +176,57 @@ export function Browser() {
     }
   }, []);
 
+  const pollUntilReady = useCallback(
+    (initialWake = false) => {
+      clearWakePoll();
+      void probeAvailability({ wake: initialWake }).then((result) => {
+        if (!mountedRef.current) return;
+        if (result.ready) {
+          clearWakePoll();
+          setSurfaceReady(true);
+          setConnectionState((prev) =>
+            prev === "connected" ? prev : "connecting",
+          );
+          setStatusMessage("Connecting to BrowserOS neo…");
+          setReconnecting(false);
+          return;
+        }
+        if (result.waking) {
+          setSurfaceReady(false);
+          setConnectionState("waking");
+          setStatusMessage(result.message || "Waking your private browser...");
+          setReconnecting(false);
+          wakePollTimer.current = setTimeout(() => {
+            wakePollTimer.current = null;
+            if (!mountedRef.current) return;
+            pollUntilReady(false);
+          }, BROWSER_WAKE_POLL_INTERVAL_MS);
+          return;
+        }
+        setSurfaceReady(false);
+        setConnectionState(result.error ? "error" : "offline");
+        setStatusMessage(result.message);
+        setReconnecting(false);
+      });
+    },
+    [clearWakePoll, probeAvailability],
+  );
+
   useEffect(() => {
-    let mounted = true;
+    mountedRef.current = true;
     const onHostEvent = (event: Event) => {
       const detail = (event as CustomEvent)?.detail;
       if (!detail || detail.type !== "browser.status") return;
       const nextStatus = detail.status as BrowserConnectionState;
       if (
-        !["connecting", "connected", "recovering", "offline", "error"].includes(
-          nextStatus,
-        )
+        ![
+          "connecting",
+          "waking",
+          "connected",
+          "recovering",
+          "offline",
+          "error",
+        ].includes(nextStatus)
       )
         return;
       setConnectionState(nextStatus);
@@ -119,8 +245,13 @@ export function Browser() {
           height: detail.framebuffer.height,
         });
       }
-      if (
-        nextStatus === "connected" ||
+      if (nextStatus === "connected") {
+        clearWakePoll();
+        clearReconnectGuard();
+        setSurfaceReady(true);
+        setReconnecting(false);
+      } else if (
+        nextStatus === "waking" ||
         nextStatus === "offline" ||
         nextStatus === "error"
       ) {
@@ -130,23 +261,21 @@ export function Browser() {
     };
     window.addEventListener("omos:host-event", onHostEvent);
 
-    void probeAvailability().then((result) => {
-      if (!mounted) return;
-      if (!result.available) {
-        setConnectionState(result.error ? "error" : "offline");
-        setStatusMessage(result.message);
-        setReconnecting(false);
-      }
-    });
+    pollUntilReady(true);
 
     return () => {
-      mounted = false;
+      mountedRef.current = false;
+      clearWakePoll();
       clearReconnectGuard();
       window.removeEventListener("omos:host-event", onHostEvent);
     };
-  }, [clearReconnectGuard, probeAvailability]);
+  }, [clearReconnectGuard, clearWakePoll, pollUntilReady]);
 
   useEffect(() => {
+    if (!surfaceReady) {
+      notify("browser.surface", { visible: false });
+      return;
+    }
     if (!surface.current || !stage.current) return;
     const element = surface.current;
     const container = stage.current;
@@ -228,23 +357,39 @@ export function Browser() {
       removeEventListener("scroll", syncSurface, true);
       notify("browser.surface", { visible: false });
     };
-  }, []);
+  }, [surfaceReady]);
 
   async function handleReconnect() {
     if (reconnecting) return;
     clearReconnectGuard();
+    clearWakePoll();
     setReconnecting(true);
     setConnectionState("connecting");
     setStatusMessage("Checking workspace browser…");
 
-    const probe = await probeAvailability();
-    if (!probe.available) {
+    const probe = await probeAvailability({ wake: true });
+    if (!mountedRef.current) return;
+    if (probe.waking) {
+      setSurfaceReady(false);
+      setConnectionState("waking");
+      setStatusMessage(probe.message || "Waking your private browser...");
+      setReconnecting(false);
+      wakePollTimer.current = setTimeout(() => {
+        wakePollTimer.current = null;
+        if (!mountedRef.current) return;
+        pollUntilReady(false);
+      }, BROWSER_WAKE_POLL_INTERVAL_MS);
+      return;
+    }
+    if (!probe.ready) {
+      setSurfaceReady(false);
       setConnectionState(probe.error ? "error" : "offline");
       setStatusMessage(probe.message);
       setReconnecting(false);
       return;
     }
 
+    setSurfaceReady(true);
     setStatusMessage("Reconnecting to BrowserOS neo…");
     notify("browser.reconnect", { force: true });
 
@@ -262,6 +407,7 @@ export function Browser() {
 
   const showErrorNotice =
     connectionState === "offline" || connectionState === "error";
+  const showWakingCard = !surfaceReady && connectionState === "waking";
   const stageStyle = framebuffer
     ? ({
         "--browser-aspect": `${framebuffer.width} / ${framebuffer.height}`,
@@ -332,7 +478,29 @@ export function Browser() {
           ref={surface}
           className="workspace-browser-surface"
           aria-label="Workspace browser surface"
-        />
+        >
+          {showWakingCard && (
+            <div
+              className="workspace-browser-waking"
+              role="status"
+              aria-live="polite"
+            >
+              <div className="workspace-browser-waking-card">
+                <span
+                  className="workspace-browser-waking-pulse"
+                  aria-hidden="true"
+                />
+                <p className="workspace-browser-waking-title">
+                  Waking your private browser...
+                </p>
+                <p className="workspace-browser-waking-detail">
+                  Your private browser container is starting up. It will connect
+                  automatically as soon as it is ready.
+                </p>
+              </div>
+            </div>
+          )}
+        </div>
       </div>
       <p className="workspace-browser-mobile-note">
         Your private workspace browser stays signed in across tasks. Tap inside

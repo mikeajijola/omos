@@ -26,6 +26,26 @@ const MICRO_ACK_RE =
 
 export const RECENT_CONVERSATIONS_TTL_MS = 10_000;
 
+export function resolveSidebarRenameInputChange({
+  nextTitle,
+  originalTitle,
+  currentAutomatic,
+}: {
+  nextTitle: string;
+  originalTitle: string;
+  currentAutomatic: boolean;
+}): { title: string; automatic: boolean } {
+  const trimmedNext = nextTitle.trim();
+  const trimmedOriginal = originalTitle.trim();
+  const editedCustomTitle = Boolean(
+    trimmedNext && trimmedNext !== trimmedOriginal,
+  );
+  return {
+    title: nextTitle,
+    automatic: editedCustomTitle ? false : currentAutomatic,
+  };
+}
+
 type ConversationsFetcher = (
   input: string,
   init?: RequestInit,
@@ -111,6 +131,7 @@ export function RecentConversations({ path }: { path: string }) {
   );
   const [editing, setEditing] = useState<string | null>(null);
   const [title, setTitle] = useState("");
+  const [originalTitle, setOriginalTitle] = useState("");
   const [automatic, setAutomatic] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -296,6 +317,7 @@ export function RecentConversations({ path }: { path: string }) {
 
   async function save(id: string) {
     if (saving) return;
+    if (!automatic && !title.trim()) return;
     setSaving(true);
     setError("");
     try {
@@ -314,6 +336,7 @@ export function RecentConversations({ path }: { path: string }) {
       if (!response.ok)
         throw new Error(data.error ?? "Could not rename conversation");
       generation.current++;
+      optimistic.current.delete(id);
       setChats((items) => {
         const nextItems = items.map((chat) =>
           chat.id === id ? data.conversation : chat,
@@ -385,8 +408,10 @@ export function RecentConversations({ path }: { path: string }) {
                               aria-label="Rename conversation"
                               title={`Rename ${chat.title || "conversation"}`}
                               onClick={() => {
+                                const initialTitle = chat.title ?? "";
                                 setEditing(chat.id);
-                                setTitle(chat.title ?? "");
+                                setTitle(initialTitle);
+                                setOriginalTitle(initialTitle);
                                 setAutomatic(
                                   chat.metadata.titleMode !== "manual",
                                 );
@@ -436,12 +461,21 @@ export function RecentConversations({ path }: { path: string }) {
                                 maxLength={120}
                                 autoFocus
                                 disabled={saving}
-                                onChange={(event) =>
-                                  setTitle(event.target.value)
-                                }
+                                onChange={(event) => {
+                                  const next = resolveSidebarRenameInputChange({
+                                    nextTitle: event.target.value,
+                                    originalTitle,
+                                    currentAutomatic: automatic,
+                                  });
+                                  setTitle(next.title);
+                                  setAutomatic(next.automatic);
+                                }}
                                 onKeyDown={(event) => {
-                                  if (event.key === "Escape" && !saving)
+                                  if (event.key === "Escape" && !saving) {
+                                    event.preventDefault();
                                     setEditing(null);
+                                    setError("");
+                                  }
                                 }}
                               />
                             }
@@ -503,7 +537,9 @@ export function RecentConversations({ path }: { path: string }) {
                                   element={
                                     <button
                                       type="submit"
-                                      disabled={saving || !title.trim()}
+                                      disabled={
+                                        saving || (!automatic && !title.trim())
+                                      }
                                     >
                                       {saving ? "Saving…" : "Save name"}
                                     </button>

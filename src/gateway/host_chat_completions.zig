@@ -6,6 +6,7 @@ const std = @import("std");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const provider_set = @import("../core/gateway/provider_set.zig");
 const definitions = @import("../core/config/configured_provider.zig");
+const model_capabilities = @import("../core/config/model_capabilities.zig");
 const chat_completions = @import("chat_completions.zig");
 const host_stream = @import("host_stream_provider.zig");
 
@@ -44,6 +45,7 @@ pub fn bundle(raw: ?*anyopaque, definition: *const definitions.Definition) provi
     const own = context.definition();
     if (!std.mem.eql(u8, &own.binding_identity(), &definition.binding_identity())) return .{};
     return .{
+        .fallback_model_capabilities_fn = model_capabilities.configuredFallbackCapabilities,
         .agent_stream = .{
             .context = context,
             .stream_fn = stream,

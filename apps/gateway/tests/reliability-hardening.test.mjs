@@ -3257,6 +3257,8 @@ test("R7-1: shouldInvalidateReadCachesForHostMutation scopes invalidation strict
         body: JSON.stringify({ method: "GET", url: targetUrl }),
       });
 
+    // Ensure startup pre-warm has completed before taking baseline cache counters.
+    await app.startupPrewarmer?.runNow();
     // Warm both caches.
     assert.equal((await bridgeGet("/api/work")).status, 200);
     assert.equal((await bridgeGet("/api/contracts")).status, 200);
@@ -3715,4 +3717,334 @@ test("R7-4: Synchronous optimistic Stop unlocks composer before microtasks, side
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("R8-4: Sidebar rename auto-disables automatic title on custom edit, preserves manual toggle back to auto, and server rename defaults to manual when titleMode is omitted", async () => {
+  const cacheDir = path.join(GATEWAY_ROOT, ".cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(cacheDir, "omos-r8-rename-"));
+  const prevInitial = globalThis.__OMOS_INITIAL__;
+  const prevParent = globalThis.parent;
+  const prevAddEventListener = globalThis.addEventListener;
+  globalThis.__OMOS_INITIAL__ = {
+    channel: "r8-rename-test",
+    route: "/chat",
+    state: {},
+    projection: { records: [] },
+    bootstrap: {},
+  };
+  globalThis.parent = { postMessage() {} };
+  globalThis.addEventListener = () => {};
+  try {
+    const out = await esbuild({
+      entryPoints: [
+        path.join(
+          GATEWAY_ROOT,
+          "template/src/components/layout/recent-conversations.tsx",
+        ),
+      ],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      packages: "external",
+      tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+      loader: { ".css": "empty" },
+    });
+    const modPath = path.join(tmpDir, "recent-conversations-r8.mjs");
+    fs.writeFileSync(modPath, out.outputFiles[0].text);
+    const { resolveSidebarRenameInputChange } = await import(
+      pathToFileURL(modPath)
+    );
+
+    // 1. Typing a non-empty custom title automatically disables automatic mode.
+    const edited = resolveSidebarRenameInputChange({
+      nextTitle: "Q4 Board Prep",
+      originalTitle: "Draft summary",
+      currentAutomatic: true,
+    });
+    assert.equal(edited.title, "Q4 Board Prep");
+    assert.equal(edited.automatic, false);
+
+    // 2. Unchanged text or empty text preserves currentAutomatic (user can still toggle back to auto).
+    const unchanged = resolveSidebarRenameInputChange({
+      nextTitle: "Draft summary",
+      originalTitle: "Draft summary",
+      currentAutomatic: true,
+    });
+    assert.equal(unchanged.automatic, true);
+
+    const cleared = resolveSidebarRenameInputChange({
+      nextTitle: "   ",
+      originalTitle: "Draft summary",
+      currentAutomatic: true,
+    });
+    assert.equal(cleared.automatic, true);
+
+    // 3. Static checks for Escape cancel, Enter form submit, and switch manual override.
+    const recentSrc = fs.readFileSync(
+      path.join(
+        GATEWAY_ROOT,
+        "template/src/components/layout/recent-conversations.tsx",
+      ),
+      "utf8",
+    );
+    assert.ok(recentSrc.includes("resolveSidebarRenameInputChange({"));
+    assert.ok(recentSrc.includes("setAutomatic(event.target.checked)"));
+    assert.ok(recentSrc.includes('if (event.key === "Escape" && !saving)'));
+
+    // 4. Server-side SessionService.rename preserves custom title on manual or omitted titleMode,
+    //    and re-derives automatic title when explicitly toggled back to titleMode: "auto".
+    const { SessionService } = await import(
+      "../src/gateway/session-service.mjs"
+    );
+    class RenameNative extends EventEmitter {
+      async request(method, params) {
+        if (method === "snapshot" && params?.action === "session") {
+          return {
+            history: [
+              { user: { text: "Prepare Q3 compliance review checklist" } },
+            ],
+          };
+        }
+        return {};
+      }
+    }
+    const sessions = new SessionService(new RenameNative(), {
+      background: { sessions: new Set(), refresh: async () => {} },
+    });
+    const manualRes = await sessions.rename("sess-r8-1", {
+      title: "Custom Sidebar Title",
+      titleMode: "manual",
+    });
+    assert.equal(manualRes.conversation.title, "Custom Sidebar Title");
+    assert.equal(manualRes.conversation.metadata.titleMode, "manual");
+
+    const omittedModeRes = await sessions.rename("sess-r8-1", {
+      title: "Renamed Without Explicit Mode",
+    });
+    assert.equal(
+      omittedModeRes.conversation.title,
+      "Renamed Without Explicit Mode",
+    );
+    assert.equal(omittedModeRes.conversation.metadata.titleMode, "manual");
+
+    const resetAutoRes = await sessions.rename("sess-r8-1", {
+      title: "Ignored When Resetting To Auto",
+      titleMode: "auto",
+    });
+    assert.equal(resetAutoRes.conversation.metadata.titleMode, "auto");
+    assert.match(
+      resetAutoRes.conversation.title,
+      /Prepare Q3 compliance review checklist/i,
+    );
+  } finally {
+    globalThis.__OMOS_INITIAL__ = prevInitial;
+    globalThis.parent = prevParent;
+    globalThis.addEventListener = prevAddEventListener;
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R8-5: Post-turn debounced background /api/work refresh preserves SWR warm hits and multi-actor boot pre-warm runs with bounded concurrency", async () => {
+  // 1. scheduleStartupCachePrewarm supports bounded concurrency: 2 across 4 targets with error isolation.
+  let active = 0;
+  let maxActive = 0;
+  const warmedTargets = [];
+  const prewarm = scheduleStartupCachePrewarm({
+    delayMs: 60_000,
+    maxTargets: 8,
+    concurrency: 2,
+    listTargets: () => ["actor-1", "actor-2", "actor-3-fail", "actor-4"],
+    warmTarget: async (target) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((r) => setTimeout(r, 20));
+      active -= 1;
+      if (target === "actor-3-fail") throw new Error("isolated target failure");
+      warmedTargets.push(target);
+    },
+  });
+  const summary = await prewarm.runNow();
+  prewarm.cancel();
+  assert.equal(maxActive, 2, "Expected bounded concurrency of 2 across targets");
+  assert.equal(summary.warmed, 3);
+  assert.equal(summary.failed, 1);
+  assert.equal(warmedTargets.length, 3);
+
+  // 2. End-to-end createApplication: post-turn debounced background /api/work refresh keeps SWR warm
+  //    immediately after turn_end and updates cache in the background within the debounce window.
+  const tmpDir = makeTempDir("omos-r8-post-turn-");
+  let workCalls = 0;
+  let version = 1;
+  class PostTurnNativeClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "snapshot" && params?.action === "fossil.status") {
+        workCalls += 1;
+        return {
+          tasks: [
+            {
+              id: `task-v${version}`,
+              state: "accepted",
+              created_at_ms: 1700000000000 + version * 1000,
+              session: "sess-1",
+              definition: {
+                objective: `Completed turn v${version}`,
+                version: 1,
+                obligations: [],
+              },
+            },
+          ],
+          files: [],
+        };
+      }
+      return super.request(method, params);
+    }
+  }
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+      OMOS_CACHE_PREWARM: "0",
+      OMOS_POST_TURN_WORK_REFRESH_MS: "40",
+    },
+    token: "r8-post-turn-token",
+    createClient: () => new PostTurnNativeClient(),
+  });
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(
+      html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1],
+    ).csrf;
+    const clientId = randomUUID();
+    const bridgeGet = async (targetUrl) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: `http://127.0.0.1:${port}`,
+          "x-omos-client": clientId,
+          "x-omos-csrf": csrf,
+        },
+        body: JSON.stringify({ method: "GET", url: targetUrl }),
+      });
+      return { status: res.status, json: await res.json() };
+    };
+
+    // Initial warm read -> v1 cached.
+    const initial = await bridgeGet("/api/work");
+    assert.equal(initial.status, 200);
+    assert.equal(initial.json.nodes[0].id, "task-v1");
+    const callsAfterInitial = workCalls;
+
+    // Simulate two rapid turn_end events after committing v2 to Fossil.
+    version = 2;
+    app.sessions.emit(
+      "update",
+      { id: "turn-a", session: "sess-1", status: "completed", owner: null, tools: [] },
+      { data: { type: "turn_end" } },
+    );
+    app.sessions.emit(
+      "update",
+      { id: "turn-b", session: "sess-1", status: "completed", owner: null, tools: [] },
+      { data: { type: "turn_end" } },
+    );
+
+    // Wait for the debounced background warm refresh (40ms) to finish.
+    await new Promise((r) => setTimeout(r, 120));
+    await app.workCache.waitForInFlight();
+    assert.equal(
+      workCalls,
+      callsAfterInitial + 1,
+      "Rapid turn_end events must debounce into a single background /api/work refresh",
+    );
+
+    // Subsequent GET /api/work immediately serves the refreshed v2 from warm cache (0 extra scans!).
+    const callsAfterBgRefresh = workCalls;
+    const afterRefresh = await bridgeGet("/api/work");
+    assert.equal(afterRefresh.status, 200);
+    assert.equal(afterRefresh.json.nodes[0].id, "task-v2");
+    assert.equal(
+      workCalls,
+      callsAfterBgRefresh,
+      "Post-turn background refresh must keep /api/work warm with zero foreground miss",
+    );
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R8-6: telegram-bot buildChatMenuButtonPayload builds HTTPS web_app menu button and respects TELEGRAM_MENU_BUTTON_MODE=commands", () => {
+  const requireCjs = createRequire(import.meta.url);
+  const botPath = path.resolve(
+    GATEWAY_ROOT,
+    "../telegram-bot/telegram-bot.cjs",
+  );
+  const bot = requireCjs(botPath);
+
+  // 1. Unset or non-HTTPS OMOS_PUBLIC_URL -> null (disabled).
+  assert.equal(bot.buildChatMenuButtonPayload({ env: {} }), null);
+  assert.equal(
+    bot.buildChatMenuButtonPayload({
+      env: { OMOS_PUBLIC_URL: "http://insecure.example.com" },
+    }),
+    null,
+  );
+
+  // 2. Explicit commands opt-out -> null even when HTTPS OMOS_PUBLIC_URL is set.
+  assert.equal(
+    bot.buildChatMenuButtonPayload({
+      env: {
+        OMOS_PUBLIC_URL: "https://app.example.com/",
+        TELEGRAM_MENU_BUTTON_MODE: "commands",
+      },
+    }),
+    null,
+  );
+
+  // 3. Valid HTTPS OMOS_PUBLIC_URL with default branding -> "Open App".
+  assert.deepEqual(
+    bot.buildChatMenuButtonPayload({
+      env: { OMOS_PUBLIC_URL: "https://app.example.com/" },
+      branding: { companyName: "OmniSeed" },
+    }),
+    {
+      menu_button: {
+        type: "web_app",
+        text: "Open App",
+        web_app: { url: "https://app.example.com" },
+      },
+    },
+  );
+
+  // 4. Valid HTTPS OMOS_PUBLIC_URL with short custom brand name -> uses brand name.
+  assert.deepEqual(
+    bot.buildChatMenuButtonPayload({
+      env: { OMOS_PUBLIC_URL: "https://app.acme.example.com" },
+      branding: { companyName: "Acme Desk" },
+    }),
+    {
+      menu_button: {
+        type: "web_app",
+        text: "Acme Desk",
+        web_app: { url: "https://app.acme.example.com" },
+      },
+    },
+  );
+
+  // 5. Startup wires setChatMenuButton alongside setMyCommands (non-fatal catch).
+  const botSrc = fs.readFileSync(botPath, "utf8");
+  assert.ok(botSrc.includes('tgCall("setChatMenuButton", menuButtonPayload)'));
 });

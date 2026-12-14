@@ -1,9 +1,27 @@
 // The desktop transport lives independently of workspace React and agent turns.
 const desktop = document.getElementById("desktop"),
   retained = document.getElementById("retained"),
-  status = document.getElementById("connection");
+  status = document.getElementById("connection"),
+  wakingOverlay =
+    typeof document?.getElementById === "function"
+      ? document.getElementById("waking")
+      : null,
+  wakingDetail =
+    typeof document?.getElementById === "function"
+      ? document.getElementById("waking-detail")
+      : null;
 const endpoint = new URL("./websockify", import.meta.url);
 endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+const statusEndpoint = new URL("./status", import.meta.url);
+const WAKE_POLL_MS = 1800;
+const OFFLINE_POLL_MS = 3000;
+const WAKING_STATUSES = new Set([
+  "waking",
+  "starting",
+  "provisioning",
+  "sleeping",
+]);
+const READY_STATUSES = new Set(["ready", "running"]);
 let active = null,
   retryTimer,
   statusTimer,
@@ -12,7 +30,55 @@ let active = null,
   pausedByVisibility = false,
   failures = 0,
   lastFrameAt = 0,
+  connectGeneration = 0,
   RFB;
+
+function classifyBrowserStatus(body) {
+  if (!body || typeof body !== "object") {
+    return {
+      phase: "offline",
+      message:
+        "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+    };
+  }
+  const rawStatus =
+    typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
+  const rawMessage =
+    typeof body.message === "string" ? body.message.trim() : "";
+  if (
+    body.available === true ||
+    (READY_STATUSES.has(rawStatus) && body.available !== false)
+  ) {
+    return {
+      phase: "ready",
+      message: rawMessage || "Workspace browser available",
+    };
+  }
+  if (
+    body.waking === true ||
+    WAKING_STATUSES.has(rawStatus) ||
+    body.reason === "dedicated_browser_waking"
+  ) {
+    return {
+      phase: "waking",
+      message: rawMessage || "Waking your private browser...",
+    };
+  }
+  return {
+    phase: "offline",
+    message:
+      rawMessage ||
+      "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+  };
+}
+
+function setWakingOverlay(visible, detailText) {
+  if (!wakingOverlay) return;
+  wakingOverlay.hidden = !visible;
+  if (visible && wakingDetail && typeof detailText === "string" && detailText) {
+    wakingDetail.textContent = detailText;
+  }
+}
 const openVideoFrames = new Set();
 const trackedVideoDecoders = new Set();
 function closeHandle(value) {
@@ -326,6 +392,7 @@ function teardownAttempt(attempt, { retainFrame = true } = {}) {
 }
 function pauseViewer({ dispose = false } = {}) {
   stopped = true;
+  connectGeneration += 1;
   clearTimeout(retryTimer);
   clearTimeout(statusTimer);
   if (active) teardownAttempt(active, { retainFrame: !dispose });
@@ -365,6 +432,7 @@ function forceReconnect(requestId) {
   pausedByVisibility = false;
   stopped = false;
   failures = 0;
+  connectGeneration += 1;
   clearTimeout(retryTimer);
   if (active) teardownAttempt(active);
   parent.postMessage({ type: "omos.browser.reauthorize" }, location.origin);
@@ -375,9 +443,77 @@ function forceReconnect(requestId) {
   );
   void connect();
 }
+async function probeBrowserReadiness() {
+  if (typeof fetch !== "function") {
+    return { phase: "ready", message: "Workspace browser available" };
+  }
+  try {
+    const res = await fetch(statusEndpoint.href, {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (res.status === 401 || res.status === 403) {
+      return {
+        phase: "reauthorize",
+        message: "Restoring workspace session...",
+      };
+    }
+    if (!res.ok) {
+      return {
+        phase: "waking",
+        message: "Waking your private browser...",
+      };
+    }
+    const body = await res.json().catch(() => null);
+    return classifyBrowserStatus(body);
+  } catch {
+    return {
+      phase: "retry",
+      message: "Checking workspace browser...",
+    };
+  }
+}
 async function connect() {
   if (stopped || active) return;
   clearTimeout(retryTimer);
+  const myGen = ++connectGeneration;
+  const readiness = await probeBrowserReadiness();
+  if (stopped || active || myGen !== connectGeneration) return;
+  if (readiness.phase === "waking") {
+    failures = 0;
+    setWakingOverlay(
+      true,
+      readiness.message || "Waking your private browser...",
+    );
+    report("waking", readiness.message || "Waking your private browser...");
+    status.hidden = true;
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, WAKE_POLL_MS);
+    return;
+  }
+  if (readiness.phase === "offline") {
+    setWakingOverlay(false);
+    report(
+      "offline",
+      readiness.message ||
+        "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+    );
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, OFFLINE_POLL_MS);
+    return;
+  }
+  if (readiness.phase === "reauthorize") {
+    parent.postMessage({ type: "omos.browser.reauthorize" }, location.origin);
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, WAKE_POLL_MS);
+    return;
+  }
+  if (readiness.phase === "retry") {
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(connect, WAKE_POLL_MS);
+    return;
+  }
+  setWakingOverlay(false);
   const stage = document.createElement("div");
   stage.className = "desktop-attempt";
   stage.style.visibility = "hidden";
@@ -428,6 +564,7 @@ async function connect() {
             clearCanvas(sample);
             attempt.sample = null;
             stage.style.visibility = "visible";
+            setWakingOverlay(false);
             failures = 0;
             report("connected", "Connected to BrowserOS neo");
             return;

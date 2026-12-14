@@ -7,6 +7,62 @@ const prefix = "/api/browser/desktop/";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const ACTOR_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const DEFAULT_SURFACE_NAMESPACE = "omos-system";
+const WAKING_BROWSER_STATUSES = new Set([
+  "waking",
+  "starting",
+  "provisioning",
+  "sleeping",
+]);
+const READY_BROWSER_STATUSES = new Set(["ready", "running"]);
+
+export function classifyBrowserReadiness(payload) {
+  if (!payload || typeof payload !== "object") {
+    return {
+      phase: "offline",
+      ready: false,
+      waking: false,
+      message:
+        "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+    };
+  }
+  const rawStatus =
+    typeof payload.status === "string"
+      ? payload.status.trim().toLowerCase()
+      : "";
+  const rawMessage =
+    typeof payload.message === "string" ? payload.message.trim() : "";
+  if (
+    payload.available === true ||
+    (READY_BROWSER_STATUSES.has(rawStatus) && payload.available !== false)
+  ) {
+    return {
+      phase: "ready",
+      ready: true,
+      waking: false,
+      message: rawMessage || "Workspace browser available",
+    };
+  }
+  if (
+    payload.waking === true ||
+    WAKING_BROWSER_STATUSES.has(rawStatus) ||
+    payload.reason === "dedicated_browser_waking"
+  ) {
+    return {
+      phase: "waking",
+      ready: false,
+      waking: true,
+      message: rawMessage || "Waking your private browser...",
+    };
+  }
+  return {
+    phase: "offline",
+    ready: false,
+    waking: false,
+    message:
+      rawMessage ||
+      "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+  };
+}
 
 // RFC 6455 Section 7.4.1: status codes 1004, 1005, 1006, 1015, <1000, 1016-2999,
 // and >=5000 are reserved or invalid on the wire inside a Close frame.
@@ -633,9 +689,17 @@ export class WorkspaceBrowser {
       actorRole,
       wake,
     });
+    const resolvedStatus = resolved.available
+      ? "ready"
+      : resolved.waking
+        ? "waking"
+        : resolved.reason === "dedicated_browser_not_provisioned"
+          ? "sleeping"
+          : "offline";
     return {
       name: "BrowserOS neo",
       available: resolved.available,
+      status: resolvedStatus,
       ...(resolved.waking ? { waking: true } : {}),
       surface: "browser.desktop",
       dedicated: resolved.dedicated,
@@ -650,7 +714,7 @@ export class WorkspaceBrowser {
     return url.pathname.startsWith(prefix);
   }
 
-  async serve(req, res, url, { actorId = null } = {}) {
+  async serve(req, res, url, { actorId = null, actorRole = null } = {}) {
     if (req.method !== "GET") {
       res.writeHead(405).end();
       return;
@@ -665,8 +729,22 @@ export class WorkspaceBrowser {
         "x-content-type-options": "nosniff",
       });
       res.end(
-        `<!doctype html><html><head><meta charset="utf-8"><title>BrowserOS neo desktop</title><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#192c26}#desktop{position:absolute;inset:0}#retained,.desktop-attempt{position:absolute;inset:0;width:100%;height:100%}#retained{object-fit:contain;pointer-events:none}#connection{position:absolute;left:12px;bottom:12px;border-radius:8px;padding:7px 10px;background:#192c26df;color:#fafbf8;font:12px system-ui;pointer-events:none}[hidden]{display:none!important}</style></head><body><canvas id="retained" hidden></canvas><div id="desktop"></div><div id="connection" role="status" hidden>Connecting to BrowserOS neo…</div><script type="module" src="./viewer.js"></script></body></html>`,
+        `<!doctype html><html><head><meta charset="utf-8"><title>BrowserOS neo desktop</title><style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#192c26}#desktop{position:absolute;inset:0}#retained,.desktop-attempt{position:absolute;inset:0;width:100%;height:100%}#retained{object-fit:contain;pointer-events:none}#waking{position:absolute;inset:0;display:grid;place-items:center;padding:24px;background:#192c26;color:#eef4f0;font:14px/1.5 system-ui;text-align:center}#waking .card{display:inline-flex;flex-direction:column;align-items:center;gap:12px;max-width:340px;padding:22px 26px;border-radius:14px;background:#223831;border:1px solid #324d44}#waking .pulse{width:12px;height:12px;border-radius:999px;background:#7fd4a8;animation:omos-wake-pulse 1.5s ease-in-out infinite}#waking .title{font-size:15px;font-weight:500;margin:0}#waking .detail{font-size:12px;color:#b9cbc2;margin:0}@keyframes omos-wake-pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.4;transform:scale(.82)}}@media (prefers-reduced-motion:reduce){#waking .pulse{animation:none}}#connection{position:absolute;left:12px;bottom:12px;border-radius:8px;padding:7px 10px;background:#192c26df;color:#fafbf8;font:12px system-ui;pointer-events:none}[hidden]{display:none!important}</style></head><body><canvas id="retained" hidden></canvas><div id="desktop"></div><div id="waking" role="status" aria-live="polite" hidden><div class="card"><span class="pulse" aria-hidden="true"></span><p class="title">Waking your private browser...</p><p class="detail" id="waking-detail">Your private browser container is starting up. It will appear automatically as soon as it is ready.</p></div></div><div id="connection" role="status" hidden>Connecting to BrowserOS neo…</div><script type="module" src="./viewer.js"></script></body></html>`,
       );
+      return;
+    }
+    if (file === "status") {
+      const payload = await this.status({
+        actorId,
+        actorRole,
+        wake: url.searchParams.get("wake") === "1",
+      });
+      res.writeHead(200, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(JSON.stringify(payload));
       return;
     }
     if (file === "viewer.js") {

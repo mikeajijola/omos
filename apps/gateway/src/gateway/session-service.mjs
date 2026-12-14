@@ -1028,10 +1028,18 @@ export class SessionService extends EventEmitter {
     this._assertActorAccess(sessionId, actorId);
     const existing = this.sessionMeta.get(sessionId);
     const nowMs = Date.now();
-    const mode = titleMode === "manual" ? "manual" : "auto";
+    const cleanInput = deriveConversationTopicTitle(String(title || ""));
+    const mode =
+      titleMode === "manual"
+        ? "manual"
+        : titleMode === "auto"
+          ? "auto"
+          : cleanInput
+            ? "manual"
+            : "auto";
     let nextTitle = existing?.title || "";
     if (mode === "manual") {
-      const clean = deriveConversationTopicTitle(String(title || ""));
+      const clean = cleanInput;
       if (!clean) throw new Error("Enter a conversation title");
       nextTitle = clean;
     } else {
@@ -1041,7 +1049,7 @@ export class SessionService extends EventEmitter {
       });
       nextTitle =
         hydrated ||
-        deriveConversationTopicTitle(String(title || "")) ||
+        cleanInput ||
         existing?.title ||
         "Conversation";
     }

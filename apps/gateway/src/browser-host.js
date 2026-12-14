@@ -543,8 +543,49 @@ async function requestBridge(owner, data) {
 }
 let browserReconnectAckTimer = null,
   browserReconnectDeadlineTimer = null,
+  browserWakePollTimer = null,
   browserReconnectGeneration = 0,
   pendingBrowserReconnect = null;
+const BROWSER_WAKING_STATES = new Set([
+  "waking",
+  "starting",
+  "provisioning",
+  "sleeping",
+]);
+function classifyNativeBrowserReadiness(body) {
+  if (!body || typeof body !== "object") {
+    return { phase: "offline", ready: false, waking: false };
+  }
+  const rawStatus =
+    typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
+  if (
+    body.available === true ||
+    ((rawStatus === "ready" || rawStatus === "running") &&
+      body.available !== false)
+  ) {
+    return { phase: "ready", ready: true, waking: false };
+  }
+  if (
+    body.waking === true ||
+    BROWSER_WAKING_STATES.has(rawStatus) ||
+    body.reason === "dedicated_browser_waking"
+  ) {
+    return {
+      phase: "waking",
+      ready: false,
+      waking: true,
+      message: body.message || "Waking your private browser...",
+    };
+  }
+  return {
+    phase: "offline",
+    ready: false,
+    waking: false,
+    message:
+      body.message ||
+      "The workspace browser is offline. Start BrowserOS neo to reconnect.",
+  };
+}
 function emitBrowserStatus(owner, payload) {
   if (!owner?.frame?.isConnected) return;
   const normalized = {
@@ -567,8 +608,10 @@ function emitBrowserStatus(owner, payload) {
 function clearBrowserReconnectTimers() {
   clearTimeout(browserReconnectAckTimer);
   clearTimeout(browserReconnectDeadlineTimer);
+  clearTimeout(browserWakePollTimer);
   browserReconnectAckTimer = null;
   browserReconnectDeadlineTimer = null;
+  browserWakePollTimer = null;
   pendingBrowserReconnect = null;
 }
 function reloadBrowserSurface(owner) {
@@ -596,11 +639,11 @@ function reloadBrowserSurface(owner) {
   };
   updateBrowserLayers();
 }
-async function fetchNativeBrowserStatus() {
+async function fetchNativeBrowserStatus({ wake = false } = {}) {
   const response = await api("bridge", {
     method: "POST",
     body: JSON.stringify({
-      url: "/api/native/browser",
+      url: wake ? "/api/native/browser?wake=1" : "/api/native/browser",
       method: "GET",
       body: null,
     }),
@@ -613,9 +656,11 @@ async function fetchNativeBrowserStatus() {
   }
   return { ok: response.ok, status: response.status, body };
 }
-async function reconnectBrowser(owner) {
+async function reconnectBrowser(owner, { fromWakePoll = false } = {}) {
   if (owner !== current) return;
-  const my = ++browserReconnectGeneration;
+  const my = fromWakePoll
+    ? browserReconnectGeneration
+    : ++browserReconnectGeneration;
   clearBrowserReconnectTimers();
   if (window.__OMOS_HOST__.browserAvailable === false) {
     const message =
@@ -624,14 +669,29 @@ async function reconnectBrowser(owner) {
     emitBrowserStatus(owner, { status: "offline", message });
     return;
   }
-  emitBrowserStatus(owner, {
-    status: "connecting",
-    message: "Checking workspace browser…",
-  });
+  if (!fromWakePoll) {
+    emitBrowserStatus(owner, {
+      status: "connecting",
+      message: "Checking workspace browser…",
+    });
+  }
   try {
-    const result = await fetchNativeBrowserStatus();
+    const result = await fetchNativeBrowserStatus({ wake: !fromWakePoll });
     if (my !== browserReconnectGeneration || owner !== current) return;
-    if (!result.ok || result.body?.available === false) {
+    const readiness = classifyNativeBrowserReadiness(result.body);
+    if (result.ok && readiness.waking) {
+      emitBrowserStatus(owner, {
+        status: "waking",
+        message: readiness.message || "Waking your private browser...",
+      });
+      browserWakePollTimer = setTimeout(() => {
+        browserWakePollTimer = null;
+        if (my !== browserReconnectGeneration || owner !== current) return;
+        void reconnectBrowser(owner, { fromWakePoll: true });
+      }, 1800);
+      return;
+    }
+    if (!result.ok || !readiness.ready) {
       emitBrowserStatus(owner, {
         status: "offline",
         message:
@@ -697,7 +757,20 @@ async function reconnectBrowser(owner) {
     try {
       const check = await fetchNativeBrowserStatus();
       if (my !== browserReconnectGeneration || owner !== current) return;
-      if (!check.ok || check.body?.available === false) {
+      const readiness = classifyNativeBrowserReadiness(check.body);
+      if (check.ok && readiness.waking) {
+        emitBrowserStatus(owner, {
+          status: "waking",
+          message: readiness.message || "Waking your private browser...",
+        });
+        browserWakePollTimer = setTimeout(() => {
+          browserWakePollTimer = null;
+          if (my !== browserReconnectGeneration || owner !== current) return;
+          void reconnectBrowser(owner, { fromWakePoll: true });
+        }, 1800);
+        return;
+      }
+      if (!check.ok || !readiness.ready) {
         finalStatus = "offline";
         offlineMessage =
           check.body?.message ||
@@ -728,7 +801,7 @@ addEventListener("message", (event) => {
       browserReconnectAckTimer = null;
       pendingBrowserReconnect = null;
     }
-    if (["connected", "offline", "error"].includes(status)) {
+    if (["connected", "offline", "error", "waking"].includes(status)) {
       clearTimeout(browserReconnectDeadlineTimer);
       browserReconnectDeadlineTimer = null;
     }
@@ -740,9 +813,10 @@ addEventListener("message", (event) => {
         ? { width: framebuffer.width, height: framebuffer.height }
         : undefined;
     if (
-      ["connected", "connecting", "recovering", "offline", "error"].includes(
-        status,
-      ) &&
+      (status === "waking" ||
+        ["connected", "connecting", "recovering", "offline", "error"].includes(
+          status,
+        )) &&
       typeof message === "string"
     )
       emitBrowserStatus(browserSurface.owner, {

@@ -8363,7 +8363,11 @@ fn processQueuedPromptLoop(
             restore_recovery_source = false;
         }
 
-        var advertised_dynamic_tools = if (config.coordinator_mode) &.{} else try runtime_gateway_step.snapshotDynamicTools(arena, deps, &selected_dynamic_tools);
+        var advertised_dynamic_tools = if (config.coordinator_mode) &.{} else try @import("../../workspace/realisation_selection.zig").decorateBrowserRunDynamicTools(
+            arena,
+            try runtime_gateway_step.snapshotDynamicTools(arena, deps, &selected_dynamic_tools),
+            readonly_browser_lookup,
+        );
         var advertised_dynamic_tool_names = try arena.alloc([]const u8, advertised_dynamic_tools.len);
         for (advertised_dynamic_tools, 0..) |tool, index| advertised_dynamic_tool_names[index] = tool.name;
         var stream_result: runtime_gateway_step.StreamResult = undefined;

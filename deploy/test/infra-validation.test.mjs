@@ -1108,4 +1108,51 @@ describe("Caddyfile v2.8+ Clean Proxy Directives", () => {
     const pulumiVol = pulumiCaddy.properties.spec.template.spec.volumes.find((v) => v.name === "caddy-data");
     assert.equal(pulumiVol?.persistentVolumeClaim?.claimName, "caddy-data");
   });
+
+  it("sets Strict-Transport-Security (HSTS) on both employee and admin HTTPS site blocks across all 4 Caddyfiles", async () => {
+    const HSTS_LINE =
+      '\theader Strict-Transport-Security "max-age=31536000; includeSubDomains"';
+
+    function assertHstsInBothSites(text, label) {
+      const publicStart = text.indexOf("{$PUBLIC_HOST} {");
+      const adminStart = text.indexOf("{$ADMIN_HOST} {");
+      assert.ok(publicStart >= 0, `${label}: missing {$PUBLIC_HOST} site block`);
+      assert.ok(adminStart > publicStart, `${label}: missing {$ADMIN_HOST} site block`);
+      const publicBlock = text.slice(publicStart, adminStart);
+      const adminBlock = text.slice(adminStart);
+      assert.ok(
+        publicBlock.includes(HSTS_LINE),
+        `${label}: {$PUBLIC_HOST} block must include canonical HSTS header directive`,
+      );
+      assert.ok(
+        adminBlock.includes(HSTS_LINE),
+        `${label}: {$ADMIN_HOST} block must include canonical HSTS header directive`,
+      );
+    }
+
+    assertHstsInBothSites(
+      fs.readFileSync(path.join(DEPLOY_DIR, "docker", "Caddyfile"), "utf8"),
+      "deploy/docker/Caddyfile",
+    );
+
+    const cpDocs = parseYamlDocuments(
+      fs.readFileSync(path.join(DEPLOY_DIR, "k8s", "base", "control-plane.yaml"), "utf8"),
+      "deploy/k8s/base/control-plane.yaml",
+    );
+    const caddyCm = cpDocs.find((d) => d.kind === "ConfigMap" && d.metadata?.name === "caddy-config");
+    assertHstsInBothSites(caddyCm.data.Caddyfile, "deploy/k8s/base/control-plane.yaml");
+
+    const tfMain = fs.readFileSync(
+      path.join(TF_DIR, "modules", "omniseed-fleet-k8s", "main.tf"),
+      "utf8",
+    );
+    const tfMatch = /caddyfile = <<-CADDY\n([\s\S]*?)\n  CADDY/.exec(tfMain);
+    assertHstsInBothSites(tfMatch[1], "deploy/terraform/modules/omniseed-fleet-k8s/main.tf");
+
+    const { renderCaddyfile, resolveFleetConfig } = await import(path.join(PULUMI_DIR, "src", "k8s.ts"));
+    assertHstsInBothSites(
+      renderCaddyfile(resolveFleetConfig("hsts-check", { cloud: "kubernetes", publicHost: "app.example.com" })),
+      "deploy/pulumi/src/k8s.ts",
+    );
+  });
 });

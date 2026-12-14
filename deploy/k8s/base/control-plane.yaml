@@ -830,6 +830,7 @@ data:
 
     {$PUBLIC_HOST} {
     	encode zstd gzip
+    	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
     	redir /neo /neo/ permanent
 
     	# Strip any client-supplied actor identity headers at the edge before auth/proxying;
@@ -984,6 +985,7 @@ data:
     # host-only 8-hour `omos_admin_auth` cookie enforced by telegram-bot:8090).
     {$ADMIN_HOST} {
     	encode zstd gzip
+    	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 
     	# Strip any client-supplied actor identity headers on the admin origin as well.
     	request_header -X-Omos-Actor-Id

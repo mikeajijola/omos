@@ -406,7 +406,12 @@ pub fn validateToolCall(ctx: Context, arena: Allocator, call: ToolCall) !tool_co
             .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
             .runtime = mcpRuntimeCapabilities(ctx),
         }, arena, call.name, call.arguments_json)) {
-            .valid => |generation| .{ .valid = .{ .mcp_runtime_generation = generation } },
+            .valid => |generation| blk: {
+                if (try @import("../workspace/realisation_selection.zig").validateBrowserRunScript(arena, call.name, call.arguments_json)) |reason| {
+                    break :blk .{ .failure = reason };
+                }
+                break :blk .{ .valid = .{ .mcp_runtime_generation = generation } };
+            },
             .invalid => |reason| .{ .failure = reason },
             .not_available => .not_registered,
         };

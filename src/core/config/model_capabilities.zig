@@ -116,7 +116,127 @@ pub fn resolveCapabilities(model: []const u8, gateway_metadata: ?GatewayMetadata
 }
 
 pub fn capabilitiesForModel(model: []const u8) Capabilities {
-    return .{ .intrinsic_fast = std.mem.endsWith(u8, model, "-fast") };
+    const native_images = supportsNativeImageInput(model);
+    return .{
+        .intrinsic_fast = std.mem.endsWith(u8, model, "-fast"),
+        .supports_vision = native_images,
+        .supports_file_input = native_images,
+        .image_input_support = if (native_images) .native else .unknown,
+    };
+}
+
+/// Fallback capabilities for configured OpenAI-compatible providers when a
+/// model is omitted from explicit `model_metadata`. Preserves opaque model
+/// naming (no `-fast` inference) while recognizing known native-vision
+/// multimodal model families so image attachments do not fail closed with
+/// `ModelImageCapabilityUnavailable`.
+pub fn configuredFallbackCapabilities(model: []const u8) Capabilities {
+    if (!supportsNativeImageInput(model)) return .{};
+    return .{
+        .supports_vision = true,
+        .supports_file_input = true,
+        .image_input_support = .native,
+    };
+}
+
+/// Returns true when `model` (bare or provider-prefixed, such as
+/// `gemini-2.5-pro`, `google/gemini-2.5-pro`, `vertex/gemini-2.5-flash`,
+/// `anthropic/claude-4-sonnet`, or `openai/gpt-4o`) belongs to a known
+/// natively multimodal chat model family that accepts inline image input.
+/// Text-only, embedding, audio-only, and unknown models return false.
+pub fn supportsNativeImageInput(model: []const u8) bool {
+    const trimmed = std.mem.trim(u8, model, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    const base = if (std.mem.findScalarLast(u8, trimmed, '/')) |slash|
+        trimmed[slash + 1 ..]
+    else
+        trimmed;
+    if (base.len == 0) return false;
+
+    for ([_][]const u8{
+        "embedding",
+        "whisper",
+        "imagen",
+        "veo",
+        "moderation",
+        "davinci",
+        "babbage",
+        "curie",
+        "ada",
+    }) |excluded| {
+        if (containsAsciiIgnoreCase(base, excluded)) return false;
+    }
+    if (startsWithAsciiIgnoreCase(base, "tts-") or containsAsciiIgnoreCase(base, "-tts")) {
+        return false;
+    }
+
+    // Google Gemini multimodal families (1.5+, 2.0+, 2.5+, 3+, 4+, exp, vision).
+    if (startsWithAsciiIgnoreCase(base, "gemini-")) {
+        if (startsWithAsciiIgnoreCase(base, "gemini-1.0-pro")) {
+            return containsAsciiIgnoreCase(base, "vision");
+        }
+        return startsWithAsciiIgnoreCase(base, "gemini-2.5") or
+            startsWithAsciiIgnoreCase(base, "gemini-2.0") or
+            startsWithAsciiIgnoreCase(base, "gemini-1.5") or
+            startsWithAsciiIgnoreCase(base, "gemini-3") or
+            startsWithAsciiIgnoreCase(base, "gemini-4") or
+            startsWithAsciiIgnoreCase(base, "gemini-exp") or
+            startsWithAsciiIgnoreCase(base, "gemini-flash") or
+            startsWithAsciiIgnoreCase(base, "gemini-pro-vision") or
+            startsWithAsciiIgnoreCase(base, "gemini-pro-latest");
+    }
+
+    // Anthropic Claude 3, 4, and 5 multimodal families.
+    if (startsWithAsciiIgnoreCase(base, "claude-")) {
+        return startsWithAsciiIgnoreCase(base, "claude-3") or
+            startsWithAsciiIgnoreCase(base, "claude-4") or
+            startsWithAsciiIgnoreCase(base, "claude-sonnet-4") or
+            startsWithAsciiIgnoreCase(base, "claude-opus-4") or
+            startsWithAsciiIgnoreCase(base, "claude-haiku-4") or
+            startsWithAsciiIgnoreCase(base, "claude-sonnet-5") or
+            startsWithAsciiIgnoreCase(base, "claude-opus-5") or
+            startsWithAsciiIgnoreCase(base, "claude-haiku-5");
+    }
+
+    // OpenAI GPT-4o, GPT-4.1, GPT-4.5, GPT-4-turbo/vision, GPT-5, o1, o3, o4.
+    if (startsWithAsciiIgnoreCase(base, "gpt-4o") or
+        startsWithAsciiIgnoreCase(base, "chatgpt-4o") or
+        startsWithAsciiIgnoreCase(base, "gpt-4.1") or
+        startsWithAsciiIgnoreCase(base, "gpt-4.5") or
+        startsWithAsciiIgnoreCase(base, "gpt-4-turbo") or
+        startsWithAsciiIgnoreCase(base, "gpt-4-vision") or
+        startsWithAsciiIgnoreCase(base, "gpt-5"))
+    {
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(base, "o3") or startsWithAsciiIgnoreCase(base, "o3-")) {
+        return !startsWithAsciiIgnoreCase(base, "o3-mini");
+    }
+    if (std.ascii.eqlIgnoreCase(base, "o4") or startsWithAsciiIgnoreCase(base, "o4-")) {
+        return true;
+    }
+    if (std.ascii.eqlIgnoreCase(base, "o1") or startsWithAsciiIgnoreCase(base, "o1-")) {
+        return !startsWithAsciiIgnoreCase(base, "o1-mini") and
+            !startsWithAsciiIgnoreCase(base, "o1-preview");
+    }
+
+    return false;
+}
+
+fn startsWithAsciiIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    const last_start = haystack.len - needle.len;
+    var index: usize = 0;
+    while (index <= last_start) : (index += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[index .. index + needle.len], needle)) return true;
+    }
+    return false;
 }
 
 pub fn resolveForApp(comptime App: type, app: *App, model: []const u8) Capabilities {
@@ -410,4 +530,80 @@ test "configured reasoning selection rejects undeclared effort instead of silent
     try std.testing.expect(default.reasoning == null);
     const legacy = try resolveUltrafastProviderOptions(.{}, custom, "opaque-model", types.ReasoningEffort.literal("low"), false, false);
     try std.testing.expect(legacy.reasoning == null);
+}
+
+test "native multimodal model families advertise native image support while text-only models stay unknown" {
+    const native_models = [_][]const u8{
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-2.0-flash",
+        "gemini-3-pro",
+        "gemini-4-neon",
+        "google/gemini-2.5-pro",
+        "vertex/gemini-2.5-pro",
+        "gemini/gemini-2.5-flash",
+        "models/gemini-2.5-pro",
+        "claude-3-5-sonnet",
+        "claude-3.7-sonnet",
+        "claude-4-sonnet",
+        "anthropic/claude-opus-4.6",
+        "anthropic/claude-sonnet-4",
+        "gpt-4o",
+        "gpt-4o-mini",
+        "openai/gpt-4o",
+        "gpt-4.1",
+        "openai/gpt-4.1-mini",
+        "gpt-5",
+        "openai/gpt-5.4",
+        "o3",
+        "openai/o3-pro",
+        "o4-mini",
+        "openai/o4-mini",
+    };
+    for (native_models) |id| {
+        try std.testing.expect(supportsNativeImageInput(id));
+        const generic = capabilitiesForModel(id);
+        try std.testing.expect(generic.supports_vision);
+        try std.testing.expect(generic.supports_file_input);
+        try std.testing.expectEqual(ImageInputSupport.native, generic.image_input_support);
+        const configured = configuredFallbackCapabilities(id);
+        try std.testing.expect(configured.supports_vision);
+        try std.testing.expect(configured.supports_file_input);
+        try std.testing.expectEqual(ImageInputSupport.native, configured.image_input_support);
+        try std.testing.expect(!configured.intrinsic_fast);
+    }
+
+    const non_vision_or_unknown = [_][]const u8{
+        "provider/unknown",
+        "zai/glm-4.6",
+        "moonshotai/kimi-k3",
+        "gpt-3.5-turbo",
+        "gpt-4",
+        "o1-mini",
+        "o1-preview",
+        "o3-mini",
+        "claude-2.1",
+        "claude-instant-1.2",
+        "anthropic/claude-any",
+        "gemini-1.0-pro",
+        "gemini-embedding-001",
+        "text-embedding-3-large",
+        "deepseek-chat",
+        "llama-3-8b",
+        "missing-fast",
+    };
+    for (non_vision_or_unknown) |id| {
+        try std.testing.expect(!supportsNativeImageInput(id));
+        try std.testing.expectEqual(ImageInputSupport.unknown, capabilitiesForModel(id).image_input_support);
+        try std.testing.expectEqual(ImageInputSupport.unknown, configuredFallbackCapabilities(id).image_input_support);
+    }
+
+    // Authoritative catalog metadata can still explicitly disable vision.
+    const explicit_off = resolveCapabilities("gemini-2.5-pro", .{
+        .supports_vision = false,
+        .supports_file_input = false,
+    });
+    try std.testing.expect(!explicit_off.supports_vision);
+    try std.testing.expectEqual(ImageInputSupport.non_native, explicit_off.image_input_support);
 }
