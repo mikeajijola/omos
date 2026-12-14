@@ -23,26 +23,41 @@ import { scheduleBridge } from "./schedule-bridge.mjs";
 import { WorkspaceProfile } from "./local-profile.mjs";
 import {
   SUMMARY_INTENT_MAX_CHARS,
+  SUMMARY_LARGE_LIST_MAX_EVIDENCE_PATHS,
+  SUMMARY_LARGE_LIST_THRESHOLD,
   SUMMARY_MAX_EVIDENCE_PATHS,
   SUMMARY_MAX_HISTORY_FILES,
   SUMMARY_MAX_STEPS,
+  SUMMARY_PREVIEW_MAX_CHARS,
   SUMMARY_STEP_LABEL_MAX_CHARS,
+  SUMMARY_TITLE_MAX_CHARS,
   formatWorkTitle,
   parseWorkQueryOptions,
   resolveWorkStatus,
   resolveWorkSteps,
   sanitizeWorkObjective,
   selectSummaryTasks,
+  shouldBypassContractsCache,
   shouldBypassWorkCache,
   trimWorkAmendments,
+  trimWorkSummaryNode,
   trimWorkText,
 } from "./gateway/work-status.mjs";
+import {
+  DEFAULT_FINGERPRINT_CACHE_TTL_MS,
+  createFingerprintReadCache,
+  fossilFingerprint,
+} from "./gateway/fossil-fingerprint.mjs";
 import { handlePersonalDocumentsRequest } from "./gateway/personal-documents.mjs";
 import { handleWorkspaceExportRequest } from "./gateway/workspace-export.mjs";
-import { buildActorContractsPayload } from "./gateway/contracts-catalog.mjs";
+import {
+  buildActorContractsPayload,
+  invalidateCompanyContractsCache,
+} from "./gateway/contracts-catalog.mjs";
 import {
   pruneUiHostLogs,
   refreshProvisionedActorMcpConfigs,
+  resolveActorHomePaths,
 } from "./gateway/actor-workspace.mjs";
 const execFileAsync = promisify(execFile);
 const root = path.resolve(import.meta.dirname, "..");
@@ -770,6 +785,8 @@ export async function createApplication({
   idleTimeoutMs = undefined,
   busyRetryDelayMs = null,
   actorBrowserMcpResolver = null,
+  now = () => Date.now(),
+  buildContractsPayload = buildActorContractsPayload,
 }) {
   // Ensure existing scoped actor homes point browseros-neo at this gateway's
   // loopback per-actor MCP proxy instead of a stale localhost:9010 endpoint.
@@ -891,41 +908,25 @@ export async function createApplication({
     Number.isFinite(parsedWorkCacheMs) &&
     parsedWorkCacheMs >= 0
       ? parsedWorkCacheMs
-      : 10000;
-  const workCache = {
-    scopes: new Map(),
+      : DEFAULT_FINGERPRINT_CACHE_TTL_MS;
+  const workCache = createFingerprintReadCache({
     ttlMs: workCacheTtlMs,
-    getScope(scopeKey) {
-      let bucket = this.scopes.get(scopeKey);
-      if (bucket) {
-        this.scopes.delete(scopeKey);
-        this.scopes.set(scopeKey, bucket);
-        return bucket;
-      }
-      bucket = { entry: null, inFlight: null, version: 0 };
-      this.scopes.set(scopeKey, bucket);
-      while (this.scopes.size > 10000) {
-        this.scopes.delete(this.scopes.keys().next().value);
-      }
-      return bucket;
-    },
-    invalidate(scopeKey = null) {
-      if (scopeKey) {
-        const bucket = this.scopes.get(scopeKey);
-        if (bucket) {
-          bucket.version += 1;
-          bucket.entry = null;
-          bucket.inFlight = null;
-        }
-        return;
-      }
-      for (const bucket of this.scopes.values()) {
-        bucket.version += 1;
-        bucket.entry = null;
-        bucket.inFlight = null;
-      }
-    },
-  };
+    maxScopes: 10000,
+    now,
+  });
+  const parsedContractsCacheMs = Number(env.OMOS_CONTRACTS_CACHE_MS);
+  const contractsCacheTtlMs =
+    env.OMOS_CONTRACTS_CACHE_MS !== undefined &&
+    env.OMOS_CONTRACTS_CACHE_MS !== "" &&
+    Number.isFinite(parsedContractsCacheMs) &&
+    parsedContractsCacheMs >= 0
+      ? parsedContractsCacheMs
+      : DEFAULT_FINGERPRINT_CACHE_TTL_MS;
+  const contractsCache = createFingerprintReadCache({
+    ttlMs: contractsCacheTtlMs,
+    maxScopes: 10000,
+    now,
+  });
   const parsedSnapshotCacheMs = Number(env.OMOS_SNAPSHOT_CACHE_MS);
   const snapshotCacheTtlMs =
     env.OMOS_SNAPSHOT_CACHE_MS !== undefined &&
@@ -999,6 +1000,8 @@ export async function createApplication({
   };
   const invalidateReadCaches = () => {
     workCache.invalidate();
+    contractsCache.invalidate();
+    invalidateCompanyContractsCache();
     nativeSnapshotCache.invalidate();
     sessions.invalidateSnapshotCache?.();
   };
@@ -1773,13 +1776,17 @@ export async function createApplication({
       }
       if (req.method === "GET" && url.pathname === "/api/contracts") {
         return await handleContractsRequest({
+          req,
           res,
+          url,
           requestActor,
           isAdminOrigin: adminRequest,
           project,
           gateway,
           native,
           nativeSnapshotCache,
+          contractsCache,
+          buildContractsPayload,
           env,
         });
       }
@@ -2096,6 +2103,8 @@ export async function createApplication({
             profile,
             background,
             workCache,
+            contractsCache,
+            buildContractsPayload,
             nativeSnapshotCache,
             bootstrapMetaCache,
             gateway,
@@ -2285,6 +2294,8 @@ async function routeBridge({
   profile,
   background,
   workCache,
+  contractsCache = null,
+  buildContractsPayload = buildActorContractsPayload,
   nativeSnapshotCache = null,
   bootstrapMetaCache = null,
   gateway,
@@ -2842,11 +2853,8 @@ async function routeBridge({
     const isScoped = Boolean(
       requestActor.isScopedEmployee && requestActor.actorId,
     );
+    const scopedActorId = isScoped ? requestActor.actorId : null;
     const actorScope = isScoped ? requestActor.actorId : "__owner__";
-    const scopeCache =
-      workCache && typeof workCache.getScope === "function"
-        ? workCache.getScope(actorScope)
-        : workCache;
     const hasActiveWorkers = [...background.workers.values()].some((w) =>
       ["queued", "starting", "running"].includes(w.record?.state),
     );
@@ -2863,321 +2871,344 @@ async function routeBridge({
       !queryOpts.detailId &&
       !queryOpts.includeHistory &&
       !queryOpts.hasExplicitLimit;
-    const ttlMs = workCache?.ttlMs ?? 0;
-    const now = Date.now();
-    let entry =
-      !fresh &&
-      isDefaultSummary &&
-      ttlMs > 0 &&
-      scopeCache?.entry &&
-      scopeCache.entry.expiresAt > now
-        ? scopeCache.entry
-        : null;
-    if (!entry) {
-      if (!fresh && isDefaultSummary && ttlMs > 0 && scopeCache?.inFlight) {
-        entry = await scopeCache.inFlight;
-      } else {
-        const version = scopeCache?.version ?? 0;
-        const compute = (async () => {
-          const scopedActorId = isScoped ? requestActor.actorId : null;
-          const useActorIsolation = Boolean(
-            scopedActorId && native?.hasIsolatedActorRuntime?.(scopedActorId),
-          );
-          const [state, allSessions] = await Promise.all([
-            nativeSnapshotCache
-              ? nativeSnapshotCache.get("fossil.status", {
-                  fresh,
-                  actorId: scopedActorId,
-                })
-              : native.request(
-                  "snapshot",
-                  { action: "fossil.status" },
-                  useActorIsolation ? { actorId: scopedActorId } : {},
-                ),
-            sessions.list(
-              isScoped
-                ? { actorId: requestActor.actorId, fresh }
-                : { fresh },
+    const queryKey = `d=${queryOpts.detailId || ""}|h=${queryOpts.includeHistory ? 1 : 0}|l=${queryOpts.hasExplicitLimit ? queryOpts.completedLimit : "def"}`;
+    const baseHomeDir = env?.HOME || os.homedir();
+    const actorPaths = resolveActorHomePaths({
+      actorId: scopedActorId,
+      baseHomeDir,
+    });
+    const companyRepoPath =
+      gateway?.companyControlPlane?.companyRepoPath ||
+      env?.OMOS_COMPANY_FOSSIL_PATH ||
+      path.join(actorPaths.baseHomeDir, ".fx", "instances", "company.fossil");
+    const workFp = fossilFingerprint(actorPaths.homeDir, companyRepoPath);
+
+    const computeWorkEntry = async ({ fingerprintChanged = false } = {}) => {
+      const effectiveFresh = fresh || fingerprintChanged;
+      const useActorIsolation = Boolean(
+        scopedActorId && native?.hasIsolatedActorRuntime?.(scopedActorId),
+      );
+      const [state, allSessions] = await Promise.all([
+        nativeSnapshotCache
+          ? nativeSnapshotCache.get("fossil.status", {
+              fresh: effectiveFresh,
+              actorId: scopedActorId,
+            })
+          : native.request(
+              "snapshot",
+              { action: "fossil.status" },
+              useActorIsolation ? { actorId: scopedActorId } : {},
             ),
-          ]);
-          const sessionByHash = new Map(
-            allSessions.map((s) => [sha(s.id), s.id]),
-          );
-          const sessionIdSet = new Set(allSessions.map((s) => s.id));
-          const sessionFor = (hashOrId) =>
-            sessionByHash.get(hashOrId) ||
-            (sessionIdSet.has(hashOrId) ? hashOrId : undefined);
-          const isSharedCompanyTask = (task) =>
-            task?.visibility === "company" ||
-            task?.shared === true ||
-            task?.definition?.visibility === "company" ||
-            task?.definition?.shared === true;
-          // When the actor has a dedicated isolated personal.fossil runtime,
-          // every task in `state.tasks` already belongs exclusively to that
-          // actor. Otherwise (legacy shared fossil), strictly filter by owned
-          // sessions or explicit company-visibility tasks.
-          const visibleTasks =
-            isScoped && !useActorIsolation
-              ? (state.tasks || []).filter(
-                  (task) =>
-                    Boolean(sessionFor(task.session)) ||
-                    isSharedCompanyTask(task),
-                )
-              : state.tasks || [];
-          const files = state.files || [];
-          const evidenceIndex = buildEvidenceIndex(files);
-          const resolvedEntries = visibleTasks.map((task) => {
-            const conversationId = sessionFor(task.session);
-            const worker = background.workers.get(task.id) || null;
-            const liveSession = conversationId
-              ? sessions.bySession.get(conversationId) || null
-              : null;
-            const resolvedStatus = resolveWorkStatus({
-              task,
-              worker,
-              liveSession,
-              liveChecked: true,
-            });
-            return { task, conversationId, worker, resolvedStatus };
+        sessions.list(
+          isScoped
+            ? { actorId: requestActor.actorId, fresh: effectiveFresh }
+            : { fresh: effectiveFresh },
+        ),
+      ]);
+      const sessionByHash = new Map(allSessions.map((s) => [sha(s.id), s.id]));
+      const sessionIdSet = new Set(allSessions.map((s) => s.id));
+      const sessionFor = (hashOrId) =>
+        sessionByHash.get(hashOrId) ||
+        (sessionIdSet.has(hashOrId) ? hashOrId : undefined);
+      const isSharedCompanyTask = (task) =>
+        task?.visibility === "company" ||
+        task?.shared === true ||
+        task?.definition?.visibility === "company" ||
+        task?.definition?.shared === true;
+      // When the actor has a dedicated isolated personal.fossil runtime,
+      // every task in `state.tasks` already belongs exclusively to that
+      // actor. Otherwise (legacy shared fossil), strictly filter by owned
+      // sessions or explicit company-visibility tasks.
+      const visibleTasks =
+        isScoped && !useActorIsolation
+          ? (state.tasks || []).filter(
+              (task) =>
+                Boolean(sessionFor(task.session)) || isSharedCompanyTask(task),
+            )
+          : state.tasks || [];
+      const files = state.files || [];
+      const evidenceIndex = buildEvidenceIndex(files);
+      const resolvedEntries = visibleTasks.map((task) => {
+        const conversationId = sessionFor(task.session);
+        const worker = background.workers.get(task.id) || null;
+        const liveSession = conversationId
+          ? sessions.bySession.get(conversationId) || null
+          : null;
+        const resolvedStatus = resolveWorkStatus({
+          task,
+          worker,
+          liveSession,
+          liveChecked: true,
+        });
+        return { task, conversationId, worker, resolvedStatus };
+      });
+
+      const isSummaryMode = !queryOpts.detailId && !queryOpts.includeHistory;
+      let selectedEntries = resolvedEntries;
+      let totalTasks = resolvedEntries.length;
+      let omittedCompletedTasks = 0;
+
+      if (queryOpts.detailId) {
+        const targetId = queryOpts.detailId;
+        selectedEntries = resolvedEntries.filter(
+          ({ task }) => task.id === targetId,
+        );
+      } else if (isSummaryMode) {
+        const summarySelection = selectSummaryTasks(resolvedEntries, {
+          completedLimit: queryOpts.completedLimit,
+          includeHistory: false,
+        });
+        selectedEntries = summarySelection.selected;
+        totalTasks = summarySelection.totalTasks;
+        omittedCompletedTasks = summarySelection.omittedCompletedTasks;
+      }
+
+      const isLargeSummaryList =
+        isSummaryMode && selectedEntries.length > SUMMARY_LARGE_LIST_THRESHOLD;
+      const maxHistoryPerTask = isLargeSummaryList
+        ? 0
+        : isSummaryMode
+          ? SUMMARY_MAX_HISTORY_FILES
+          : 25;
+      const maxEvidencePerTask = isLargeSummaryList
+        ? SUMMARY_LARGE_LIST_MAX_EVIDENCE_PATHS
+        : SUMMARY_MAX_EVIDENCE_PATHS;
+      const taskEvidenceMap = new Map();
+      const ownedDeliverablePaths = new Set();
+      const referencedDeliverablePaths = new Set();
+      if (isScoped && !useActorIsolation) {
+        // Preserve scoped deliverable visibility across owned tasks.
+        for (const { task } of resolvedEntries) {
+          const ep = collectTaskEvidence(task, evidenceIndex, {
+            maxHistory: 0,
+            deliverablesOnly: true,
           });
-
-          const isSummaryMode =
-            !queryOpts.detailId && !queryOpts.includeHistory;
-          let selectedEntries = resolvedEntries;
-          let totalTasks = resolvedEntries.length;
-          let omittedCompletedTasks = 0;
-
-          if (queryOpts.detailId) {
-            const targetId = queryOpts.detailId;
-            selectedEntries = resolvedEntries.filter(
-              ({ task }) => task.id === targetId,
-            );
-          } else if (isSummaryMode) {
-            const summarySelection = selectSummaryTasks(resolvedEntries, {
-              completedLimit: queryOpts.completedLimit,
-              includeHistory: false,
-            });
-            selectedEntries = summarySelection.selected;
-            totalTasks = summarySelection.totalTasks;
-            omittedCompletedTasks = summarySelection.omittedCompletedTasks;
+          for (const p of ep) ownedDeliverablePaths.add(p);
+        }
+      }
+      for (const { task } of selectedEntries) {
+        const fullEvidencePaths = collectTaskEvidence(task, evidenceIndex, {
+          maxHistory: maxHistoryPerTask,
+          deliverablesOnly: isLargeSummaryList,
+        });
+        const effectiveEvidencePaths = isSummaryMode
+          ? fullEvidencePaths.slice(0, maxEvidencePerTask)
+          : fullEvidencePaths;
+        taskEvidenceMap.set(task.id, effectiveEvidencePaths);
+        for (const ep of effectiveEvidencePaths) {
+          if (ep.startsWith("documents/") || ep.startsWith("artifacts/")) {
+            referencedDeliverablePaths.add(ep);
           }
+        }
+      }
 
-          const maxHistoryPerTask = isSummaryMode
-            ? SUMMARY_MAX_HISTORY_FILES
-            : 25;
-          const taskEvidenceMap = new Map();
-          const ownedDeliverablePaths = new Set();
-          const referencedDeliverablePaths = new Set();
-          if (isScoped && !useActorIsolation) {
-            // Preserve scoped deliverable visibility across owned tasks.
-            for (const { task } of resolvedEntries) {
-              const ep = collectTaskEvidence(task, evidenceIndex, {
-                maxHistory: 0,
-                deliverablesOnly: true,
-              });
-              for (const p of ep) ownedDeliverablePaths.add(p);
-            }
-          }
-          for (const { task } of selectedEntries) {
-            const fullEvidencePaths = collectTaskEvidence(task, evidenceIndex, {
-              maxHistory: maxHistoryPerTask,
-            });
-            const effectiveEvidencePaths = isSummaryMode
-              ? fullEvidencePaths.slice(0, SUMMARY_MAX_EVIDENCE_PATHS)
-              : fullEvidencePaths;
-            taskEvidenceMap.set(task.id, effectiveEvidencePaths);
-            for (const ep of effectiveEvidencePaths) {
-              if (
-                ep.startsWith("documents/") ||
-                ep.startsWith("artifacts/")
-              ) {
-                referencedDeliverablePaths.add(ep);
-              }
-            }
-          }
-
-          const isSharedDeliverable = (file) =>
-            file.startsWith("documents/shared/") ||
-            file.startsWith("artifacts/shared/");
-          const allVisibleArtifacts =
-            isScoped && !useActorIsolation
-              ? evidenceIndex.deliverables.filter(
-                  (file) =>
-                    ownedDeliverablePaths.has(file) ||
-                    isSharedDeliverable(file),
-                )
-              : evidenceIndex.deliverables;
-          const artifactIdFor = (file) => `artifact-${sha(file).slice(0, 16)}`;
-
-          let artifactFiles = allVisibleArtifacts;
-          if (queryOpts.detailId) {
-            const targetId = queryOpts.detailId;
-            artifactFiles = allVisibleArtifacts.filter(
+      const isSharedDeliverable = (file) =>
+        file.startsWith("documents/shared/") ||
+        file.startsWith("artifacts/shared/");
+      const allVisibleArtifacts =
+        isScoped && !useActorIsolation
+          ? evidenceIndex.deliverables.filter(
               (file) =>
-                referencedDeliverablePaths.has(file) ||
-                file === targetId ||
-                artifactIdFor(file) === targetId,
-            );
-          } else if (
-            isSummaryMode &&
-            allVisibleArtifacts.length > queryOpts.artifactLimit
-          ) {
-            const kept = new Set();
-            const picked = [];
-            for (const file of allVisibleArtifacts) {
-              if (referencedDeliverablePaths.has(file) && !kept.has(file)) {
-                kept.add(file);
-                picked.push(file);
-              }
-            }
-            const remainingSlots = Math.max(
-              0,
-              queryOpts.artifactLimit - picked.length,
-            );
-            if (remainingSlots > 0) {
-              for (
-                let i = allVisibleArtifacts.length - 1;
-                i >= 0 && picked.length < queryOpts.artifactLimit;
-                i--
-              ) {
-                const file = allVisibleArtifacts[i];
-                if (!kept.has(file)) {
-                  kept.add(file);
-                  picked.push(file);
-                }
-              }
-            }
-            artifactFiles = picked;
-          }
+                ownedDeliverablePaths.has(file) || isSharedDeliverable(file),
+            )
+          : evidenceIndex.deliverables;
+      const artifactIdFor = (file) => `artifact-${sha(file).slice(0, 16)}`;
 
-          const artifactIdByPath = new Map(
-            artifactFiles.map((file) => [file, artifactIdFor(file)]),
-          );
-          const nodes = selectedEntries.map(
-            ({ task, conversationId, worker, resolvedStatus }) => {
-              const evidencePaths = taskEvidenceMap.get(task.id) || [];
-              const evidence = evidencePaths.map(
-                (file) => artifactIdByPath.get(file) || file,
-              );
-              const rawObjective = String(task?.definition?.objective || "");
-              const cleanObjective =
-                sanitizeWorkObjective(rawObjective) || rawObjective.trim();
-              const cleanTitle =
-                formatWorkTitle(rawObjective, 140) ||
-                rawObjective.slice(0, 140) ||
-                "Workspace task";
-              const rawSteps = resolveWorkSteps({
+      let artifactFiles = allVisibleArtifacts;
+      if (queryOpts.detailId) {
+        const targetId = queryOpts.detailId;
+        artifactFiles = allVisibleArtifacts.filter(
+          (file) =>
+            referencedDeliverablePaths.has(file) ||
+            file === targetId ||
+            artifactIdFor(file) === targetId,
+        );
+      } else if (
+        isSummaryMode &&
+        allVisibleArtifacts.length > queryOpts.artifactLimit
+      ) {
+        const kept = new Set();
+        const picked = [];
+        for (const file of allVisibleArtifacts) {
+          if (referencedDeliverablePaths.has(file) && !kept.has(file)) {
+            kept.add(file);
+            picked.push(file);
+          }
+        }
+        const remainingSlots = Math.max(
+          0,
+          queryOpts.artifactLimit - picked.length,
+        );
+        if (remainingSlots > 0) {
+          for (
+            let i = allVisibleArtifacts.length - 1;
+            i >= 0 && picked.length < queryOpts.artifactLimit;
+            i--
+          ) {
+            const file = allVisibleArtifacts[i];
+            if (!kept.has(file)) {
+              kept.add(file);
+              picked.push(file);
+            }
+          }
+        }
+        artifactFiles = picked;
+      }
+
+      const artifactIdByPath = new Map(
+        artifactFiles.map((file) => [file, artifactIdFor(file)]),
+      );
+      const nodes = selectedEntries.map(
+        ({ task, conversationId, worker, resolvedStatus }) => {
+          const evidencePaths = taskEvidenceMap.get(task.id) || [];
+          const evidence = isLargeSummaryList
+            ? []
+            : evidencePaths.map((file) => artifactIdByPath.get(file) || file);
+          const rawObjective = String(task?.definition?.objective || "");
+          const cleanObjective =
+            sanitizeWorkObjective(rawObjective) || rawObjective.trim();
+          const titleLimit = isLargeSummaryList
+            ? 80
+            : isSummaryMode
+              ? SUMMARY_TITLE_MAX_CHARS
+              : 140;
+          const cleanTitle =
+            formatWorkTitle(rawObjective, titleLimit) ||
+            rawObjective.slice(0, titleLimit) ||
+            "Workspace task";
+          const skipCompactListDetails = isLargeSummaryList;
+          const rawSteps = skipCompactListDetails
+            ? []
+            : resolveWorkSteps({
                 task,
                 resolvedStatus,
                 worker,
               });
-              const steps = isSummaryMode
-                ? rawSteps.slice(0, SUMMARY_MAX_STEPS).map((step) => ({
-                    ...step,
-                    label: trimWorkText(
-                      step.label,
-                      SUMMARY_STEP_LABEL_MAX_CHARS,
-                    ),
-                  }))
-                : rawSteps;
-              const amendments = isSummaryMode
-                ? trimWorkAmendments(task.amendments || [])
-                : task.amendments || [];
-              const intent = isSummaryMode
-                ? trimWorkText(cleanObjective, SUMMARY_INTENT_MAX_CHARS)
-                : cleanObjective;
-              return {
-                id: task.id,
-                kind: "work",
-                source: "omos",
-                title: cleanTitle,
-                createdAt: new Date(
-                  task.created_at_ms || Date.now(),
-                ).toISOString(),
-                metadata: {},
-                content: {
-                  intent,
-                  contractVersion: task.definition?.version ?? 1,
-                  schedulable:
-                    !task.parent_task_id &&
-                    !["accepted", "publication_pending", "conflict"].includes(
-                      task.state,
-                    ),
-                  amendments,
-                  evidencePaths,
-                  status: resolvedStatus,
-                  conversationId,
-                  steps,
-                  evidence,
-                  outcomes: [],
-                  owner: "omos",
-                },
-              };
-            },
-          );
-          const artifactTimestamp = new Date().toISOString();
-          for (const file of artifactFiles) {
-            const isDocument = file.startsWith("documents/");
-            nodes.push({
-              id: artifactIdByPath.get(file),
-              kind: "artifact",
-              source: isDocument ? "Workspace document" : "Workspace artifact",
-              title: formatArtifactTitle(file),
-              createdAt: artifactTimestamp,
-              metadata: {},
-              content: {
-                description: isDocument
-                  ? `Workspace document · ${file}`
-                  : `Workspace artifact · ${file}`,
-                path: file,
-                status: "saved",
-              },
-            });
+          const steps = isSummaryMode
+            ? rawSteps.slice(0, SUMMARY_MAX_STEPS).map((step) => ({
+                ...step,
+                label: trimWorkText(step.label, SUMMARY_STEP_LABEL_MAX_CHARS),
+              }))
+            : rawSteps;
+          const amendments = skipCompactListDetails
+            ? []
+            : isSummaryMode
+              ? trimWorkAmendments(task.amendments || [])
+              : task.amendments || [];
+          const intentLimit = isLargeSummaryList
+            ? 100
+            : SUMMARY_INTENT_MAX_CHARS;
+          const intent = isSummaryMode
+            ? trimWorkText(cleanObjective, intentLimit)
+            : cleanObjective;
+          const summaryFields = {};
+          if (!isLargeSummaryList) {
+            for (const key of ["summary", "note", "result"]) {
+              if (typeof task?.[key] === "string" && task[key].trim()) {
+                summaryFields[key] = isSummaryMode
+                  ? trimWorkText(task[key].trim(), SUMMARY_PREVIEW_MAX_CHARS)
+                  : task[key];
+              }
+            }
           }
-          const omittedArtifacts = Math.max(
-            0,
-            allVisibleArtifacts.length - artifactFiles.length,
-          );
-          const payload = {
-            nodes,
-            meta: {
-              totalTasks,
-              returnedTasks: selectedEntries.length,
-              omittedCompletedTasks,
-              completedLimit: queryOpts.includeHistory
-                ? null
-                : queryOpts.completedLimit,
-              totalArtifacts: allVisibleArtifacts.length,
-              returnedArtifacts: artifactFiles.length,
-              omittedArtifacts,
-              truncated: omittedCompletedTasks > 0 || omittedArtifacts > 0,
+          const node = {
+            id: task.id,
+            kind: "work",
+            source: "omos",
+            title: cleanTitle,
+            createdAt: new Date(
+              task.created_at_ms || Date.now(),
+            ).toISOString(),
+            metadata: {},
+            content: {
+              intent,
+              ...summaryFields,
+              contractVersion: task.definition?.version ?? 1,
+              schedulable:
+                !task.parent_task_id &&
+                !["accepted", "publication_pending", "conflict"].includes(
+                  task.state,
+                ),
+              amendments,
+              evidencePaths,
+              status: resolvedStatus,
+              conversationId,
+              steps,
+              evidence,
+              outcomes: [],
+              owner: "omos",
             },
           };
-          const json = JSON.stringify(payload);
-          const built = {
-            json,
-            etag: `"${sha(json).slice(0, 32)}"`,
-            expiresAt: Date.now() + ttlMs,
-          };
-          if (
-            isDefaultSummary &&
-            scopeCache &&
-            ttlMs > 0 &&
-            scopeCache.version === version
-          ) {
-            scopeCache.entry = built;
-          }
-          return built;
-        })();
-        if (!fresh && isDefaultSummary && ttlMs > 0 && scopeCache) {
-          const tracked = compute.finally(() => {
-            if (scopeCache.inFlight === tracked) scopeCache.inFlight = null;
-          });
-          scopeCache.inFlight = tracked;
-        }
-        entry = await compute;
+          return isSummaryMode
+            ? trimWorkSummaryNode(node, {
+                maxPreviewChars: SUMMARY_PREVIEW_MAX_CHARS,
+              })
+            : node;
+        },
+      );
+      const artifactTimestamp = new Date().toISOString();
+      for (const file of artifactFiles) {
+        const isDocument = file.startsWith("documents/");
+        const artifactNode = {
+          id: artifactIdByPath.get(file),
+          kind: "artifact",
+          source: isDocument ? "Workspace document" : "Workspace artifact",
+          title: formatArtifactTitle(file),
+          createdAt: artifactTimestamp,
+          metadata: {},
+          content: {
+            description: isDocument
+              ? `Workspace document · ${file}`
+              : `Workspace artifact · ${file}`,
+            path: file,
+            status: "saved",
+          },
+        };
+        nodes.push(
+          isSummaryMode
+            ? trimWorkSummaryNode(artifactNode, {
+                maxPreviewChars: SUMMARY_PREVIEW_MAX_CHARS,
+              })
+            : artifactNode,
+        );
       }
-    }
+      const omittedArtifacts = Math.max(
+        0,
+        allVisibleArtifacts.length - artifactFiles.length,
+      );
+      const payload = {
+        nodes,
+        meta: {
+          totalTasks,
+          returnedTasks: selectedEntries.length,
+          omittedCompletedTasks,
+          completedLimit: queryOpts.includeHistory
+            ? null
+            : queryOpts.completedLimit,
+          totalArtifacts: allVisibleArtifacts.length,
+          returnedArtifacts: artifactFiles.length,
+          omittedArtifacts,
+          truncated: omittedCompletedTasks > 0 || omittedArtifacts > 0,
+        },
+      };
+      const json = JSON.stringify(payload);
+      return {
+        json,
+        etag: `"${sha(json).slice(0, 32)}"`,
+      };
+    };
+
+    const { value: entry } =
+      workCache && typeof workCache.getOrCompute === "function"
+        ? await workCache.getOrCompute({
+            scopeKey: `${actorScope}::${queryKey}`,
+            fingerprint: workFp,
+            fresh,
+            cacheable: isDefaultSummary,
+            compute: computeWorkEntry,
+          })
+        : { value: await computeWorkEntry({ fingerprintChanged: false }) };
+
     return sendCachedJson(req, res, {
       json: entry.json,
       etag: entry.etag,
@@ -3313,13 +3344,17 @@ async function routeBridge({
   }
   if (method === "GET" && pathname === "/api/contracts") {
     return await handleContractsRequest({
+      req,
       res,
+      url,
       requestActor,
       isAdminOrigin,
       project,
       gateway,
       native,
       nativeSnapshotCache,
+      contractsCache,
+      buildContractsPayload,
       env,
     });
   }
@@ -3423,13 +3458,17 @@ async function routeBridge({
 }
 
 async function handleContractsRequest({
+  req = null,
   res,
+  url = null,
   requestActor,
   isAdminOrigin = false,
   project,
   gateway,
   native,
   nativeSnapshotCache = null,
+  contractsCache = null,
+  buildContractsPayload = buildActorContractsPayload,
   env = process.env,
 }) {
   if (isAdminOrigin) {
@@ -3437,27 +3476,113 @@ async function handleContractsRequest({
       error: "Personal workspace routes are disabled on the Admin origin",
     });
   }
-  let nativeFiles = [];
-  if (!requestActor?.isScopedEmployee && native) {
+  const isScoped = Boolean(
+    requestActor?.isScopedEmployee && requestActor?.actorId,
+  );
+  const scopedActorId = isScoped ? requestActor.actorId : null;
+  const actorScope = isScoped ? requestActor.actorId : "__owner__";
+  const targetActorId = scopedActorId || "local-owner";
+  const baseHomeDir = env?.HOME || os.homedir();
+  const actorPaths = resolveActorHomePaths({
+    actorId: scopedActorId,
+    baseHomeDir,
+  });
+  const companyRepoPath =
+    gateway?.companyControlPlane?.companyRepoPath ||
+    env?.OMOS_COMPANY_FOSSIL_PATH ||
+    path.join(actorPaths.baseHomeDir, ".fx", "instances", "company.fossil");
+  const catalogPath =
+    gateway?.companyControlPlane?.catalogPath ||
+    path.join(actorPaths.baseHomeDir, ".fx", "company-capabilities.json");
+  const decisionsPath =
+    gateway?.companyControlPlane?.decisionsPath ||
+    path.join(actorPaths.baseHomeDir, ".fx", "company", "decisions.json");
+  let personalMemoryDir = null;
+  try {
+    personalMemoryDir = resolvePersonalMemoryDir(project, targetActorId);
+  } catch {
+    personalMemoryDir = null;
+  }
+  let actorSig = "";
+  if (gateway?.actors && typeof gateway.actors.listActors === "function") {
     try {
-      const state = nativeSnapshotCache
-        ? await nativeSnapshotCache.get("fossil.status", { actorId: null })
-        : await native.request("snapshot", { action: "fossil.status" });
-      if (Array.isArray(state?.files)) nativeFiles = state.files;
+      actorSig = (gateway.actors.listActors() || [])
+        .map((a) => `${a?.actorId || ""}:${a?.name || ""}`)
+        .sort()
+        .join(",");
     } catch {}
   }
-  const payload = await buildActorContractsPayload({
-    requestActor,
-    projectDir: project,
-    homeDir: env?.HOME || os.homedir(),
-    companyControlPlane: gateway?.companyControlPlane || null,
-    actorMint: gateway?.actors || null,
-    listPersonalMemoryFiles,
-    readPersonalMemoryFile,
-    nativeFiles,
-    env,
+  const contractsFp = `${fossilFingerprint(actorPaths.homeDir, companyRepoPath, [
+    catalogPath,
+    decisionsPath,
+    path.join(actorPaths.baseHomeDir, ".fx", "skills"),
+    path.join(actorPaths.baseHomeDir, ".fx", "rubrics"),
+    actorPaths.skillsDir,
+    actorPaths.rubricsDir,
+    personalMemoryDir,
+  ])}|actors=${actorSig}`;
+  const fresh = shouldBypassContractsCache(url);
+
+  const computeContractsEntry = async ({ fingerprintChanged = false } = {}) => {
+    const effectiveFresh = fresh || fingerprintChanged;
+    let nativeFiles = [];
+    if (!requestActor?.isScopedEmployee && native) {
+      try {
+        const state = nativeSnapshotCache
+          ? await nativeSnapshotCache.get("fossil.status", {
+              fresh: effectiveFresh,
+              actorId: null,
+            })
+          : await native.request("snapshot", { action: "fossil.status" });
+        if (Array.isArray(state?.files)) nativeFiles = state.files;
+      } catch {}
+    }
+    const payload = await buildContractsPayload({
+      requestActor,
+      projectDir: project,
+      homeDir: baseHomeDir,
+      companyControlPlane: gateway?.companyControlPlane || null,
+      actorMint: gateway?.actors || null,
+      listPersonalMemoryFiles,
+      readPersonalMemoryFile,
+      nativeFiles,
+      env,
+      bypassCache: effectiveFresh,
+    });
+    const json = JSON.stringify(payload);
+    return {
+      json,
+      etag: `"${sha(json).slice(0, 32)}"`,
+    };
+  };
+
+  const { value: entry } =
+    contractsCache && typeof contractsCache.getOrCompute === "function"
+      ? await contractsCache.getOrCompute({
+          scopeKey: actorScope,
+          fingerprint: contractsFp,
+          fresh,
+          cacheable: !fresh,
+          compute: computeContractsEntry,
+        })
+      : { value: await computeContractsEntry({ fingerprintChanged: false }) };
+
+  if (req) {
+    return sendCachedJson(req, res, {
+      json: entry.json,
+      etag: entry.etag,
+      cacheControl: "private, no-cache",
+      vary: "x-omos-actor-id",
+    });
+  }
+  res.writeHead(200, {
+    "content-type": "application/json",
+    etag: entry.etag,
+    "cache-control": "private, no-cache",
+    vary: "x-omos-actor-id",
+    "x-content-type-options": "nosniff",
   });
-  return send(res, 200, payload);
+  res.end(entry.json);
 }
 
 function formatArtifactTitle(file) {

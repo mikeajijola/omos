@@ -60,6 +60,13 @@ const c = struct {
         n: c_int,
         destructor: ?*const fn (?*anyopaque) callconv(.c) void,
     ) c_int;
+    pub extern "c" fn sqlite3_bind_blob(
+        pStmt: *sqlite3_stmt,
+        idx: c_int,
+        val: *const anyopaque,
+        n: c_int,
+        destructor: ?*const fn (?*anyopaque) callconv(.c) void,
+    ) c_int;
     pub extern "c" fn sqlite3_bind_int64(pStmt: *sqlite3_stmt, idx: c_int, val: i64) c_int;
     pub extern "c" fn sqlite3_bind_null(pStmt: *sqlite3_stmt, idx: c_int) c_int;
     pub extern "c" fn sqlite3_step(pStmt: *sqlite3_stmt) c_int;
@@ -698,6 +705,11 @@ pub const CheckoutState = struct {
     checkout_hash: ?[]u8 = null,
     has_pending_merge: bool = false,
     has_staged_changes: bool = false,
+    /// True when `vfile` has staged additions (`rid = 0`), staged deletions
+    /// (`deleted != 0`), or merge/conflict flags (`chnged > 1`). Ignores
+    /// `chnged = 1`, which Fossil sets on unmaterialized tracked files during
+    /// partial commits in `--keep` sparse checkouts.
+    has_sparse_mutations: bool = false,
 
     pub fn deinit(self: CheckoutState, alloc: Allocator) void {
         alloc.free(self.repository);
@@ -736,16 +748,115 @@ pub fn readCheckoutState(alloc: Allocator, db_path: []const u8) !CheckoutState {
     defer vmerge.deinit(alloc);
     const has_pending_merge = vmerge.rows.len > 0 and vmerge.rows[0].len > 0 and vmerge.rows[0][0] == .integer and vmerge.rows[0][0].integer > 0;
 
-    const vfile = try db.queryReadOnly(alloc, "SELECT COUNT(*) FROM vfile WHERE chnged != 0 OR deleted != 0 OR rid = 0;");
+    const vfile = try db.queryReadOnly(alloc, "SELECT COUNT(*), COALESCE(SUM(CASE WHEN deleted != 0 OR rid = 0 OR chnged > 1 THEN 1 ELSE 0 END), 0) FROM vfile WHERE chnged != 0 OR deleted != 0 OR rid = 0;");
     defer vfile.deinit(alloc);
     const has_staged_changes = vfile.rows.len > 0 and vfile.rows[0].len > 0 and vfile.rows[0][0] == .integer and vfile.rows[0][0].integer > 0;
+    const has_sparse_mutations = vfile.rows.len > 0 and vfile.rows[0].len > 1 and vfile.rows[0][1] == .integer and vfile.rows[0][1].integer > 0;
 
     return .{
         .repository = repo,
         .checkout_hash = checkout_hash,
         .has_pending_merge = has_pending_merge,
         .has_staged_changes = has_staged_changes,
+        .has_sparse_mutations = has_sparse_mutations,
     };
+}
+
+pub const BundleEntry = struct {
+    uuid: []const u8,
+    notes: []const u8,
+    bytes: []const u8,
+};
+
+/// Encode `raw` into Fossil's native compressed blob format: a 4-byte
+/// big-endian uncompressed length prefix followed by a valid RFC 1950 zlib
+/// stream (using RFC 1951 stored deflate blocks and Adler-32 checksum).
+/// Caller owns the returned slice.
+pub fn compressFossilBlob(alloc: Allocator, raw: []const u8) ![]u8 {
+    if (raw.len > max_artifact_bytes) return error.ArtifactTooLarge;
+    const max_block: usize = 65535;
+    const block_count: usize = if (raw.len == 0) 1 else @divCeil(raw.len, max_block);
+    const total_len: usize = 4 + 2 + raw.len + (block_count * 5) + 4;
+    var out = try alloc.alloc(u8, total_len);
+    errdefer alloc.free(out);
+
+    std.mem.writeInt(u32, out[0..4], @intCast(raw.len), .big);
+    // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check bits valid).
+    out[4] = 0x78;
+    out[5] = 0x01;
+
+    var pos: usize = 6;
+    const adler = std.hash.Adler32.hash(raw);
+    if (raw.len == 0) {
+        out[pos] = 0x01; // BFINAL=1, BTYPE=00 (stored)
+        std.mem.writeInt(u16, out[pos + 1 ..][0..2], 0, .little);
+        std.mem.writeInt(u16, out[pos + 3 ..][0..2], 0xFFFF, .little);
+        pos += 5;
+    } else {
+        var offset: usize = 0;
+        while (offset < raw.len) {
+            const chunk_len: usize = @min(raw.len - offset, max_block);
+            const is_final = offset + chunk_len == raw.len;
+            const len16: u16 = @intCast(chunk_len);
+            out[pos] = if (is_final) 0x01 else 0x00;
+            std.mem.writeInt(u16, out[pos + 1 ..][0..2], len16, .little);
+            std.mem.writeInt(u16, out[pos + 3 ..][0..2], ~len16, .little);
+            pos += 5;
+            @memcpy(out[pos .. pos + chunk_len], raw[offset .. offset + chunk_len]);
+            pos += chunk_len;
+            offset += chunk_len;
+        }
+    }
+    std.mem.writeInt(u32, out[pos..][0..4], adler, .big);
+    return out;
+}
+
+/// Write a standalone Fossil bundle SQLite file (`bconfig` + `bblob`) carrying
+/// SHA3-256 artifact entries for atomic import via `fossil bundle import --publish --force`.
+pub fn writeFossilBundle(alloc: Allocator, bundle_path: []const u8, entries: []const BundleEntry) !void {
+    const z_path = try alloc.dupeSentinel(u8, bundle_path, 0);
+    defer alloc.free(z_path);
+
+    var raw_db: ?*c.sqlite3 = null;
+    const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_CREATE | c.SQLITE_OPEN_NOMUTEX;
+    const rc = c.sqlite3_open_v2(z_path.ptr, &raw_db, flags, null);
+    if (rc != c.SQLITE_OK) {
+        if (raw_db) |h| _ = c.sqlite3_close(h);
+        return error.SqliteOpenFailed;
+    }
+    const handle = raw_db orelse return error.SqliteOpenFailed;
+    defer _ = c.sqlite3_close(handle);
+    _ = c.sqlite3_busy_timeout(handle, busy_timeout_ms);
+
+    const schema_sql: [:0]const u8 =
+        "PRAGMA synchronous=OFF; PRAGMA journal_mode=MEMORY;" ++
+        "CREATE TABLE bconfig(bcname TEXT, bcvalue ANY);" ++
+        "CREATE TABLE bblob(blobid INTEGER PRIMARY KEY, uuid TEXT NOT NULL, sz INT NOT NULL, delta ANY, notes TEXT, data BLOB);" ++
+        "BEGIN IMMEDIATE;";
+    if (c.sqlite3_exec(handle, schema_sql.ptr, null, null, null) != c.SQLITE_OK) {
+        return error.SqliteExecFailed;
+    }
+    errdefer _ = c.sqlite3_exec(handle, "ROLLBACK;", null, null, null);
+
+    const insert_sql: [:0]const u8 = "INSERT INTO bblob(uuid, sz, delta, notes, data) VALUES(?1, ?2, NULL, ?3, ?4);";
+    for (entries) |entry| {
+        const compressed = try compressFossilBlob(alloc, entry.bytes);
+        defer alloc.free(compressed);
+        var step_stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(handle, insert_sql.ptr, @intCast(insert_sql.len), &step_stmt, null) != c.SQLITE_OK) {
+            return error.SqlitePrepareFailed;
+        }
+        const s = step_stmt orelse return error.SqlitePrepareFailed;
+        defer _ = c.sqlite3_finalize(s);
+        if (c.sqlite3_bind_text(s, 1, entry.uuid.ptr, @intCast(entry.uuid.len), c.SQLITE_STATIC) != c.SQLITE_OK) return error.SqliteBindFailed;
+        if (c.sqlite3_bind_int64(s, 2, @intCast(entry.bytes.len)) != c.SQLITE_OK) return error.SqliteBindFailed;
+        if (c.sqlite3_bind_text(s, 3, entry.notes.ptr, @intCast(entry.notes.len), c.SQLITE_STATIC) != c.SQLITE_OK) return error.SqliteBindFailed;
+        if (c.sqlite3_bind_blob(s, 4, compressed.ptr, @intCast(compressed.len), c.SQLITE_STATIC) != c.SQLITE_OK) return error.SqliteBindFailed;
+        if (c.sqlite3_step(s) != c.SQLITE_DONE) return error.SqliteStepFailed;
+    }
+    if (c.sqlite3_exec(handle, "COMMIT;", null, null, null) != c.SQLITE_OK) {
+        return error.SqliteExecFailed;
+    }
 }
 
 /// Inflate a Fossil `blob.content` value (4-byte big-endian uncompressed size
@@ -1530,5 +1641,32 @@ test "fossil_sqlite_reader: readCheckoutState reads repository hash merge and st
     const staged = try readCheckoutState(alloc, checkout_db);
     defer staged.deinit(alloc);
     try std.testing.expect(staged.has_staged_changes);
+    try std.testing.expect(staged.has_sparse_mutations);
     try std.testing.expect(!staged.has_pending_merge);
+}
+
+test "fossil_sqlite_reader: compressFossilBlob round-trips empty, small, and multi-block payloads" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        "",
+        "hello fossil bundle\n",
+        "{\"key\":\"value\",\"list\":[1,2,3]}",
+    };
+    for (cases) |raw| {
+        const compressed = try compressFossilBlob(alloc, raw);
+        defer alloc.free(compressed);
+        const inflated = try inflateFossilBlob(alloc, compressed);
+        defer alloc.free(inflated);
+        try std.testing.expectEqualSlices(u8, raw, inflated);
+    }
+
+    // Multi-block payload (> 65535 bytes) exercises multi-chunk stored deflate blocks.
+    const big = try alloc.alloc(u8, 70_000);
+    defer alloc.free(big);
+    for (big, 0..) |*byte, idx| byte.* = @truncate(idx *% 31 +% 7);
+    const compressed_big = try compressFossilBlob(alloc, big);
+    defer alloc.free(compressed_big);
+    const inflated_big = try inflateFossilBlob(alloc, compressed_big);
+    defer alloc.free(inflated_big);
+    try std.testing.expectEqualSlices(u8, big, inflated_big);
 }

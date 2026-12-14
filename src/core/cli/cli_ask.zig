@@ -234,6 +234,119 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
     };
 };
 
+pub const WarmMcpCache = struct {
+    alloc: Allocator,
+    mutex: std.Io.Mutex = .init,
+    runtime: ?*mcp_runtime.McpRuntime = null,
+    workspace_root: ?[]u8 = null,
+    capabilities: mcp_elicitation.Capabilities = .{},
+    config_fingerprint: u64 = 0,
+
+    pub fn init(alloc: Allocator) WarmMcpCache {
+        return .{ .alloc = alloc };
+    }
+
+    pub fn deinit(self: *WarmMcpCache) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.clearLocked();
+    }
+
+    fn clearLocked(self: *WarmMcpCache) void {
+        if (self.runtime) |m| {
+            m.retireAndWait();
+            m.deinit();
+            self.alloc.destroy(m);
+            self.runtime = null;
+        }
+        if (self.workspace_root) |ws| {
+            self.alloc.free(ws);
+            self.workspace_root = null;
+        }
+        self.capabilities = .{};
+        self.config_fingerprint = 0;
+    }
+
+    fn hashFileStat(hasher: *std.hash.Wyhash, path: []const u8) void {
+        hasher.update(path);
+        const file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch {
+            hasher.update(&.{0});
+            return;
+        };
+        defer file.close(io_mod.getIo());
+        const stat = file.stat(io_mod.getIo()) catch {
+            hasher.update(&.{1});
+            return;
+        };
+        hasher.update(&.{2});
+        hasher.update(std.mem.asBytes(&stat.size));
+        hasher.update(std.mem.asBytes(&stat.mtime.nanoseconds));
+    }
+
+    fn configFingerprint(alloc: Allocator, workspace_root: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0x5761726d4d637031);
+        if (io_mod.getenv("HOME")) |home| {
+            for ([_][]const u8{ ".omos/mcp.json", ".fx/mcp.json" }) |rel| {
+                if (std.Io.Dir.path.join(alloc, &.{ home, rel })) |full| {
+                    defer alloc.free(full);
+                    hashFileStat(&hasher, full);
+                } else |_| {}
+            }
+        }
+        if (workspace_root.len > 0 and std.Io.Dir.path.isAbsolute(workspace_root)) {
+            for ([_][]const u8{ ".omos/mcp.json", ".fx/mcp.json" }) |rel| {
+                if (std.Io.Dir.path.join(alloc, &.{ workspace_root, rel })) |full| {
+                    defer alloc.free(full);
+                    hashFileStat(&hasher, full);
+                } else |_| {}
+            }
+        }
+        return hasher.final();
+    }
+
+    pub fn tryReuse(
+        self: *WarmMcpCache,
+        workspace_root: []const u8,
+        capabilities: mcp_elicitation.Capabilities,
+    ) ?*mcp_runtime.McpRuntime {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        const runtime = self.runtime orelse return null;
+        const cached_ws = self.workspace_root orelse {
+            self.clearLocked();
+            return null;
+        };
+        const fp = configFingerprint(self.alloc, workspace_root);
+        if (!std.mem.eql(u8, cached_ws, workspace_root) or
+            !std.meta.eql(self.capabilities, capabilities) or
+            fp != self.config_fingerprint or
+            runtime.hasUnhealthyStartupServer())
+        {
+            self.clearLocked();
+            return null;
+        }
+        return runtime;
+    }
+
+    pub fn store(
+        self: *WarmMcpCache,
+        workspace_root: []const u8,
+        capabilities: mcp_elicitation.Capabilities,
+        runtime: *mcp_runtime.McpRuntime,
+    ) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (runtime.hasUnhealthyStartupServer()) return false;
+        const owned_ws = self.alloc.dupe(u8, workspace_root) catch return false;
+        self.clearLocked();
+        self.runtime = runtime;
+        self.workspace_root = owned_ws;
+        self.capabilities = capabilities;
+        self.config_fingerprint = configFingerprint(self.alloc, workspace_root);
+        return true;
+    }
+};
+
 pub const Config = struct {
     auth_mode: credentials.AuthMode = .local,
     workspace_root_override: ?[]const u8 = null,
@@ -261,6 +374,7 @@ pub const Config = struct {
     mode_registry: mode_registry.Registry,
     load_mcp_runtime: mcp_runtime.LoadRuntimeFn,
     load_mcp_host: ?mcp_host.LoadFn = null,
+    warm_mcp: ?*WarmMcpCache = null,
     context_limit_overrides: []const config_runtime.context_limits.Override = &.{},
     additional_directories: []const []const u8 = &.{},
     saved_directories_suppressed: bool = false,
@@ -660,6 +774,8 @@ const AskContext = struct {
     context_snapshot: context_contract.GatheredContextSnapshot = .{},
     context_enabled: bool = true,
     mcp: ?*mcp_runtime.McpRuntime = null,
+    mcp_borrowed: bool = false,
+    mcp_owner_alloc: ?Allocator = null,
     /// MCP-v2's host when FX_MCP_ENGINE=v2 selects it; `mcp` then stays null.
     mcp_host: ?*mcp_host.Host = null,
     mcp_elicitation_capabilities: @import("../mcp/elicitation.zig").Capabilities = .{},
@@ -836,9 +952,12 @@ const AskContext = struct {
         if (self.skills_dir.len > 0) self.alloc.free(self.skills_dir);
         self.context_snapshot.deinit(self.alloc);
         if (self.mcp) |m| {
-            m.retireAndWait();
-            m.deinit();
-            self.alloc.destroy(m);
+            if (!self.mcp_borrowed) {
+                const owner = self.mcp_owner_alloc orelse self.alloc;
+                m.retireAndWait();
+                m.deinit();
+                owner.destroy(m);
+            }
         }
         // `fx ask` exits next, so nothing waits for its servers.
         if (self.mcp_host != null) mcp_host.signalServersForExit();
@@ -2170,36 +2289,50 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     try ctx.checkCancellation();
     if (ctx.trust_policy.allowsMcp()) {
-        ctx.mcp = try options.deps.load_mcp_runtime(
-            alloc,
-            startup.workspace_root,
-            ctx.mcp_elicitation_capabilities,
-        );
-        if (ctx.mcp) |mcp| {
-            var health_snapshot = try mcp.snapshotHealth(
-                alloc,
-                @intCast(@max(io_mod.milliTimestamp(), 0)),
-            );
-            defer health_snapshot.deinit(alloc);
-            for (health_snapshot.configuration_issues) |issue| {
-                try ctx.writeStderr("fx ask: ");
-                try ctx.writeStderr(issue.message);
-                try ctx.writeStderr("\n");
-            }
-            const project_names = try mcp.pendingWorkspaceNames(alloc);
-            defer mcp_contract.freeOwnedStrings(alloc, project_names);
-            if (project_names.len > 0) {
-                try ctx.writeStderr("fx ask: skipped unapproved project MCP servers: ");
-                for (project_names, 0..) |name, index| {
-                    if (index > 0) try ctx.writeStderr(", ");
-                    try ctx.writeStderr(name);
+        const use_warm_cache = options.deps.load_mcp_host == null and !options.output_mode.isTerminal();
+        if (use_warm_cache) {
+            if (ctx.cfg.warm_mcp) |warm| {
+                if (warm.tryReuse(startup.workspace_root, ctx.mcp_elicitation_capabilities)) |cached| {
+                    ctx.mcp = cached;
+                    ctx.mcp_borrowed = true;
+                    cached.tool_registry = ctx.toolRegistry();
                 }
-                try ctx.writeStderr(". Approve with fx mcp trust approve <name> before retrying.\n");
             }
-            if (options.output_mode.isTerminal()) {
-                mcp.connectAllCancellable(ctx.toolRegistry(), ctx.cancelFlag());
-            } else {
-                mcp.connectRequiredForAsk(ctx.toolRegistry(), ctx.cancelFlag());
+        }
+        if (ctx.mcp == null) {
+            const mcp_alloc = if (use_warm_cache and ctx.cfg.warm_mcp != null) ctx.cfg.warm_mcp.?.alloc else alloc;
+            ctx.mcp_owner_alloc = mcp_alloc;
+            ctx.mcp = try options.deps.load_mcp_runtime(
+                mcp_alloc,
+                startup.workspace_root,
+                ctx.mcp_elicitation_capabilities,
+            );
+            if (ctx.mcp) |mcp| {
+                var health_snapshot = try mcp.snapshotHealth(
+                    alloc,
+                    @intCast(@max(io_mod.milliTimestamp(), 0)),
+                );
+                defer health_snapshot.deinit(alloc);
+                for (health_snapshot.configuration_issues) |issue| {
+                    try ctx.writeStderr("fx ask: ");
+                    try ctx.writeStderr(issue.message);
+                    try ctx.writeStderr("\n");
+                }
+                const project_names = try mcp.pendingWorkspaceNames(alloc);
+                defer mcp_contract.freeOwnedStrings(alloc, project_names);
+                if (project_names.len > 0) {
+                    try ctx.writeStderr("fx ask: skipped unapproved project MCP servers: ");
+                    for (project_names, 0..) |name, index| {
+                        if (index > 0) try ctx.writeStderr(", ");
+                        try ctx.writeStderr(name);
+                    }
+                    try ctx.writeStderr(". Approve with fx mcp trust approve <name> before retrying.\n");
+                }
+                if (options.output_mode.isTerminal()) {
+                    mcp.connectAllCancellable(ctx.toolRegistry(), ctx.cancelFlag());
+                } else {
+                    mcp.connectRequiredForAsk(ctx.toolRegistry(), ctx.cancelFlag());
+                }
             }
         }
         if (options.deps.load_mcp_host) |load_host| {
@@ -2217,6 +2350,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 try ctx.writeStderr(failure);
                 try ctx.writeStderr("\n");
                 return failPromptRunResult(error.McpRequiredServerUnavailable);
+            }
+            if (use_warm_cache and !ctx.mcp_borrowed) {
+                if (ctx.cfg.warm_mcp) |warm| {
+                    if (warm.store(startup.workspace_root, ctx.mcp_elicitation_capabilities, mcp)) {
+                        ctx.mcp_borrowed = true;
+                    }
+                }
             }
         }
     }
@@ -11061,4 +11201,45 @@ test "trust tier MCP search filter strips browseros-neo tools in shared tier" {
     try std.testing.expect(std.mem.find(u8, filtered, "browseros-neo") == null);
     try std.testing.expect(std.mem.find(u8, filtered, "mcp_github_list_issues") != null);
     try std.testing.expect(std.mem.find(u8, filtered, "\"count\":1") != null);
+}
+
+test "WarmMcpCache reuses healthy MCP runtime across turns and invalidates on workspace or health change" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const ws_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(ws_a);
+    try tmp.dir.createDir(std.testing.io, "other", .default_dir);
+    const ws_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "other");
+    defer alloc.free(ws_b);
+
+    var cache = WarmMcpCache.init(alloc);
+    defer cache.deinit();
+
+    // Runtime with discovery incomplete is rejected by store().
+    const incomplete = try alloc.create(mcp_runtime.McpRuntime);
+    incomplete.* = mcp_runtime.McpRuntime.init(alloc);
+    try std.testing.expect(!cache.store(ws_a, .{}, incomplete));
+    incomplete.retireAndWait();
+    incomplete.deinit();
+    alloc.destroy(incomplete);
+
+    // Completed healthy runtime is cached and reused on same workspace + capabilities.
+    const healthy = try alloc.create(mcp_runtime.McpRuntime);
+    healthy.* = mcp_runtime.McpRuntime.init(alloc);
+    healthy.discovery_state.store(.complete, .seq_cst);
+    try std.testing.expect(cache.store(ws_a, .{}, healthy));
+    try std.testing.expectEqual(healthy, cache.tryReuse(ws_a, .{}).?);
+    try std.testing.expectEqual(healthy, cache.tryReuse(ws_a, .{}).?);
+
+    // Changing workspace invalidates and destroys the cached runtime cleanly.
+    try std.testing.expect(cache.tryReuse(ws_b, .{}) == null);
+
+    // Retiring runtime is invalidated on next tryReuse().
+    const healthy2 = try alloc.create(mcp_runtime.McpRuntime);
+    healthy2.* = mcp_runtime.McpRuntime.init(alloc);
+    healthy2.discovery_state.store(.complete, .seq_cst);
+    try std.testing.expect(cache.store(ws_a, .{}, healthy2));
+    healthy2.retiring.store(true, .release);
+    try std.testing.expect(cache.tryReuse(ws_a, .{}) == null);
 }

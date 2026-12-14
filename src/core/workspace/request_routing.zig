@@ -130,6 +130,59 @@ pub fn classifierPrefersReadOnly(decision: Decision) bool {
     return std.mem.eql(u8, choice, "retrieval") or std.mem.eql(u8, choice, "conversation");
 }
 
+/// Returns true when the latest user request unambiguously asks to drive a live
+/// browser (naming BrowserOS neo or giving a concrete URL with an active
+/// navigation/inspection verb) and does not ask about historical/past records.
+/// Routing these requests straight to `.work` avoids an avoidable classifier
+/// and full-model resolution round-trip before the first tool step.
+pub fn isDecisiveBrowserWorkRequest(prompt: []const u8) bool {
+    const clean = userRequestText(prompt);
+    if (clean.len == 0) return false;
+    for ([_][]const u8{
+        "past ",
+        "previous ",
+        "earlier ",
+        "history",
+        "ledger",
+        "how many",
+        "status of",
+        "outstanding",
+        "did we",
+        "what happened",
+        "summarize our",
+    }) |retrieval_cue| {
+        if (findIgnoreCase(clean, retrieval_cue) != null) return false;
+    }
+    for ([_][]const u8{
+        "browseros",
+        "browseros-neo",
+        "browseros neo",
+        "browser neo",
+    }) |explicit_browser| {
+        if (findIgnoreCase(clean, explicit_browser) != null) return true;
+    }
+    const has_url = findIgnoreCase(clean, "https://") != null or findIgnoreCase(clean, "http://") != null;
+    if (!has_url) return false;
+    for ([_][]const u8{
+        "open ",
+        "visit ",
+        "navigate",
+        "go to ",
+        "browse ",
+        "check ",
+        "look up ",
+        "read ",
+        "click ",
+        "fill ",
+        "submit ",
+        "screenshot",
+        "browser",
+    }) |action_verb| {
+        if (findIgnoreCase(clean, action_verb) != null) return true;
+    }
+    return false;
+}
+
 /// Pure threshold policy for advisory classifier route probabilities.
 /// Keeps conservative work thresholds while allowing decisive read-only
 /// classifications (where work probability is low and no browser signal is
@@ -638,6 +691,32 @@ test "userRequestText strips internal envelopes and speaker prefixes cleanly" {
         "Plain question",
         userRequestText("  Plain question  "),
     );
+}
+
+test "isDecisiveBrowserWorkRequest routes live browser lookups straight to work without misrouting retrieval" {
+    try std.testing.expect(isDecisiveBrowserWorkRequest(
+        "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and tell me the page heading.",
+    ));
+    try std.testing.expect(isDecisiveBrowserWorkRequest(
+        "Open https://example.com/pricing and summarize the plans.",
+    ));
+    try std.testing.expect(isDecisiveBrowserWorkRequest(
+        "Use BrowserOS neo to inspect the login page.",
+    ));
+
+    // Historical/past retrieval and plain conversational questions must NOT bypass the classifier.
+    try std.testing.expect(!isDecisiveBrowserWorkRequest(
+        "What happened when we opened https://example.com earlier?",
+    ));
+    try std.testing.expect(!isDecisiveBrowserWorkRequest(
+        "Check the status of past applications in our ledger for https://example.com",
+    ));
+    try std.testing.expect(!isDecisiveBrowserWorkRequest(
+        "Explain what an NDA protects in two bullets.",
+    ));
+    try std.testing.expect(!isDecisiveBrowserWorkRequest(
+        "<thread_repo_status>Opened https://example.com in BrowserOS neo</thread_repo_status>\n\nAre there any outstanding tasks?",
+    ));
 }
 
 test "classifierPrefersReadOnly detects low-confidence retrieval and conversation leans" {

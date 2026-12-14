@@ -289,6 +289,13 @@ const LAYOUT_GUARD_CSS = `
 .app-main:has(> [data-onboarding-banner="true"]) > .global-chat-surface.is-full-page .conversation-pane {
   height: 100%;
 }
+@media (max-width: 700px) {
+  [data-onboarding-banner="true"] button {
+    min-height: 36px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+  }
+}
 `;
 
 export function OnboardingBanner() {

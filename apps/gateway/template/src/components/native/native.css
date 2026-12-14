@@ -663,6 +663,9 @@
 .admin-standalone-main {
   flex: 1 1 auto;
   overflow-y: auto;
+  overflow-x: hidden;
+  max-width: 100%;
+  min-width: 0;
 }
 @media (max-width: 720px) {
   .admin-standalone-topbar {
@@ -734,7 +737,14 @@
 }
 .admin-console-section {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
+  min-width: 0;
+  max-width: 100%;
+}
+.admin-console-section > * {
+  min-width: 0;
+  max-width: 100%;
 }
 .admin-console-restricted {
   margin-top: 28px;

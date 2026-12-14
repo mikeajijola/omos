@@ -15,8 +15,35 @@ import {
   normalizeInlineRubricSummary,
   parseContractRubric,
 } from "./contract-rubric.mjs";
+import {
+  DEFAULT_FINGERPRINT_CACHE_TTL_MS,
+  createFingerprintReadCache,
+  fossilFingerprint,
+} from "./fossil-fingerprint.mjs";
 
 const execFileAsync = promisify(execFile);
+
+const companyContractsCache = createFingerprintReadCache({
+  ttlMs: DEFAULT_FINGERPRINT_CACHE_TTL_MS,
+  maxScopes: 64,
+});
+
+export function invalidateCompanyContractsCache() {
+  companyContractsCache.invalidate();
+}
+
+function actorDirectorySignature(actorMint) {
+  if (!actorMint || typeof actorMint.listActors !== "function") return "";
+  try {
+    const actors = actorMint.listActors() || [];
+    return actors
+      .map((a) => `${a?.actorId || ""}:${a?.name || ""}`)
+      .sort()
+      .join(",");
+  } catch {
+    return "";
+  }
+}
 
 export const STARTER_CAPABILITY_IDS = new Set([
   "general_task",
@@ -1552,26 +1579,48 @@ export async function buildActorContractsPayload({
   readPersonalMemoryFile = null,
   nativeFiles = [],
   env = process.env,
+  bypassCache = false,
 }) {
   const resolvedHome = path.resolve(
     homeDir || companyControlPlane?.homeDir || env?.HOME || os.homedir(),
   );
+  const fxDir = path.join(resolvedHome, ".fx");
   const companyRepoPath =
     companyControlPlane?.companyRepoPath ||
     env?.OMOS_COMPANY_FOSSIL_PATH ||
-    path.join(resolvedHome, ".fx", "instances", "company.fossil");
+    path.join(fxDir, "instances", "company.fossil");
+  const catalogPath =
+    companyControlPlane?.catalogPath ||
+    path.join(fxDir, "company-capabilities.json");
+  const decisionsPath =
+    companyControlPlane?.decisionsPath ||
+    path.join(fxDir, "company", "decisions.json");
   const scopedActorId =
     requestActor?.isScopedEmployee && requestActor?.actorId
       ? requestActor.actorId
       : null;
 
-  const { contracts: companyContracts, companyNormSlugs } =
-    await readCompanyContracts({
-      homeDir: resolvedHome,
-      companyControlPlane,
-      actorMint,
-      env,
-    });
+  const companyFp = `${fossilFingerprint(null, companyRepoPath, [
+    catalogPath,
+    decisionsPath,
+    path.join(fxDir, "skills"),
+    path.join(fxDir, "rubrics"),
+  ])}|actors=${actorDirectorySignature(actorMint)}`;
+
+  const { value: companyResult } = await companyContractsCache.getOrCompute({
+    scopeKey: `${resolvedHome}::${companyRepoPath}`,
+    fingerprint: companyFp,
+    fresh: Boolean(bypassCache),
+    cacheable: !bypassCache,
+    compute: () =>
+      readCompanyContracts({
+        homeDir: resolvedHome,
+        companyControlPlane,
+        actorMint,
+        env,
+      }),
+  });
+  const { contracts: companyContracts, companyNormSlugs } = companyResult;
 
   const { drafts: localDrafts, personalRepoPath, personalTrunkFiles } =
     await readLocalDrafts({

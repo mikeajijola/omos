@@ -1366,6 +1366,21 @@ pub const McpRuntime = struct {
         self.discovery_state.store(.complete, .seq_cst);
     }
 
+    /// Returns true if the runtime is retiring or any startup-admitted
+    /// (required or always_loaded) server is not currently published and ready.
+    pub fn hasUnhealthyStartupServer(self: *McpRuntime) bool {
+        if (self.retiring.load(.acquire)) return true;
+        if (self.discovery_state.load(.acquire) != .complete) return true;
+        const handles = self.acquireServers() catch return true;
+        defer self.releaseServers(handles);
+        for (handles) |server| {
+            if (startup_admission.decideServer(&server.config, .ask_startup) == .connect) {
+                if (!server.isPublished() or server.state.load(.acquire) != .ready) return true;
+            }
+        }
+        return false;
+    }
+
     /// Activates optional one-shot Ask servers exactly once. Concurrent MCP
     /// operations wait for the active loader instead of launching duplicates.
     pub fn connectDeferredForAsk(self: *McpRuntime, tool_registry: tool_dispatch.Registry, cancel: *std.atomic.Value(bool)) !void {

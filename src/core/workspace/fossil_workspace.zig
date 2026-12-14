@@ -1058,13 +1058,22 @@ pub const Manager = struct {
     }
 
     fn tryCheckoutHashDirect(self: Manager, tree: []const u8) !?[]const u8 {
+        return self.tryCheckoutHashDirectMode(tree, false);
+    }
+
+    fn tryCheckoutHashDirectSparse(self: Manager, tree: []const u8) !?[]const u8 {
+        return self.tryCheckoutHashDirectMode(tree, true);
+    }
+
+    fn tryCheckoutHashDirectMode(self: Manager, tree: []const u8, sparse: bool) !?[]const u8 {
         if (comptime builtin.target.cpu.arch.isWasm()) return null;
         const db_path = (try checkoutDbPath(self.alloc, tree)) orelse return null;
         const state = fossil_sqlite_reader.readCheckoutState(self.alloc, db_path) catch return null;
         defer state.deinit(self.alloc);
         const real = io_mod.realpathAlloc(self.alloc, state.repository) catch return null;
         if (!std.mem.eql(u8, real, self.repository)) return null;
-        if (state.has_pending_merge or state.has_staged_changes) return null;
+        if (state.has_pending_merge) return null;
+        if (if (sparse) state.has_sparse_mutations else state.has_staged_changes) return null;
         const hash_value = state.checkout_hash orelse return null;
         if (!immutableRevision(hash_value)) return null;
         return try self.alloc.dupe(u8, hash_value);
@@ -1118,11 +1127,11 @@ pub const Manager = struct {
         var reused = false;
         if (exists(tree)) {
             if (persistent and sparseCheckoutClean(tree)) {
-                if (try worker.tryCheckoutHashDirect(tree)) |current_hash| {
+                if (try worker.tryCheckoutHashDirectSparse(tree)) |current_hash| {
                     if (std.mem.eql(u8, current_hash, base)) {
                         reused = true;
                     } else if (worker.run(tree, &.{ "checkout", "--keep", "--force", base })) |_| {
-                        const updated_hash = (try worker.tryCheckoutHashDirect(tree)) orelse try worker.fullRevision(tree, "current");
+                        const updated_hash = (try worker.tryCheckoutHashDirectSparse(tree)) orelse try worker.fullRevision(tree, "current");
                         if (std.mem.eql(u8, updated_hash, base)) reused = true;
                     } else |_| {}
                 }
@@ -1138,7 +1147,7 @@ pub const Manager = struct {
         if (!reused) {
             try mkdir(tree);
             _ = try worker.run(tree, &.{ "open", "--keep", "--nosync", worker.repository, base });
-            const opened_hash = (try worker.tryCheckoutHashDirect(tree)) orelse try worker.fullRevision(tree, "current");
+            const opened_hash = (try worker.tryCheckoutHashDirectSparse(tree)) orelse try worker.fullRevision(tree, "current");
             if (!std.mem.eql(u8, base, opened_hash)) return error.WorkspaceRevisionChanged;
         }
         var add: std.ArrayList([]const u8) = .empty;
@@ -1162,7 +1171,7 @@ pub const Manager = struct {
         const revision_id = if (parseCommitNewVersion(commit_output)) |parsed|
             try worker.alloc.dupe(u8, parsed)
         else
-            (try worker.tryCheckoutHashDirect(tree)) orelse try worker.fullRevision(tree, "current");
+            (try worker.tryCheckoutHashDirectSparse(tree)) orelse try worker.fullRevision(tree, "current");
         const after = try worker.fileManifest(revision_id);
         const changes = try fossil_manifest.compare(worker.alloc, before, after);
         if (changes.len != changed.items.len) return error.WorkspaceVerificationFailed;
@@ -4509,11 +4518,19 @@ pub const Manager = struct {
     }
 
     pub fn findMergeConflicts(self: Manager, task: Task, source: []const u8, target: []const u8) ![]const ConflictItem {
+        const base_rev = try self.revision(task.base_revision);
+        const target_rev = try self.revision(target);
+        if (std.mem.eql(u8, base_rev, target_rev)) {
+            for (try self.compareFiles(base_rev, source)) |change| {
+                if (!allowedPath(change.path) and !std.mem.eql(u8, change.path, "registry.json")) return error.WorkspacePathDenied;
+            }
+            return &.{};
+        }
         var target_files = std.StringHashMap(fossil_manifest.File).init(self.alloc);
         defer target_files.deinit();
-        for (try self.fileManifest(try self.revision(target))) |file| try target_files.put(file.path, file);
+        for (try self.fileManifest(target_rev)) |file| try target_files.put(file.path, file);
         var conflicts: std.ArrayList(ConflictItem) = .empty;
-        for (try self.compareFiles(task.base_revision, source)) |change| {
+        for (try self.compareFiles(base_rev, source)) |change| {
             if (!allowedPath(change.path) and !std.mem.eql(u8, change.path, "registry.json")) return error.WorkspacePathDenied;
             const target_file = target_files.get(change.path);
             if (sameFile(change.after, target_file) or sameFile(change.before, target_file)) continue;
@@ -5271,11 +5288,165 @@ pub const Manager = struct {
         return result.toOwnedSlice();
     }
 
+    fn extractBaselineEntriesForPaths(
+        alloc: Allocator,
+        baseline_raw: []const u8,
+        wanted: *const std.StringHashMap(void),
+    ) !std.StringHashMap(fossil_manifest.File) {
+        var found = std.StringHashMap(fossil_manifest.File).init(alloc);
+        errdefer found.deinit();
+        if (wanted.count() == 0) return found;
+        var payload = baseline_raw;
+        if (std.mem.startsWith(u8, payload, "-----BEGIN PGP SIGNED MESSAGE-----\n")) {
+            const header_end = std.mem.find(u8, payload, "\n\n") orelse return error.InvalidFossilManifest;
+            payload = payload[header_end + 2 ..];
+            const sig_end = std.mem.find(u8, payload, "-----BEGIN PGP SIGNATURE-----") orelse return error.InvalidFossilManifest;
+            payload = payload[0..sig_end];
+        }
+        var lines = std.mem.splitScalar(u8, payload, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 3 or line[0] != 'F' or line[1] != ' ') continue;
+            var words = std.mem.tokenizeScalar(u8, line[2..], ' ');
+            const raw_name = words.next() orelse continue;
+            // Decode `\s` only when needed.
+            var decoded_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = if (std.mem.findScalar(u8, raw_name, '\\') == null)
+                raw_name
+            else blk: {
+                var len: usize = 0;
+                var idx: usize = 0;
+                while (idx < raw_name.len) : (idx += 1) {
+                    if (len >= decoded_buf.len) return error.InvalidFossilManifest;
+                    if (raw_name[idx] == '\\') {
+                        idx += 1;
+                        if (idx >= raw_name.len or raw_name[idx] != 's') return error.InvalidFossilManifest;
+                        decoded_buf[len] = ' ';
+                    } else {
+                        decoded_buf[len] = raw_name[idx];
+                    }
+                    len += 1;
+                }
+                break :blk decoded_buf[0..len];
+            };
+            if (!wanted.contains(path)) continue;
+            const art_hash = words.next() orelse continue;
+            if (!fossil_manifest.validHash(art_hash)) return error.InvalidFossilManifest;
+            const permission = words.next() orelse "";
+            const mode: @FieldType(fossil_manifest.File, "mode") = if (permission.len == 0 or std.mem.eql(u8, permission, "w"))
+                .regular
+            else if (std.mem.eql(u8, permission, "x"))
+                .executable
+            else if (std.mem.eql(u8, permission, "l"))
+                .symlink
+            else
+                return error.UnsupportedFossilFileMode;
+            try found.put(try alloc.dupe(u8, path), .{
+                .path = try alloc.dupe(u8, path),
+                .artifact = try alloc.dupe(u8, art_hash),
+                .mode = mode,
+            });
+            if (found.count() == wanted.count()) break;
+        }
+        return found;
+    }
+
     fn compareFiles(self: Manager, from: []const u8, to: []const u8) ![]const fossil_manifest.Change {
         // A historical 40-character reference can abbreviate a SHA-3 check-in.
         // Resolve it before selecting the manifest verification hash algorithm.
-        const before = try self.fileEntries(if (from.len == 64 and fossil_manifest.validHash(from)) from else try self.revision(from), true);
-        const after = try self.fileEntries(if (to.len == 64 and fossil_manifest.validHash(to)) to else try self.revision(to), true);
+        const from_rev = if (from.len == 64 and fossil_manifest.validHash(from)) from else try self.revision(from);
+        const to_rev = if (to.len == 64 and fossil_manifest.validHash(to)) to else try self.revision(to);
+        if (std.mem.eql(u8, from_rev, to_rev)) return &.{};
+
+        // Fast shared-baseline diff: when both revisions are delta manifests
+        // against the same baseline (or `to` is a delta directly off `from`),
+        // compare only the delta entries without allocating the full baseline.
+        {
+            var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer scratch.deinit();
+            const s_alloc = scratch.allocator();
+            var reader = self;
+            reader.alloc = s_alloc;
+
+            const from_raw = try reader.immutableArtifact(from_rev);
+            try fossil_manifest.verifyCheckinReference(from_rev, from_raw);
+            const from_parsed = try fossil_manifest.parse(s_alloc, from_raw);
+
+            const to_raw = try reader.immutableArtifact(to_rev);
+            try fossil_manifest.verifyCheckinReference(to_rev, to_raw);
+            const to_parsed = try fossil_manifest.parse(s_alloc, to_raw);
+
+            const shared_baseline: ?struct { id: []const u8, raw: []const u8, from_is_baseline: bool } =
+                if (from_parsed.baseline != null and to_parsed.baseline != null and std.mem.eql(u8, from_parsed.baseline.?, to_parsed.baseline.?)) blk: {
+                    const base_id = from_parsed.baseline.?;
+                    const base_raw = try reader.immutableArtifact(base_id);
+                    try fossil_manifest.verifyObject(base_id, base_raw);
+                    break :blk .{ .id = base_id, .raw = base_raw, .from_is_baseline = false };
+                } else if (from_parsed.baseline == null and to_parsed.baseline != null and std.mem.eql(u8, to_parsed.baseline.?, from_rev))
+                    .{ .id = from_rev, .raw = from_raw, .from_is_baseline = true }
+                else
+                    null;
+
+            if (shared_baseline) |sb| {
+                var from_delta = std.StringHashMap(fossil_manifest.File).init(s_alloc);
+                var to_delta = std.StringHashMap(fossil_manifest.File).init(s_alloc);
+                var candidates = std.StringHashMap(void).init(s_alloc);
+                if (!sb.from_is_baseline) {
+                    for (from_parsed.files) |f| {
+                        try from_delta.put(f.path, f);
+                        try candidates.put(f.path, {});
+                    }
+                }
+                for (to_parsed.files) |f| {
+                    try to_delta.put(f.path, f);
+                    try candidates.put(f.path, {});
+                }
+                var need_baseline = std.StringHashMap(void).init(s_alloc);
+                var it = candidates.keyIterator();
+                while (it.next()) |path_ptr| {
+                    const p = path_ptr.*;
+                    if (from_delta.get(p) == null or to_delta.get(p) == null) {
+                        try need_baseline.put(p, {});
+                    }
+                }
+                const base_entries = try extractBaselineEntriesForPaths(s_alloc, sb.raw, &need_baseline);
+
+                var changes: std.ArrayList(fossil_manifest.Change) = .empty;
+                var cit = candidates.keyIterator();
+                while (cit.next()) |path_ptr| {
+                    const p = path_ptr.*;
+                    const before_raw: ?fossil_manifest.File = if (from_delta.get(p)) |f|
+                        (if (f.artifact != null) f else null)
+                    else
+                        base_entries.get(p);
+                    const after_raw: ?fossil_manifest.File = if (to_delta.get(p)) |f|
+                        (if (f.artifact != null) f else null)
+                    else
+                        base_entries.get(p);
+                    if (sameFile(before_raw, after_raw)) continue;
+                    const dup_path = try self.alloc.dupe(u8, p);
+                    const before_dup: ?fossil_manifest.File = if (before_raw) |f| .{
+                        .path = dup_path,
+                        .artifact = if (f.artifact) |art| try self.alloc.dupe(u8, art) else null,
+                        .mode = f.mode,
+                    } else null;
+                    const after_dup: ?fossil_manifest.File = if (after_raw) |f| .{
+                        .path = dup_path,
+                        .artifact = if (f.artifact) |art| try self.alloc.dupe(u8, art) else null,
+                        .mode = f.mode,
+                    } else null;
+                    try changes.append(self.alloc, .{ .path = dup_path, .before = before_dup, .after = after_dup });
+                }
+                std.mem.sort(fossil_manifest.Change, changes.items, {}, struct {
+                    fn less(_: void, a: fossil_manifest.Change, b: fossil_manifest.Change) bool {
+                        return std.mem.lessThan(u8, a.path, b.path);
+                    }
+                }.less);
+                return changes.toOwnedSlice(self.alloc);
+            }
+        }
+
+        const before = try self.fileEntries(from_rev, true);
+        const after = try self.fileEntries(to_rev, true);
         return fossil_manifest.compare(self.alloc, before, after);
     }
 
@@ -5874,6 +6045,217 @@ pub const Manager = struct {
         return self.finishPublicationInner(pending_publication, null);
     }
 
+    fn isSimpleManifestPath(path: []const u8) bool {
+        if (path.len == 0) return false;
+        for (path) |ch| {
+            if (ch <= 32 or ch == 127 or ch == '\\') return false;
+        }
+        return true;
+    }
+
+    fn formatFossilUtcTimestamp(buf: *[23]u8, timestamp_ms: i64) ![]const u8 {
+        if (timestamp_ms < 0) return error.InvalidTimestamp;
+        const total_ms: u64 = @intCast(timestamp_ms);
+        const seconds: u64 = total_ms / 1000;
+        const millis: u64 = total_ms % 1000;
+        const epoch_seconds: std.time.epoch.EpochSeconds = .{ .secs = seconds };
+        const year_day = epoch_seconds.getEpochDay().calculateYearDay();
+        const month_day = year_day.calculateMonthDay();
+        const day_seconds = epoch_seconds.getDaySeconds();
+        return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3}", .{
+            year_day.year,
+            month_day.month.numeric(),
+            month_day.day_index + 1,
+            day_seconds.getHoursIntoDay(),
+            day_seconds.getMinutesIntoHour(),
+            day_seconds.getSecondsIntoMinute(),
+            millis,
+        });
+    }
+
+    fn escapeFossilComment(alloc: Allocator, text: []const u8) ![]u8 {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(alloc);
+        for (text) |ch| {
+            switch (ch) {
+                ' ' => try out.appendSlice(alloc, "\\s"),
+                '\\' => try out.appendSlice(alloc, "\\\\"),
+                '\n' => try out.appendSlice(alloc, "\\n"),
+                '\r' => try out.appendSlice(alloc, "\\r"),
+                '\t' => try out.appendSlice(alloc, "\\t"),
+                else => try out.append(alloc, ch),
+            }
+        }
+        return out.toOwnedSlice(alloc);
+    }
+
+    fn sha3HexAlloc(alloc: Allocator, bytes: []const u8) ![]u8 {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha3.Sha3_256.hash(bytes, &digest, .{});
+        const hex = std.fmt.bytesToHex(&digest, .lower);
+        return alloc.dupe(u8, &hex);
+    }
+
+    /// Fast O(delta) publication path for non-diverged merges (`task_base == target_head`).
+    /// Builds a standards-compliant Fossil delta manifest with exact `P target_head source`
+    /// merge ancestry and imports the receipt + delta manifest atomically via
+    /// `fossil bundle import --publish --force`, avoiding full-tree checkout/merge scans
+    /// on large repositories. Returns null whenever preconditions are not met so the
+    /// caller falls back cleanly to the full-tree merge checkout path.
+    fn tryPublishDeltaBundle(
+        self: Manager,
+        target_head: []const u8,
+        source: []const u8,
+        task_base: []const u8,
+        target_branch: []const u8,
+        receipt_path: []const u8,
+        publication_bytes: []const u8,
+        commit_message: []const u8,
+    ) !?[]const u8 {
+        if (comptime builtin.target.cpu.arch.isWasm()) return null;
+        if (!immutableRevision(target_head) or !immutableRevision(source)) return null;
+        if (!std.mem.eql(u8, task_base, target_head)) return null;
+        if (!isSimpleManifestPath(receipt_path)) return null;
+
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const s_alloc = scratch.allocator();
+        var reader = self;
+        reader.alloc = s_alloc;
+
+        const target_raw = try reader.immutableArtifact(target_head);
+        try fossil_manifest.verifyObject(target_head, target_raw);
+        const target_checkin = try fossil_manifest.checkin(target_raw);
+        const target_parsed = try fossil_manifest.parse(s_alloc, target_raw);
+
+        const source_raw = try reader.immutableArtifact(source);
+        try fossil_manifest.verifyObject(source, source_raw);
+        const source_checkin = try fossil_manifest.checkin(source_raw);
+        const source_parsed = try fossil_manifest.parse(s_alloc, source_raw);
+
+        const max_fast_delta_entries: usize = 512;
+        var baseline_uuid: []const u8 = undefined;
+        var delta_entries: std.ArrayList(fossil_manifest.File) = .empty;
+
+        if (source_parsed.baseline) |src_base| {
+            if (target_parsed.baseline) |tgt_base| {
+                if (!std.mem.eql(u8, src_base, tgt_base)) return null;
+                baseline_uuid = src_base;
+            } else {
+                if (!std.mem.eql(u8, src_base, target_head)) return null;
+                baseline_uuid = target_head;
+            }
+            if (source_parsed.files.len > max_fast_delta_entries) return null;
+            try delta_entries.appendSlice(s_alloc, source_parsed.files);
+        } else if (target_parsed.baseline == null and source_parsed.files.len <= max_fast_delta_entries) {
+            baseline_uuid = target_head;
+            const changes = try fossil_manifest.compare(s_alloc, target_parsed.files, source_parsed.files);
+            if (changes.len > max_fast_delta_entries) return null;
+            for (changes) |change| {
+                if (change.after) |after_file| {
+                    try delta_entries.append(s_alloc, after_file);
+                } else {
+                    try delta_entries.append(s_alloc, .{ .path = change.path, .artifact = null, .mode = .regular });
+                }
+            }
+        } else {
+            return null;
+        }
+
+        // Verify the baseline artifact is itself a baseline manifest (Fossil forbids chained deltas).
+        if (!std.mem.eql(u8, baseline_uuid, target_head)) {
+            const base_raw = try reader.immutableArtifact(baseline_uuid);
+            try fossil_manifest.verifyObject(baseline_uuid, base_raw);
+            const base_parsed = try fossil_manifest.parse(s_alloc, base_raw);
+            if (base_parsed.baseline != null) return null;
+        }
+
+        const receipt_uuid = try sha3HexAlloc(s_alloc, publication_bytes);
+
+        for (delta_entries.items) |entry| {
+            if (entry.mode == .symlink) return null;
+            if (!isSimpleManifestPath(entry.path)) return null;
+            if (std.mem.eql(u8, entry.path, receipt_path)) return null;
+            if (caseCollides(entry.path, receipt_path)) return null;
+        }
+        try delta_entries.append(s_alloc, .{
+            .path = receipt_path,
+            .artifact = receipt_uuid,
+            .mode = .regular,
+        });
+        std.mem.sort(fossil_manifest.File, delta_entries.items, {}, struct {
+            fn less(_: void, a: fossil_manifest.File, b: fossil_manifest.File) bool {
+                return std.mem.lessThan(u8, a.path, b.path);
+            }
+        }.less);
+
+        // Ensure D is strictly greater than both parent timestamps.
+        const max_parent_ts = if (std.mem.order(u8, target_checkin.timestamp, source_checkin.timestamp) == .gt)
+            target_checkin.timestamp
+        else
+            source_checkin.timestamp;
+        var ts_ms = io_mod.milliTimestamp();
+        var ts_buf: [23]u8 = undefined;
+        var timestamp = try formatFossilUtcTimestamp(&ts_buf, ts_ms);
+        var bumps: usize = 0;
+        while (std.mem.order(u8, timestamp, max_parent_ts) != .gt) {
+            bumps += 1;
+            if (bumps > 60) return null;
+            ts_ms += 1000;
+            timestamp = try formatFossilUtcTimestamp(&ts_buf, ts_ms);
+        }
+
+        var body: std.Io.Writer.Allocating = .init(s_alloc);
+        try body.writer.print("B {s}\n", .{baseline_uuid});
+        try body.writer.print("C {s}\n", .{try escapeFossilComment(s_alloc, commit_message)});
+        try body.writer.print("D {s}\n", .{timestamp});
+        for (delta_entries.items) |entry| {
+            if (entry.artifact) |art| {
+                if (entry.mode == .executable) {
+                    try body.writer.print("F {s} {s} x\n", .{ entry.path, art });
+                } else {
+                    try body.writer.print("F {s} {s}\n", .{ entry.path, art });
+                }
+            } else {
+                try body.writer.print("F {s}\n", .{entry.path});
+            }
+        }
+        try body.writer.print("P {s} {s}\n", .{ target_head, source });
+        try body.writer.writeAll("U omos\n");
+
+        var md5_digest: [std.crypto.hash.Md5.digest_length]u8 = undefined;
+        std.crypto.hash.Md5.hash(body.written(), &md5_digest, .{});
+        const z_hex = std.fmt.bytesToHex(&md5_digest, .lower);
+        try body.writer.print("Z {s}\n", .{z_hex});
+
+        const manifest_bytes = body.written();
+        const manifest_uuid = try sha3HexAlloc(s_alloc, manifest_bytes);
+
+        // Self-validate before writing or importing into the repository.
+        const parsed_check = try fossil_manifest.parse(s_alloc, manifest_bytes);
+        if (parsed_check.baseline == null or !std.mem.eql(u8, parsed_check.baseline.?, baseline_uuid)) return null;
+        const checkin_check = try fossil_manifest.checkin(manifest_bytes);
+        if (checkin_check.parent == null or !std.mem.eql(u8, checkin_check.parent.?, target_head)) return null;
+
+        var nonce: [16]u8 = undefined;
+        io_mod.getIo().random(&nonce);
+        const pub_dir = try join(s_alloc, self.root, "publications");
+        try mkdir(pub_dir);
+        const bundle_path = try s_alloc.print("{s}/delta-{s}.bundle", .{ pub_dir, std.fmt.bytesToHex(&nonce, .lower) });
+        defer remove(bundle_path) catch {};
+
+        const bundle_entries = [_]fossil_sqlite_reader.BundleEntry{
+            .{ .uuid = receipt_uuid, .notes = receipt_path, .bytes = publication_bytes },
+            .{ .uuid = manifest_uuid, .notes = "manifest", .bytes = manifest_bytes },
+        };
+        fossil_sqlite_reader.writeFossilBundle(s_alloc, bundle_path, &bundle_entries) catch return null;
+        _ = self.run(null, &.{ "bundle", "import", bundle_path, "--publish", "--force", "-R", self.repository }) catch return null;
+
+        const new_head = try reader.revision(target_branch);
+        if (!std.mem.eql(u8, new_head, manifest_uuid)) return error.WorkspaceVerificationFailed;
+        return try self.alloc.dupe(u8, manifest_uuid);
+    }
+
     fn finishPublicationInner(self: Manager, pending_publication: Publication, prevalidated: ?PrevalidatedPublication) ![]const u8 {
         var publication = pending_publication;
         const receipt = try self.alloc.print("acceptances/{s}.json", .{publication.operation});
@@ -5897,11 +6279,6 @@ pub const Manager = struct {
                 false;
             if (!reuse_prevalidated) {
                 if (!try self.sameRevision(try self.revision(publication.task.branch), publication.source)) return error.WorkspaceRevisionChanged;
-            }
-            // The lease protects this manager's writers; Fossil's no-fork commit
-            // also fences external processes that advance the target branch.
-            const tree = try self.checkoutAt("workspace-integration", target_head);
-            if (!reuse_prevalidated) {
                 try self.requireMergeable(publication.task, publication.source, target_head);
                 try self.validateDependencies(publication.task);
             }
@@ -5929,41 +6306,61 @@ pub const Manager = struct {
                 if (!std.mem.eql(u8, expected.graph_hash, activation.graph_hash) or !std.mem.eql(u8, expected.plan, activation.plan_artifact)) return error.InvalidCapabilityPromotion;
                 publication.capability_promotion.?.definition_hash = activation.definition_hash;
             } else if (publication.capability_promotion != null) return error.InvalidCapabilityPromotion;
-            try self.merge(tree, publication.source, publication.task);
-            var written_files: std.ArrayList([]const u8) = .empty;
-            if (runtime_activation) |activation| {
-                const act_path = try self.alloc.print("activations/{s}.json", .{publication.operation});
-                try atomicWrite(self.alloc, try join(self.alloc, tree, model.declaration_path), activation.definition);
-                try atomicWrite(self.alloc, try join(self.alloc, tree, activation.record_path), activation.record);
-                try atomicWrite(self.alloc, try join(self.alloc, tree, act_path), try json(self.alloc, publication.capability_activation.?));
-                try written_files.appendSlice(self.alloc, &.{ model.declaration_path, activation.record_path, act_path });
-            }
-            if (promotion_activation) |activation| {
-                const act_path = try self.alloc.print("activations/{s}.json", .{publication.operation});
-                try atomicWrite(self.alloc, try join(self.alloc, tree, model.declaration_path), activation.definition);
-                try atomicWrite(self.alloc, try join(self.alloc, tree, activation.record_path), activation.record);
-                try atomicWrite(self.alloc, try join(self.alloc, tree, act_path), try json(self.alloc, publication.capability_promotion.?));
-                try written_files.appendSlice(self.alloc, &.{ model.declaration_path, activation.record_path, act_path });
-            }
-            if (publication.review_fence) |fence| {
-                var job = try self.loadReviewJob(publication.task, fence.job);
-                job.state = .published;
-                job.lease_expires_ms = 0;
-                job.reported_tokens = try self.retainedReviewTokens(publication.task, job);
-                const job_path = try self.jobPath(job.id);
-                try atomicWrite(self.alloc, try join(self.alloc, tree, job_path), try self.reviewJobBytes(job));
-                try written_files.append(self.alloc, job_path);
-            }
             const publication_bytes = try json(self.alloc, publication);
-            try atomicWrite(self.alloc, try join(self.alloc, tree, receipt), publication_bytes);
-            try written_files.append(self.alloc, receipt);
+            const commit_message = try self.alloc.print("Accept verified task {s} operation {s}", .{ publication.task.id, publication.operation });
             const overwrote_existing = runtime_activation != null or promotion_activation != null or publication.review_fence != null;
-            accepted_revision = try self.commitMergedTree(
-                tree,
-                try self.alloc.print("Accept verified task {s} operation {s}", .{ publication.task.id, publication.operation }),
-                written_files.items,
-                overwrote_existing,
-            );
+            const fast_accepted: ?[]const u8 = if (!overwrote_existing)
+                try self.tryPublishDeltaBundle(
+                    target_head,
+                    publication.source,
+                    publication.task.base_revision,
+                    publication.target,
+                    receipt,
+                    publication_bytes,
+                    commit_message,
+                )
+            else
+                null;
+            if (fast_accepted) |rev| {
+                accepted_revision = rev;
+            } else {
+                // The lease protects this manager's writers; Fossil's no-fork commit
+                // also fences external processes that advance the target branch.
+                const tree = try self.checkoutAt("workspace-integration", target_head);
+                try self.merge(tree, publication.source, publication.task);
+                var written_files: std.ArrayList([]const u8) = .empty;
+                if (runtime_activation) |activation| {
+                    const act_path = try self.alloc.print("activations/{s}.json", .{publication.operation});
+                    try atomicWrite(self.alloc, try join(self.alloc, tree, model.declaration_path), activation.definition);
+                    try atomicWrite(self.alloc, try join(self.alloc, tree, activation.record_path), activation.record);
+                    try atomicWrite(self.alloc, try join(self.alloc, tree, act_path), try json(self.alloc, publication.capability_activation.?));
+                    try written_files.appendSlice(self.alloc, &.{ model.declaration_path, activation.record_path, act_path });
+                }
+                if (promotion_activation) |activation| {
+                    const act_path = try self.alloc.print("activations/{s}.json", .{publication.operation});
+                    try atomicWrite(self.alloc, try join(self.alloc, tree, model.declaration_path), activation.definition);
+                    try atomicWrite(self.alloc, try join(self.alloc, tree, activation.record_path), activation.record);
+                    try atomicWrite(self.alloc, try join(self.alloc, tree, act_path), try json(self.alloc, publication.capability_promotion.?));
+                    try written_files.appendSlice(self.alloc, &.{ model.declaration_path, activation.record_path, act_path });
+                }
+                if (publication.review_fence) |fence| {
+                    var job = try self.loadReviewJob(publication.task, fence.job);
+                    job.state = .published;
+                    job.lease_expires_ms = 0;
+                    job.reported_tokens = try self.retainedReviewTokens(publication.task, job);
+                    const job_path = try self.jobPath(job.id);
+                    try atomicWrite(self.alloc, try join(self.alloc, tree, job_path), try self.reviewJobBytes(job));
+                    try written_files.append(self.alloc, job_path);
+                }
+                try atomicWrite(self.alloc, try join(self.alloc, tree, receipt), publication_bytes);
+                try written_files.append(self.alloc, receipt);
+                accepted_revision = try self.commitMergedTree(
+                    tree,
+                    commit_message,
+                    written_files.items,
+                    overwrote_existing,
+                );
+            }
             const committed = try self.readAtRevision(receipt, accepted_revision);
             if (!std.mem.eql(u8, committed, publication_bytes)) return error.WorkspaceVerificationFailed;
         }
@@ -7765,5 +8162,168 @@ test "fossil_workspace reuses persistent sparse checkouts, batches runtime recor
     });
     try std.testing.expect(try manager.revisionDescendsFrom(accepted_rev, reviewed_rev));
     try std.testing.expectEqualStrings(accepted_rev, try manager.acceptedRevision(planned_task));
+    try manager.verify();
+}
+
+test "fossil_workspace: sparse reuse avoids spurious recovery archives and delta-bundle publication skips workspace-integration checkout" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const repo_path = try join(alloc, root, "repo.fossil");
+    const project_dir = try join(alloc, root, "project");
+    try mkdir(project_dir);
+
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io_mod.environMap();
+    io_mod.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev) else io_mod.setLibcEnviron();
+
+    var writer_queue: WriterQueue = .{};
+    defer writer_queue.deinit();
+
+    var manager = try Manager.init(alloc, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    // 1. Sequential runtime and task sparse commits must reuse sparse checkouts
+    //    with zero `.recovery-*` archives created (regression test for Fossil chnged=1).
+    const r1 = try manager.buildRoutingDecisionFile("sess-r5", "First", .{ .route = "conversation", .reason = "test" });
+    try manager.retainRuntimeFiles(&.{r1}, "Runtime 1");
+    const r2 = try manager.buildRoutingDecisionFile("sess-r5", "Second", .{ .route = "conversation", .reason = "test" });
+    try manager.retainRuntimeFiles(&.{r2}, "Runtime 2");
+
+    const trunk_before = try manager.revision("trunk");
+    const task = try manager.startWithAssignmentAndPlan(
+        "sess-r5-pub",
+        project_dir,
+        "Open https://example.com and tell me the page heading.",
+        null,
+        null,
+        .{ .capability = "general_task", .summary = "Verify live lookup" },
+    );
+    try manager.record(task, "tool_evidence", &[_]struct { id: []const u8, kind: []const u8, status: []const u8, content: []const u8 }{
+        .{ .id = "ev-r5-1", .kind = "tool", .status = "success", .content = "# Example Domain" },
+    });
+    const assessment_json = try std.json.Stringify.valueAlloc(alloc, contract.Assessment{
+        .contractId = task.definition.id,
+        .version = task.definition.version,
+        .obligations = &.{.{ .id = "request_complete", .status = .met, .evidence = &.{"ev-r5-1"}, .note = "Verified" }},
+    }, .{});
+    const assessment_rec = try manager.recordReceipt(task, "review_assessment", .{ .at_ms = io_mod.milliTimestamp(), .data = assessment_json });
+    const reviewed_rev = try manager.checkpoint(task);
+
+    // Confirm zero spurious `.recovery-*` directories after multiple sparse commits.
+    {
+        var root_dir = try std.Io.Dir.cwd().openDir(io_mod.getIo(), manager.root, .{ .iterate = true });
+        defer root_dir.close(io_mod.getIo());
+        var root_it = root_dir.iterate();
+        while (try root_it.next(io_mod.getIo())) |entry| {
+            try std.testing.expect(!std.mem.startsWith(u8, entry.name, "runtime-sparse.recovery-"));
+            try std.testing.expect(!std.mem.startsWith(u8, entry.name, "task-sparse.recovery-"));
+        }
+    }
+
+    // 2. Non-diverged publication takes the fast delta-bundle path and never creates
+    //    the full `workspace-integration` checkout directory.
+    const integration_checkout = try join(alloc, try join(alloc, manager.root, "checkouts"), try hash(alloc, "workspace-integration"));
+    try std.testing.expect(!exists(integration_checkout));
+
+    const accepted_rev = try manager.publish(task, .{
+        .task_id = task.id,
+        .revision = reviewed_rev,
+        .contract_version = task.definition.version,
+        .disposition = "fulfilled",
+        .candidate = "The page heading is Example Domain.",
+        .assessment = assessment_json,
+        .workspace_snapshot = "",
+        .assessment_record = assessment_rec,
+    });
+    try std.testing.expect(!exists(integration_checkout));
+
+    // Verify exact `P trunk_before reviewed_rev` merge ancestry, receipt, and full integrity.
+    const merge_manifest = try manager.immutableArtifact(accepted_rev);
+    const expected_p = try alloc.print("P {s} {s}\n", .{ trunk_before, reviewed_rev });
+    try std.testing.expect(std.mem.find(u8, merge_manifest, expected_p) != null);
+    try std.testing.expect(try manager.revisionDescendsFrom(accepted_rev, reviewed_rev));
+    try std.testing.expectEqualStrings(accepted_rev, try manager.acceptedRevision(task));
+    try manager.verify();
+
+    // 3. Second consecutive delta-bundle publish (target_head is now itself a delta manifest!)
+    //    also skips workspace-integration and passes full verify().
+    const task2 = try manager.startWithAssignmentAndPlan(
+        "sess-r5-pub-2",
+        project_dir,
+        "Open https://example.org and tell me the page heading.",
+        null,
+        null,
+        .{ .capability = "general_task", .summary = "Verify second live lookup" },
+    );
+    const assessment_json_2 = try std.json.Stringify.valueAlloc(alloc, contract.Assessment{
+        .contractId = task2.definition.id,
+        .version = task2.definition.version,
+        .obligations = &.{.{ .id = "request_complete", .status = .met, .evidence = &.{"ev-r5-2"}, .note = "Verified" }},
+    }, .{});
+    const assessment_rec_2 = try manager.recordReceipt(task2, "review_assessment", .{ .at_ms = io_mod.milliTimestamp(), .data = assessment_json_2 });
+    const reviewed_rev_2 = try manager.checkpoint(task2);
+    const accepted_rev_2 = try manager.publish(task2, .{
+        .task_id = task2.id,
+        .revision = reviewed_rev_2,
+        .contract_version = task2.definition.version,
+        .disposition = "fulfilled",
+        .candidate = "The page heading is Example Domain.",
+        .assessment = assessment_json_2,
+        .workspace_snapshot = "",
+        .assessment_record = assessment_rec_2,
+    });
+    try std.testing.expect(!exists(integration_checkout));
+    const expected_p_2 = try alloc.print("P {s} {s}\n", .{ accepted_rev, reviewed_rev_2 });
+    try std.testing.expect(std.mem.find(u8, try manager.immutableArtifact(accepted_rev_2), expected_p_2) != null);
+    try manager.verify();
+
+    // 4. Diverged concurrent task (task3 branched before task4 published) falls back cleanly
+    //    to workspace-integration full merge and passes full verify().
+    const task3 = try manager.start("sess-r5-div-3", project_dir, "Concurrent branch 3", null);
+    const task4 = try manager.start("sess-r5-div-4", project_dir, "Concurrent branch 4", null);
+    const a4 = try std.json.Stringify.valueAlloc(alloc, contract.Assessment{
+        .contractId = task4.definition.id,
+        .version = task4.definition.version,
+        .obligations = &.{.{ .id = "request_complete", .status = .met, .evidence = &.{"ev-4"}, .note = "Ok" }},
+    }, .{});
+    const r4 = try manager.recordReceipt(task4, "review_assessment", .{ .at_ms = io_mod.milliTimestamp(), .data = a4 });
+    const rev4 = try manager.checkpoint(task4);
+    _ = try manager.publish(task4, .{
+        .task_id = task4.id,
+        .revision = rev4,
+        .contract_version = task4.definition.version,
+        .disposition = "fulfilled",
+        .candidate = "Done 4",
+        .assessment = a4,
+        .workspace_snapshot = "",
+        .assessment_record = r4,
+    });
+    const a3 = try std.json.Stringify.valueAlloc(alloc, contract.Assessment{
+        .contractId = task3.definition.id,
+        .version = task3.definition.version,
+        .obligations = &.{.{ .id = "request_complete", .status = .met, .evidence = &.{"ev-3"}, .note = "Ok" }},
+    }, .{});
+    const r3 = try manager.recordReceipt(task3, "review_assessment", .{ .at_ms = io_mod.milliTimestamp(), .data = a3 });
+    const rev3 = try manager.checkpoint(task3);
+    const acc3 = try manager.publish(task3, .{
+        .task_id = task3.id,
+        .revision = rev3,
+        .contract_version = task3.definition.version,
+        .disposition = "fulfilled",
+        .candidate = "Done 3",
+        .assessment = a3,
+        .workspace_snapshot = "",
+        .assessment_record = r3,
+    });
+    try std.testing.expect(exists(integration_checkout));
+    try std.testing.expect(try manager.revisionDescendsFrom(acc3, rev3));
     try manager.verify();
 }

@@ -1153,11 +1153,13 @@ fn runNonInteractiveWithDeps(
             if (rest.len != 1 or (!std.mem.eql(u8, rest[0], "--stdio") and !std.mem.eql(u8, rest[0], "--background-start") and !std.mem.eql(u8, rest[0], "--background-serve"))) return error.InvalidUiHostArgs;
             const Adapter = struct {
                 config: Config,
+                warm_mcp: cli_ask.WarmMcpCache,
                 fn prompt(raw: *anyopaque, args: []const [:0]const u8, ui: *@import("../workspace/ui_session.zig").Host) !u8 {
                     const self: *@This() = @ptrCast(@alignCast(raw));
                     var config = workflowConfig(self.config);
                     config.workspace_root_override = ui.project_root;
                     config.fossil_execution_lease_held = ui.execution_lease_held;
+                    config.warm_mcp = &self.warm_mcp;
                     return cli_ask.runUi(std.heap.c_allocator, args, config, self.config.context_registry, self.config.tool_set, ui);
                 }
                 fn snapshot(raw: *anyopaque, arena: Allocator, args: []const [:0]const u8) ![]const u8 {
@@ -1168,7 +1170,11 @@ fn runNonInteractiveWithDeps(
                     return UiCapture.snapshot(arena, capture.bytes.items, diagnostics.bytes.items, outcome == .handled_failure);
                 }
             };
-            var adapter: Adapter = .{ .config = cfg };
+            var adapter: Adapter = .{
+                .config = cfg,
+                .warm_mcp = cli_ask.WarmMcpCache.init(std.heap.c_allocator),
+            };
+            defer adapter.warm_mcp.deinit();
             if (std.mem.eql(u8, rest[0], "--background-start")) {
                 const manager = try @import("../workspace/fossil_workspace.zig").Manager.ensureBound(alloc);
                 try @import("../workspace/background_control.zig").launchHost(manager);

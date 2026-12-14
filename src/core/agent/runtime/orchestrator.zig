@@ -7552,6 +7552,12 @@ fn processQueuedPromptLoop(
                     .{ .route = .conversation, .reason = "conversational_greeting" }
                 else if (is_bare_continue)
                     .{ .route = .work, .reason = "explicit_contract_continuation" }
+                else if (routing.isDecisiveBrowserWorkRequest(job.prompt))
+                    .{
+                        .route = .work,
+                        .reason = "decisive_browser_work_v1",
+                        .capability = @import("../../workspace/realisation_selection.zig").classifyDeliverable(job.prompt) orelse .general_task,
+                    }
                 else if (classifier_enabled)
                     try routing.decide(arena, job.prompt, route_history, config.cancel_flag)
                 else

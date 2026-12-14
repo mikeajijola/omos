@@ -1,8 +1,18 @@
 // Pure Work status normalization and cache-bypass helpers for GET /api/work.
 // Reconciles Fossil contract state with live background workers and active foreground turns.
 import { stripInternalPromptWrappers } from "./strings.mjs";
+import {
+  DEFAULT_FINGERPRINT_CACHE_TTL_MS,
+  createFingerprintReadCache,
+  fossilFingerprint,
+} from "./fossil-fingerprint.mjs";
 
-export { stripInternalPromptWrappers };
+export {
+  DEFAULT_FINGERPRINT_CACHE_TTL_MS,
+  createFingerprintReadCache,
+  fossilFingerprint,
+  stripInternalPromptWrappers,
+};
 
 /**
  * Remove internal gateway XML prompt wrappers (<company_promotion_hint>,
@@ -284,13 +294,32 @@ function truthyParam(value) {
 export const DEFAULT_WORK_COMPLETED_LIMIT = 40;
 export const DEFAULT_WORK_ARTIFACT_LIMIT = 40;
 export const MAX_WORK_LIMIT = 500;
-export const SUMMARY_INTENT_MAX_CHARS = 200;
-export const SUMMARY_STEP_LABEL_MAX_CHARS = 80;
-export const SUMMARY_MAX_STEPS = 4;
+export const SUMMARY_PREVIEW_MAX_CHARS = 280;
+export const SUMMARY_TITLE_MAX_CHARS = 120;
+export const SUMMARY_INTENT_MAX_CHARS = 180;
+export const SUMMARY_STEP_LABEL_MAX_CHARS = 60;
+export const SUMMARY_MAX_STEPS = 2;
 export const SUMMARY_MAX_AMENDMENTS = 1;
 export const SUMMARY_AMENDMENT_MAX_CHARS = 100;
 export const SUMMARY_MAX_EVIDENCE_PATHS = 6;
 export const SUMMARY_MAX_HISTORY_FILES = 3;
+export const SUMMARY_LARGE_LIST_THRESHOLD = 20;
+export const SUMMARY_LARGE_LIST_MAX_EVIDENCE_PATHS = 2;
+
+const SUMMARY_PREVIEW_KEYS = [
+  "content",
+  "summary",
+  "note",
+  "result",
+  "intent",
+  "description",
+  "markdown",
+  "body",
+  "text",
+  "objective",
+  "reason",
+  "output",
+];
 
 export function isHistoricalWorkStatus(status) {
   const norm = normalizeState(status);
@@ -358,18 +387,80 @@ export function trimWorkAmendments(
   } = {},
 ) {
   if (!Array.isArray(amendments) || amendments.length === 0) return [];
+  const cap = Math.min(maxChars, SUMMARY_PREVIEW_MAX_CHARS);
   const recent = amendments.slice(-maxItems);
   return recent.map((item) => {
-    if (typeof item === "string") return trimWorkText(item, maxChars);
+    if (typeof item === "string") return trimWorkText(item, cap);
     if (!item || typeof item !== "object") return item;
-    const out = { ...item };
-    for (const key of ["text", "note", "reason", "summary", "content", "objective"]) {
-      if (typeof out[key] === "string" && out[key].length > maxChars) {
-        out[key] = trimWorkText(out[key], maxChars);
+    const out = {};
+    for (const [key, value] of Object.entries(item)) {
+      if (typeof value === "string") {
+        out[key] = value.length > cap ? trimWorkText(value, cap) : value;
+      } else if (
+        typeof value === "number" ||
+        typeof value === "boolean" ||
+        value === null
+      ) {
+        out[key] = value;
       }
     }
     return out;
   });
+}
+
+/**
+ * Cap preview string fields (content/summary/note/result/intent/description/etc.)
+ * on a summary-list Work or Artifact node so default GET /api/work stays lean
+ * while leaving `?id=` detail lookups completely untouched.
+ */
+export function trimWorkSummaryNode(
+  node,
+  { maxPreviewChars = SUMMARY_PREVIEW_MAX_CHARS } = {},
+) {
+  if (!node || typeof node !== "object") return node;
+  const cap = Math.min(
+    Number.isFinite(Number(maxPreviewChars)) && Number(maxPreviewChars) > 0
+      ? Math.floor(Number(maxPreviewChars))
+      : SUMMARY_PREVIEW_MAX_CHARS,
+    SUMMARY_PREVIEW_MAX_CHARS,
+  );
+  const out = { ...node };
+  if (typeof out.title === "string" && out.title.length > SUMMARY_TITLE_MAX_CHARS) {
+    out.title = trimWorkText(out.title, SUMMARY_TITLE_MAX_CHARS);
+  }
+  if (out.content && typeof out.content === "object" && !Array.isArray(out.content)) {
+    const nextContent = { ...out.content };
+    for (const key of SUMMARY_PREVIEW_KEYS) {
+      if (typeof nextContent[key] === "string") {
+        const keyCap = key === "intent" ? Math.min(cap, SUMMARY_INTENT_MAX_CHARS) : cap;
+        if (nextContent[key].length > keyCap) {
+          nextContent[key] = trimWorkText(nextContent[key], keyCap);
+        }
+      }
+    }
+    if (Array.isArray(nextContent.amendments)) {
+      nextContent.amendments = trimWorkAmendments(nextContent.amendments, {
+        maxItems: SUMMARY_MAX_AMENDMENTS,
+        maxChars: Math.min(cap, SUMMARY_AMENDMENT_MAX_CHARS),
+      });
+    }
+    if (Array.isArray(nextContent.steps)) {
+      nextContent.steps = nextContent.steps.slice(0, SUMMARY_MAX_STEPS).map((step) => {
+        if (!step || typeof step !== "object") return step;
+        const stepCap = Math.min(cap, SUMMARY_STEP_LABEL_MAX_CHARS);
+        return {
+          ...step,
+          ...(typeof step.label === "string" && step.label.length > stepCap
+            ? { label: trimWorkText(step.label, stepCap) }
+            : {}),
+        };
+      });
+    }
+    out.content = nextContent;
+  } else if (typeof out.content === "string" && out.content.length > cap) {
+    out.content = trimWorkText(out.content, cap);
+  }
+  return out;
 }
 
 export function selectSummaryTasks(
@@ -452,6 +543,32 @@ export function shouldBypassWorkCache(
   if (typeof detailId === "string" && detailId.trim().length > 0) {
     return true;
   }
+  return false;
+}
+
+/**
+ * Determine whether GET /api/contracts should bypass the fingerprint cache.
+ */
+export function shouldBypassContractsCache(url) {
+  if (!url) return false;
+  let parsed = null;
+  try {
+    parsed =
+      url instanceof URL
+        ? url
+        : new URL(String(url), "http://workspace.invalid");
+  } catch {
+    return false;
+  }
+  const params = parsed.searchParams;
+  if (
+    truthyParam(params.get("fresh")) ||
+    truthyParam(params.get("nocache")) ||
+    truthyParam(params.get("refresh"))
+  ) {
+    return true;
+  }
+  if (params.has("t") || params.has("_")) return true;
   return false;
 }
 

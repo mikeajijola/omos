@@ -33,10 +33,18 @@ import {
   SUMMARY_MAX_AMENDMENTS,
   SUMMARY_MAX_EVIDENCE_PATHS,
   SUMMARY_MAX_STEPS,
+  SUMMARY_PREVIEW_MAX_CHARS,
   parseWorkQueryOptions,
   selectSummaryTasks,
+  shouldBypassContractsCache,
   shouldBypassWorkCache,
+  trimWorkSummaryNode,
 } from "../src/gateway/work-status.mjs";
+import {
+  DEFAULT_FINGERPRINT_CACHE_TTL_MS,
+  createFingerprintReadCache,
+  fossilFingerprint,
+} from "../src/gateway/fossil-fingerprint.mjs";
 import { NativePool } from "../src/gateway/native-client.mjs";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
@@ -2152,5 +2160,562 @@ test("R4-5: telegram-bot polling backoff follows 1s -> 2s -> 5s and classifies t
       new Error("Telegram getUpdates failed: Unauthorized"),
     ),
     false,
+  );
+});
+
+test("R5-2: fossilFingerprint cache hits across >10s when unchanged, invalidates immediately on .fossil-wal changes, and single-flight dedupes /api/work and /api/contracts", async () => {
+  assert.equal(DEFAULT_FINGERPRINT_CACHE_TTL_MS, 5 * 60 * 1000);
+  assert.equal(shouldBypassContractsCache("/api/contracts"), false);
+  assert.equal(shouldBypassContractsCache("/api/contracts?fresh=1"), true);
+
+  const tmpDir = makeTempDir("omos-r5-fp-cache-");
+  const instancesDir = path.join(tmpDir, ".fx", "instances");
+  fs.mkdirSync(instancesDir, { recursive: true });
+  const personalFossil = path.join(instancesDir, "personal.fossil");
+  const personalWal = `${personalFossil}-wal`;
+  const companyFossil = path.join(instancesDir, "company.fossil");
+  const companyWal = `${companyFossil}-wal`;
+  fs.writeFileSync(personalFossil, "fossil-db-v1");
+  fs.writeFileSync(companyFossil, "company-db-v1");
+
+  // 1. Pure O(1) fossilFingerprint ignores ENOENT safely and changes immediately when -wal changes.
+  const fpMissing = fossilFingerprint(
+    path.join(tmpDir, "missing-actor"),
+    path.join(tmpDir, "missing-company.fossil"),
+  );
+  assert.equal(fpMissing, "p=0:0:0|pw=0:0:0|c=0:0:0|cw=0:0:0");
+
+  const fpBeforeWal = fossilFingerprint(tmpDir, companyFossil);
+  fs.writeFileSync(personalWal, "wal-frame-1");
+  const fpAfterPersonalWal = fossilFingerprint(tmpDir, companyFossil);
+  assert.notEqual(fpAfterPersonalWal, fpBeforeWal);
+
+  fs.writeFileSync(companyWal, "company-wal-frame-1");
+  const fpAfterCompanyWal = fossilFingerprint(tmpDir, companyFossil);
+  assert.notEqual(fpAfterCompanyWal, fpAfterPersonalWal);
+
+  // 2. End-to-end HTTP test for BOTH /api/work and /api/contracts with controllable clock.
+  let virtualNow = 1_700_000_000_000;
+  let workCalls = 0;
+  let workGate = null;
+  let contractsCalls = 0;
+  let contractsGate = null;
+
+  class ControlledWorkClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "snapshot" && params?.action === "fossil.status") {
+        workCalls += 1;
+        if (workGate) await workGate;
+        return {
+          tasks: [
+            {
+              id: `task-v${workCalls}`,
+              state: "active",
+              created_at_ms: 1700000000000,
+              session: "sess-1",
+              definition: { objective: `Task version ${workCalls}`, version: 1, obligations: [] },
+            },
+          ],
+          files: [],
+        };
+      }
+      return super.request(method, params);
+    }
+  }
+
+  const mockNative = new ControlledWorkClient();
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+    },
+    token: "r5-cache-token",
+    createClient: () => mockNative,
+    now: () => virtualNow,
+    buildContractsPayload: async ({ requestActor }) => {
+      contractsCalls += 1;
+      if (contractsGate) await contractsGate;
+      return {
+        actorId: requestActor?.actorId || "local-owner",
+        companyContracts: [{ id: `contract-v${contractsCalls}`, title: `Contract ${contractsCalls}` }],
+        localDrafts: [],
+        personalMemory: [],
+      };
+    },
+  });
+
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(
+      html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1],
+    ).csrf;
+    const clientId = randomUUID();
+
+    const bridgeGet = async (targetUrl, extraHeaders = {}) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: `http://127.0.0.1:${port}`,
+          "x-omos-client": clientId,
+          "x-omos-csrf": csrf,
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ method: "GET", url: targetUrl }),
+      });
+      return { status: res.status, json: await res.json() };
+    };
+
+    // Single-flight deduping for /api/work: 4 concurrent calls -> 1 fossil.status scan!
+    const workBaseline = workCalls;
+    let releaseWork;
+    workGate = new Promise((r) => {
+      releaseWork = r;
+    });
+    const workConcurrent = Promise.all([
+      bridgeGet("/api/work"),
+      bridgeGet("/api/work"),
+      bridgeGet("/api/work"),
+      bridgeGet("/api/work"),
+    ]);
+    await new Promise((r) => setTimeout(r, 30));
+    releaseWork();
+    workGate = null;
+    const workResults = await workConcurrent;
+    assert.equal(workCalls, workBaseline + 1, "Concurrent /api/work calls must single-flight dedupe");
+    for (const r of workResults) {
+      assert.equal(r.status, 200);
+      assert.equal(r.json.nodes[0].id, `task-v${workCalls}`);
+    }
+
+    // Advance virtual clock by 45s (> old 10s TTL, < 5m ceiling) with UNCHANGED .fossil -> CACHE HIT!
+    virtualNow += 45_000;
+    const workHitAfter45s = await bridgeGet("/api/work");
+    assert.equal(workCalls, workBaseline + 1, "Unchanged .fossil must stay cached across >10s (45s)");
+    assert.equal(workHitAfter45s.json.nodes[0].id, `task-v${workCalls}`);
+
+    // Mutate personal.fossil-wal size + mtime -> IMMEDIATE cache invalidation on next read!
+    fs.writeFileSync(personalWal, "wal-frame-2-longer-content-to-change-size");
+    const workAfterWal = await bridgeGet("/api/work");
+    assert.equal(workCalls, workBaseline + 2, "Changing personal.fossil-wal must invalidate /api/work immediately");
+    assert.equal(workAfterWal.json.nodes[0].id, `task-v${workCalls}`);
+
+    // Single-flight deduping for /api/contracts: 4 concurrent calls -> 1 catalog build!
+    const contractsBaseline = contractsCalls;
+    let releaseContracts;
+    contractsGate = new Promise((r) => {
+      releaseContracts = r;
+    });
+    const contractsConcurrent = Promise.all([
+      bridgeGet("/api/contracts"),
+      bridgeGet("/api/contracts"),
+      bridgeGet("/api/contracts"),
+      bridgeGet("/api/contracts"),
+    ]);
+    await new Promise((r) => setTimeout(r, 30));
+    releaseContracts();
+    contractsGate = null;
+    const contractsResults = await contractsConcurrent;
+    assert.equal(
+      contractsCalls,
+      contractsBaseline + 1,
+      "Concurrent /api/contracts calls must single-flight dedupe",
+    );
+    for (const r of contractsResults) {
+      assert.equal(r.status, 200);
+      assert.equal(r.json.companyContracts[0].id, `contract-v${contractsCalls}`);
+    }
+
+    // Advance virtual clock by 60s (>10s) with UNCHANGED .fossil -> CACHE HIT!
+    virtualNow += 60_000;
+    const contractsHitAfter60s = await bridgeGet("/api/contracts");
+    assert.equal(
+      contractsCalls,
+      contractsBaseline + 1,
+      "Unchanged .fossil must keep /api/contracts cached across >10s (60s)",
+    );
+    assert.equal(
+      contractsHitAfter60s.json.companyContracts[0].id,
+      `contract-v${contractsCalls}`,
+    );
+
+    // Mutate company.fossil-wal -> IMMEDIATE cache invalidation!
+    fs.writeFileSync(companyWal, "company-wal-frame-2-updated-payload");
+    const contractsAfterWal = await bridgeGet("/api/contracts");
+    assert.equal(
+      contractsCalls,
+      contractsBaseline + 2,
+      "Changing company.fossil-wal must invalidate /api/contracts immediately",
+    );
+    assert.equal(
+      contractsAfterWal.json.companyContracts[0].id,
+      `contract-v${contractsCalls}`,
+    );
+
+    // Mutating bridge request (e.g. proposal decision / memory update) invalidates /api/contracts immediately!
+    const beforeMutateContracts = contractsCalls;
+    await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie,
+        origin: `http://127.0.0.1:${port}`,
+        "x-omos-client": clientId,
+        "x-omos-csrf": csrf,
+      },
+      body: JSON.stringify({
+        method: "POST",
+        url: "/api/native/context/memory",
+        body: JSON.stringify({ filename: "notes.md", content: "hello" }),
+      }),
+    });
+    await bridgeGet("/api/contracts");
+    assert.equal(
+      contractsCalls,
+      beforeMutateContracts + 1,
+      "Mutating bridge request must invalidate /api/contracts immediately",
+    );
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R5-2: GET /api/work keeps 96-task + 40-artifact summary under 60 KB and caps preview strings <=280 chars while ?id= detail remains full", async () => {
+  // 1. Unit test trimWorkSummaryNode caps content/summary/note/result/intent <= 280 chars.
+  const hugeBlob = "A".repeat(1200);
+  const trimmed = trimWorkSummaryNode({
+    id: "t-1",
+    kind: "work",
+    title: "T".repeat(250),
+    content: {
+      intent: hugeBlob,
+      summary: hugeBlob,
+      note: hugeBlob,
+      result: hugeBlob,
+      content: hugeBlob,
+      amendments: [{ note: hugeBlob, result: hugeBlob }],
+      steps: [
+        { label: "S".repeat(200), status: "completed" },
+        { label: "S".repeat(200), status: "pending" },
+        { label: "S".repeat(200), status: "pending" },
+      ],
+    },
+  });
+  assert.ok(trimmed.content.intent.length <= SUMMARY_PREVIEW_MAX_CHARS);
+  assert.ok(trimmed.content.summary.length <= SUMMARY_PREVIEW_MAX_CHARS);
+  assert.ok(trimmed.content.note.length <= SUMMARY_PREVIEW_MAX_CHARS);
+  assert.ok(trimmed.content.result.length <= SUMMARY_PREVIEW_MAX_CHARS);
+  assert.ok(trimmed.content.content.length <= SUMMARY_PREVIEW_MAX_CHARS);
+  assert.ok(trimmed.content.amendments[0].note.length <= SUMMARY_PREVIEW_MAX_CHARS);
+  assert.ok(trimmed.content.amendments[0].result.length <= SUMMARY_PREVIEW_MAX_CHARS);
+  assert.ok(trimmed.content.steps.length <= SUMMARY_MAX_STEPS);
+
+  // 2. Full 150-task (56 active/paused + 94 completed -> 96 returned) + 120 artifacts payload < 60 KB!
+  const hugeObjective = "Detailed multi-paragraph contract objective " + "x".repeat(2400);
+  const hugeSummary = "Long task summary " + "s".repeat(1500);
+  const hugeNote = "Long task note " + "n".repeat(1500);
+  const hugeResult = "Long task result " + "r".repeat(1500);
+  const hugeAmendments = Array.from({ length: 8 }, (_, idx) => ({
+    note: `Amendment ${idx} ` + "y".repeat(600),
+    result: `Result ${idx} ` + "z".repeat(600),
+  }));
+  const hugeObligations = Array.from({ length: 12 }, (_, idx) => ({
+    description: `Obligation step ${idx} ` + "w".repeat(300),
+  }));
+
+  const tasks = [];
+  const files = [];
+  for (let i = 0; i < 56; i++) {
+    const id = `active-big-${String(i).padStart(3, "0")}`;
+    tasks.push({
+      id,
+      state: i % 2 === 0 ? "active" : "paused",
+      created_at_ms: 1700000000000 + i * 1000,
+      session: `sess-${id}`,
+      summary: hugeSummary,
+      note: hugeNote,
+      result: hugeResult,
+      amendments: hugeAmendments,
+      definition: {
+        objective: hugeObjective,
+        version: 1,
+        obligations: hugeObligations,
+      },
+    });
+    for (let h = 0; h < 10; h++) files.push(`history/${id}/step-${h}.json`);
+    files.push(`tasks/${id}.json`);
+  }
+  for (let i = 0; i < 94; i++) {
+    const id = `done-big-${String(i).padStart(3, "0")}`;
+    tasks.push({
+      id,
+      state: "accepted",
+      created_at_ms: 1700005000000 + i * 1000,
+      session: `sess-${id}`,
+      summary: hugeSummary,
+      note: hugeNote,
+      result: hugeResult,
+      amendments: hugeAmendments,
+      definition: {
+        objective: hugeObjective,
+        version: 1,
+        obligations: hugeObligations,
+      },
+    });
+    for (let h = 0; h < 10; h++) files.push(`history/${id}/step-${h}.json`);
+    files.push(`acceptances/${id}.json`);
+    files.push(`tasks/${id}.json`);
+  }
+  for (let a = 0; a < 120; a++) {
+    files.push(`documents/deliverable-${String(a).padStart(3, "0")}.md`);
+  }
+
+  class MassiveWorkClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "snapshot" && params?.action === "fossil.status") {
+        return { tasks, files };
+      }
+      return super.request(method, params);
+    }
+  }
+
+  const tmpDir = makeTempDir("omos-r5-work-60kb-");
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+    },
+    token: "r5-work-60kb-token",
+    createClient: () => new MassiveWorkClient(),
+  });
+
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(
+      html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1],
+    ).csrf;
+    const clientId = randomUUID();
+
+    const bridgeGet = async (targetUrl) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: `http://127.0.0.1:${port}`,
+          "x-omos-client": clientId,
+          "x-omos-csrf": csrf,
+        },
+        body: JSON.stringify({ method: "GET", url: targetUrl }),
+      });
+      const text = await res.text();
+      return { status: res.status, bytes: Buffer.byteLength(text, "utf8"), json: JSON.parse(text) };
+    };
+
+    const summary = await bridgeGet("/api/work");
+    assert.equal(summary.status, 200);
+    assert.equal(summary.json.meta.returnedTasks, 96);
+    assert.ok(
+      summary.bytes < 60 * 1024,
+      `Expected 96-task /api/work summary < 60 KB, got ${(summary.bytes / 1024).toFixed(1)} KB`,
+    );
+
+    const sampleSummary = summary.json.nodes.find((n) => n.id === "active-big-000");
+    assert.ok(sampleSummary);
+    assert.ok(sampleSummary.content.intent.length <= SUMMARY_PREVIEW_MAX_CHARS);
+    assert.ok((sampleSummary.content.summary || "").length <= SUMMARY_PREVIEW_MAX_CHARS);
+    assert.ok((sampleSummary.content.note || "").length <= SUMMARY_PREVIEW_MAX_CHARS);
+    assert.ok((sampleSummary.content.result || "").length <= SUMMARY_PREVIEW_MAX_CHARS);
+
+    // Single-task ?id= lookup must stay 100% untruncated!
+    const detail = await bridgeGet("/api/work?id=active-big-000");
+    assert.equal(detail.status, 200);
+    const detailNode = detail.json.nodes.find((n) => n.id === "active-big-000");
+    assert.equal(detailNode.content.intent, hugeObjective);
+    assert.equal(detailNode.content.summary, hugeSummary);
+    assert.equal(detailNode.content.note, hugeNote);
+    assert.equal(detailNode.content.result, hugeResult);
+    assert.equal(detailNode.content.steps.length, 12);
+    assert.equal(detailNode.content.amendments.length, 8);
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R5-3 & R5-4: Mobile 390x844 polish (Calendar pills, >=36px banner/chat targets, Fleet Admin scroll tables), Documents instant delete feedback, and zero allow-scripts+allow-same-origin iframe warnings", async () => {
+  const calendarCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/native/calendar.css"),
+    "utf8",
+  );
+  const onboardingTsx = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/native/onboarding-banner.tsx"),
+    "utf8",
+  );
+  const globalsCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/app/globals.css"),
+    "utf8",
+  );
+  const adminCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/admin/admin.css"),
+    "utf8",
+  );
+  const nativeCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/native/native.css"),
+    "utf8",
+  );
+  const personalDocsTsx = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/native/personal-documents.tsx"),
+    "utf8",
+  );
+  const browserHostJs = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "src/browser-host.js"),
+    "utf8",
+  );
+
+  // R5-3A: Calendar day cells and event pills clamp width and truncate cleanly.
+  assert.match(
+    calendarCss,
+    /\.calendar-day\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%[^}]*overflow:\s*hidden/s,
+  );
+  assert.match(
+    calendarCss,
+    /\.calendar-event\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*nowrap/s,
+  );
+  assert.match(
+    calendarCss,
+    /\.calendar-chip\s*\{[^}]*min-width:\s*0[^}]*max-width:\s*100%[^}]*overflow:\s*hidden[^}]*text-overflow:\s*ellipsis[^}]*white-space:\s*nowrap/s,
+  );
+
+  // R5-3B: OnboardingBanner buttons & Chat composer chips have min-height >= 36px on mobile (<=700px).
+  assert.match(
+    onboardingTsx,
+    /@media\s*\(max-width:\s*700px\)\s*\{[^}]*\[data-onboarding-banner="true"\]\s+button\s*\{[^}]*min-height:\s*36px/s,
+  );
+  const mobileGlobals = globalsCss.slice(globalsCss.indexOf("@media (max-width: 700px)"));
+  assert.match(
+    mobileGlobals,
+    /\.composer-context,\s*\.composer-model-settings\s*\{[^}]*min-height:\s*36px/s,
+  );
+
+  // R5-3C: Fleet Admin responsive table containers clamp inside grid with touch horizontal scroll.
+  assert.match(
+    adminCss,
+    /\.admin-table-wrap\s*\{[^}]*max-width:\s*100%[^}]*min-width:\s*0[^}]*overflow-x:\s*auto[^}]*-webkit-overflow-scrolling:\s*touch/s,
+  );
+  assert.match(
+    nativeCss,
+    /\.admin-console-section\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)[^}]*min-width:\s*0[^}]*max-width:\s*100%/s,
+  );
+
+  // R5-4A: Documents delete immediately removes item from listing state and clears stale filename from notice/selection.
+  assert.ok(
+    personalDocsTsx.includes("applyDeletedItemToListing"),
+    "PersonalDocuments must optimistically remove deleted items from listing state",
+  );
+  assert.equal(
+    personalDocsTsx.includes('setNotice(`Deleted "${deletedName}".`)'),
+    false,
+    "Delete confirmation banner must not leave deleted filename lingering in the DOM",
+  );
+  // Compile and unit-test applyDeletedItemToListing directly.
+  const cacheDir = path.join(GATEWAY_ROOT, ".cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(cacheDir, "omos-r5-docs-delete-"));
+  const prevInitial = globalThis.__OMOS_INITIAL__;
+  const prevParent = globalThis.parent;
+  const prevAddEventListener = globalThis.addEventListener;
+  globalThis.__OMOS_INITIAL__ = {
+    channel: "r5-docs-delete-test",
+    route: "/documents",
+    state: {},
+    projection: { records: [] },
+    bootstrap: {},
+  };
+  globalThis.parent = { postMessage() {} };
+  globalThis.addEventListener = () => {};
+  try {
+    const out = await esbuild({
+      entryPoints: [
+        path.join(
+          GATEWAY_ROOT,
+          "template/src/components/native/personal-documents.tsx",
+        ),
+      ],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      packages: "external",
+      tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+      loader: { ".css": "empty" },
+    });
+    const modPath = path.join(tmpDir, "personal-documents.mjs");
+    fs.writeFileSync(modPath, out.outputFiles[0].text);
+    const { applyDeletedItemToListing } = await import(pathToFileURL(modPath));
+    const before = {
+      actorId: "alice",
+      folder: "",
+      query: "",
+      breadcrumbs: [{ name: "My Uploads", path: "" }],
+      folders: [{ path: "briefs", name: "briefs", parent: "", createdAt: "", updatedAt: "" }],
+      files: [
+        { path: "temp-note.txt", name: "temp-note.txt", folder: "", size: 120, mimeType: "text/plain", sha256: null, uploadedAt: "", updatedAt: "" },
+        { path: "keep.txt", name: "keep.txt", folder: "", size: 80, mimeType: "text/plain", sha256: null, uploadedAt: "", updatedAt: "" },
+      ],
+      allFolders: ["briefs"],
+      summary: { totalFiles: 2, totalFolders: 1, totalBytes: 200 },
+    };
+    const after = applyDeletedItemToListing(before, { kind: "file", path: "temp-note.txt" });
+    assert.equal(after.files.length, 1);
+    assert.equal(after.files[0].name, "keep.txt");
+    assert.equal(after.summary.totalFiles, 1);
+    assert.equal(after.summary.totalBytes, 80);
+  } finally {
+    globalThis.__OMOS_INITIAL__ = prevInitial;
+    globalThis.parent = prevParent;
+    globalThis.addEventListener = prevAddEventListener;
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // R5-4B: Zero iframes anywhere in apps/gateway combine allow-scripts + allow-same-origin.
+  assert.equal(
+    /allow-scripts[^"']*allow-same-origin|allow-same-origin[^"']*allow-scripts/.test(
+      browserHostJs,
+    ),
+    false,
+    "browser-host.js must never combine allow-scripts and allow-same-origin on an iframe sandbox",
+  );
+  // Workspace UI srcdoc iframe retains strict opaque sandbox (no allow-same-origin).
+  assert.ok(
+    browserHostJs.includes('frame.setAttribute("sandbox", "allow-scripts allow-forms allow-downloads")'),
+    "Editable workspace srcdoc iframe must remain strictly opaque without allow-same-origin",
+  );
+  // Unavailable browser srcdoc notice uses empty sandbox (no scripts, no same-origin).
+  assert.ok(
+    browserHostJs.includes('frame.setAttribute("sandbox", "")'),
+    "Static unavailable-browser srcdoc iframe must use empty sandbox",
   );
 });

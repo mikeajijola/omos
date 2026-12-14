@@ -341,6 +341,10 @@ fn materialise(manager: workspace.Manager, task: workspace.Task, selection: Sele
     const revision_id = try manager.currentRevision(task);
     if (previous) |saved| if (saved.version == 3 and saved.pending == null and std.mem.eql(u8, saved.revision, revision_id) and !selection.all and selection.path == null and !selection.skill_index) return;
     const local = try localFiles(manager, task);
+    if (previous == null and local.len == 0 and !selection.all and selection.path == null and !selection.skill_index) {
+        try saveBaseline(manager, task, revision_id, &.{});
+        return;
+    }
     const old = try priorEntries(manager.alloc, previous, local);
     const changed = if (previous) |saved| try manager.changedPaths(saved.revision, revision_id) else &.{};
     var desired: std.ArrayList(Desired) = .empty;

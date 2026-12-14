@@ -496,7 +496,14 @@
 .admin-table-wrap {
   border: 1px solid var(--border, #e0e7d8);
   border-radius: 9px;
-  overflow: auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  box-sizing: border-box;
   background: var(--surface, #fff);
 }
 .admin-table {
@@ -1176,9 +1183,15 @@
   .settings-panel dd {
     margin-bottom: 13px;
   }
+  .admin-table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    padding-bottom: 2px;
+  }
   .admin-table td,
   .admin-table th {
-    padding: 13px;
+    padding: 11px 12px;
   }
   .work-detail .admin-callout {
     flex-wrap: wrap;

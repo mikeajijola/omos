@@ -198,6 +198,49 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+export function applyDeletedItemToListing(
+  prev: ListingResponse | null,
+  target: { kind: "file" | "folder"; path: string },
+): ListingResponse | null {
+  if (!prev) return prev;
+  const isMatch = (candidatePath: string) =>
+    candidatePath === target.path ||
+    (target.kind === "folder" && candidatePath.startsWith(`${target.path}/`));
+
+  const removedFiles = prev.files.filter((file) => isMatch(file.path));
+  const nextFiles = prev.files.filter((file) => !isMatch(file.path));
+  const nextFolders = prev.folders.filter((item) => !isMatch(item.path));
+  const nextAllFolders = (prev.allFolders ?? []).filter((f) => !isMatch(f));
+
+  const removedBytes = removedFiles.reduce(
+    (acc, file) => acc + (Number.isFinite(file.size) ? file.size : 0),
+    0,
+  );
+  const removedFolderCount = prev.folders.length - nextFolders.length;
+  const nextSummary: PersonalDocumentsSummary = {
+    totalFiles: Math.max(
+      0,
+      (prev.summary?.totalFiles ?? prev.files.length) - removedFiles.length,
+    ),
+    totalFolders: Math.max(
+      0,
+      (prev.summary?.totalFolders ?? prev.folders.length) - removedFolderCount,
+    ),
+    totalBytes: Math.max(
+      0,
+      (prev.summary?.totalBytes ?? 0) - removedBytes,
+    ),
+  };
+
+  return {
+    ...prev,
+    files: nextFiles,
+    folders: nextFolders,
+    allFolders: nextAllFolders,
+    summary: nextSummary,
+  };
+}
+
 export function PersonalDocuments({
   onSummaryChange,
 }: {
@@ -511,23 +554,44 @@ export function PersonalDocuments({
 
   async function handleConfirmDelete() {
     if (!deleteTarget) return;
+    const target = deleteTarget;
     setSubmittingDelete(true);
     setError("");
     setNotice("");
+    setUploadStatus("");
     try {
       const res = await companyFetch(
-        `/api/documents/uploads?path=${encodeURIComponent(deleteTarget.path)}`,
+        `/api/documents/uploads?path=${encodeURIComponent(target.path)}`,
         { method: "DELETE" },
       );
       const body = await res.json();
       if (!res.ok) throw new Error(body.error || "Could not delete item");
-      const deletedName = deleteTarget.name;
+      const matchesDeleted = (candidatePath?: string | null) =>
+        Boolean(
+          candidatePath &&
+            (candidatePath === target.path ||
+              (target.kind === "folder" &&
+                candidatePath.startsWith(`${target.path}/`))),
+        );
       setDeleteTarget(null);
-      if (previewTarget?.path === deleteTarget.path) {
+      if (matchesDeleted(previewTarget?.path)) {
         setPreviewTarget(null);
         setPreviewData(null);
+        setPreviewError("");
       }
-      setNotice(`Deleted "${deletedName}".`);
+      if (matchesDeleted(moveTarget?.path)) {
+        setMoveTarget(null);
+      }
+      setListing((prev) => {
+        const next = applyDeletedItemToListing(prev, target);
+        if (next?.summary) {
+          onSummaryChange?.(next.summary);
+        }
+        return next;
+      });
+      setNotice(
+        target.kind === "folder" ? "Folder deleted." : "File deleted.",
+      );
       await loadListing(folder, searchQuery);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Could not delete item");

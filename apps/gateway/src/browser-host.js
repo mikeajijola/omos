@@ -457,11 +457,17 @@ function projectBrowser(owner, data) {
     frame.title = available
       ? "BrowserOS neo desktop"
       : "Company browser availability";
-    frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
-    if (available) frame.src = base + "api/browser/desktop/";
-    else
+    if (available) {
+      // Trusted same-origin gateway desktop viewer protected by its own strict CSP
+      // (default-src 'none'; script-src 'self'). Avoid redundant sandbox attributes
+      // that trigger browser same-origin sandbox-escape warnings.
+      frame.src = base + "api/browser/desktop/";
+    } else {
+      // Static availability notice needs neither scripts nor same-origin access.
+      frame.setAttribute("sandbox", "");
       frame.srcdoc =
         '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#fafbf8;color:#252c28;font:14px system-ui}body{display:grid;place-items:center}section{max-width:420px;text-align:center;padding:32px}h2{font-size:20px;font-weight:500}p{color:#7d857f;line-height:1.6}</style></head><body><section role="status"><h2>Browser is not configured</h2><p>An administrator can connect a browser for this company workspace.</p></section></body></html>';
+    }
     document.body.append(frame);
     browserSurface = { frame, owner, available, paused: false };
   } else if (browserSurface.paused) {
@@ -574,7 +580,7 @@ function reloadBrowserSurface(owner) {
   }
   const frame = document.createElement("iframe");
   frame.title = "BrowserOS neo desktop";
-  frame.setAttribute("sandbox", "allow-scripts allow-same-origin");
+  // Trusted same-origin gateway desktop viewer protected by its own strict CSP.
   frame.src = base + "api/browser/desktop/?reconnect=" + Date.now();
   document.body.append(frame);
   browserSurface = {
