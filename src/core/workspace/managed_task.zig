@@ -278,6 +278,7 @@ pub const Turn = struct {
     filesystem_view: bool = false,
     workspace_dirty: bool = false,
     had_mutating_step: bool = false,
+    initial_checkpoint_deferred: bool = false,
     execution_lease: ?workspace.ExecutionLease = null,
     maintenance: ?@import("projection_maintenance.zig").Handle = null,
     projection_pin: ?@import("../shared/resource_pin.zig").Pin = null,
@@ -300,6 +301,20 @@ pub const Turn = struct {
         continuing: bool,
         capability_override: ?[]const u8,
         skills: []const @import("../skills/skill_contract.zig").Skill,
+    ) !?Turn {
+        return beginResolvedWithOptions(alloc, session, parent_session, project, prompt, continuing, capability_override, skills, false);
+    }
+
+    pub fn beginResolvedWithOptions(
+        alloc: std.mem.Allocator,
+        session: []const u8,
+        parent_session: ?[]const u8,
+        project: []const u8,
+        prompt: []const u8,
+        continuing: bool,
+        capability_override: ?[]const u8,
+        skills: []const @import("../skills/skill_contract.zig").Skill,
+        defer_initial_checkpoint: bool,
     ) !?Turn {
         const manager = try workspace.Manager.ensureBound(alloc);
         const parent = if (parent_session) |id| try manager.active(id) else null;
@@ -367,7 +382,14 @@ pub const Turn = struct {
             });
         }
         try manager.record(turn.task, "user_request", .{ .text = prompt, .origin = if (parent_session == null) "user" else "delegation" });
-        _ = try manager.checkpoint(turn.task);
+        const can_defer_checkpoint = defer_initial_checkpoint and !turn.recycled and
+            turn.task.amendments.len == 0 and !turn.task.revision_pending and
+            turn.task.model_basis != null and turn.task.model_basis.?.capability == null;
+        if (can_defer_checkpoint) {
+            turn.initial_checkpoint_deferred = true;
+        } else {
+            _ = try manager.checkpoint(turn.task);
+        }
         turn.recovery_context = try @import("execution_recovery.zig").context(manager, turn.task);
         turn.projection_pin = try @import("../shared/resource_pin.zig").acquire(try @import("filesystem_projection.zig").retentionPath(manager, turn.task), manager.operation_control);
         {
@@ -1804,4 +1826,85 @@ test "managed_task read-only browser lookup skips mutation checkpoints and fast-
 
     try turn.publish(candidate);
     try std.testing.expectEqual(@FieldType(workspace.Task, "state").accepted, turn.task.state);
+}
+
+test "managed_task: deferred initial checkpoint coalesces user_request into setPlan before read-only publish" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const io_mod = @import("../shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "repo.fossil" });
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io_mod.getIo(), project_dir, .fromMode(0o700));
+
+    const EnvFallback = struct {
+        var empty: std.process.Environ.Map = .init(std.heap.page_allocator);
+    };
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.setEnvironMap(&EnvFallback.empty);
+
+    const manager = try workspace.Manager.init(alloc, repo_path);
+    try manager.use();
+
+    const prompt = "Using your BrowserOS neo browser, open https://example.com and tell me the page heading.";
+    var turn = (try Turn.beginResolvedWithOptions(
+        alloc,
+        "sess-deferred-plan",
+        null,
+        project_dir,
+        prompt,
+        false,
+        "general_task",
+        &.{},
+        true,
+    )).?;
+    defer turn.release();
+
+    try std.testing.expect(turn.initial_checkpoint_deferred);
+    const rev_before_plan = try turn.manager.currentRevision(turn.task);
+
+    turn.task = try turn.manager.setPlan(
+        turn.task,
+        "general_task",
+        "Retain the complete authenticated request as the work contract.",
+        &.{},
+        &.{},
+    );
+    turn.initial_checkpoint_deferred = false;
+
+    const rev_after_plan = try turn.manager.currentRevision(turn.task);
+    try std.testing.expect(!std.mem.eql(u8, rev_before_plan, rev_after_plan));
+    const plan_ci = try turn.manager.checkinMetadata(rev_after_plan);
+    try std.testing.expectEqualStrings(rev_before_plan, plan_ci.parent.?);
+
+    const readonly_run_args = "{\"code\":\"const page = await browser.open('https://example.com'); return await page.read('h1');\"}";
+    const tool_calls = [_]types.ToolCall{
+        .{ .id = "c1", .name = "mcp_browseros-neo_run", .arguments_json = readonly_run_args },
+    };
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    try messages.append(alloc, .{ .role = .assistant, .tool_calls = &tool_calls });
+    try messages.append(alloc, .{
+        .role = .tool,
+        .tool_call_id = "c1",
+        .tool_name = "mcp_browseros-neo_run",
+        .tool_result_status = .success,
+        .content = "# Example Domain",
+    });
+
+    const candidate = "The page heading is Example Domain.";
+    _ = try turn.fastVerifyReadOnly(alloc, messages.items);
+    const rev_after_fast = try turn.manager.currentRevision(turn.task);
+    const fast_ci = try turn.manager.checkinMetadata(rev_after_fast);
+    try std.testing.expectEqualStrings(rev_after_plan, fast_ci.parent.?);
+
+    try turn.publish(candidate);
+    try std.testing.expectEqual(@FieldType(workspace.Task, "state").accepted, turn.task.state);
+    try turn.manager.verify();
 }

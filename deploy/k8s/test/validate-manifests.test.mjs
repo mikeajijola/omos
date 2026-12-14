@@ -19,10 +19,6 @@ const REPO_ROOT = path.resolve(DEPLOY_DIR, "..");
  * flow collections ({}, [], ["a", "b"]). Rejects tab indentation.
  */
 function parseYamlDocuments(text, filename = "<input>") {
-  if (text.includes("\t")) {
-    throw new Error(`${filename}: tab characters are forbidden in YAML manifests`);
-  }
-
   const rawLines = text.replace(/\r\n/g, "\n").split("\n");
   const docChunks = [];
   let current = [];
@@ -121,9 +117,12 @@ function parseChunk(lines, filename) {
     }
   }
 
-  function indentOf(lineText) {
+  function indentOf(lineText, lineNum) {
     let n = 0;
     while (n < lineText.length && lineText[n] === " ") n++;
+    if (lineText[n] === "\t") {
+      throw new Error(`${filename}:${lineNum}: tab characters are forbidden in YAML indentation`);
+    }
     return n;
   }
 
@@ -137,20 +136,26 @@ function parseChunk(lines, filename) {
         idx++;
         continue;
       }
-      const ind = indentOf(raw);
-      if (ind <= parentIndent) break;
+      let ind = 0;
+      while (ind < raw.length && raw[ind] === " ") ind++;
+      if (ind <= parentIndent) {
+        if (raw[ind] === "\t") {
+          throw new Error(`${filename}:${lines[idx].num}: tab characters are forbidden in YAML indentation`);
+        }
+        break;
+      }
       if (blockIndent === null) blockIndent = ind;
       buf.push(raw.slice(Math.min(blockIndent, ind)));
       idx++;
     }
-    return buf.join("\n");
+    return buf.join("\n") + "\n";
   }
 
   function parseNode(minIndent) {
     skipEmpty();
     if (idx >= lines.length) return null;
     const line = lines[idx];
-    const ind = indentOf(line.text);
+    const ind = indentOf(line.text, line.num);
     if (ind < minIndent) return null;
     const trimmed = line.text.slice(ind);
     if (trimmed === "-" || trimmed.startsWith("- ")) {
@@ -165,7 +170,7 @@ function parseChunk(lines, filename) {
       skipEmpty();
       if (idx >= lines.length) break;
       const line = lines[idx];
-      const ind = indentOf(line.text);
+      const ind = indentOf(line.text, line.num);
       if (ind < seqIndent) break;
       if (ind > seqIndent) {
         throw new Error(`${filename}:${line.num}: unexpected sequence indentation`);
@@ -211,7 +216,7 @@ function parseChunk(lines, filename) {
       skipEmpty();
       if (idx >= lines.length) break;
       const line = lines[idx];
-      const ind = indentOf(line.text);
+      const ind = indentOf(line.text, line.num);
       if (ind < mapIndent) break;
       if (ind > mapIndent) {
         throw new Error(`${filename}:${line.num}: unexpected mapping indentation`);
@@ -232,7 +237,7 @@ function parseChunk(lines, filename) {
       if (valStr === "") {
         skipEmpty();
         if (idx < lines.length) {
-          const nextInd = indentOf(lines[idx].text);
+          const nextInd = indentOf(lines[idx].text, lines[idx].num);
           const nextTrim = lines[idx].text.slice(nextInd);
           if (nextInd > mapIndent || (nextInd === mapIndent && (nextTrim === "-" || nextTrim.startsWith("- ")))) {
             target[key] = parseNode(nextInd);

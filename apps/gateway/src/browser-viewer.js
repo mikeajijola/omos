@@ -8,9 +8,64 @@ let active = null,
   retryTimer,
   statusTimer,
   stopped = false,
+  pausedByHost = false,
+  pausedByVisibility = false,
   failures = 0,
   lastFrameAt = 0,
   RFB;
+function closeHandle(value) {
+  if (!value || typeof value !== "object") return;
+  if (typeof value.close === "function") {
+    try {
+      if (value.state !== "closed") value.close();
+    } catch {}
+  }
+}
+function releaseMediaHandles(rfb) {
+  if (!rfb || typeof rfb !== "object") return;
+  try {
+    const queue = rfb._display?._renderQ;
+    if (Array.isArray(queue)) {
+      for (const item of queue) {
+        if (!item || typeof item !== "object") continue;
+        closeHandle(item);
+        for (const value of Object.values(item)) {
+          closeHandle(value);
+        }
+      }
+      queue.length = 0;
+    }
+  } catch {}
+  try {
+    const decoders = rfb._decoders;
+    if (decoders && typeof decoders === "object") {
+      const list =
+        decoders instanceof Map ? decoders.values() : Object.values(decoders);
+      for (const decoder of list) {
+        if (!decoder || typeof decoder !== "object") continue;
+        closeHandle(decoder._decoder);
+        closeHandle(decoder.decoder);
+        closeHandle(decoder._videoDecoder);
+        if (Array.isArray(decoder._frames)) {
+          for (const frame of decoder._frames) closeHandle(frame);
+          decoder._frames.length = 0;
+        }
+      }
+    }
+  } catch {}
+  try {
+    if (typeof rfb._display?.flush === "function") {
+      rfb._display.flush();
+    }
+  } catch {}
+}
+function clearCanvas(canvas) {
+  if (!canvas || typeof canvas !== "object") return;
+  try {
+    if (canvas.width) canvas.width = 0;
+    if (canvas.height) canvas.height = 0;
+  } catch {}
+}
 function report(state, message, extra = {}) {
   clearTimeout(statusTimer);
   status.textContent = message;
@@ -45,20 +100,45 @@ function retain(attempt) {
   retained.hidden = false;
   lastFrameAt = Date.now();
 }
-function teardownAttempt(attempt) {
+function teardownAttempt(attempt, { retainFrame = true } = {}) {
   if (!attempt) return;
-  retain(attempt);
+  if (retainFrame) retain(attempt);
   clearTimeout(attempt.deadline);
   cancelAnimationFrame(attempt.paint);
   if (attempt.onResize && typeof removeEventListener === "function")
     removeEventListener("resize", attempt.onResize);
   if (active === attempt) active = null;
+  const rfb = attempt.rfb;
+  attempt.rfb = null;
+  releaseMediaHandles(rfb);
   try {
-    attempt.rfb?.disconnect();
+    rfb?.disconnect();
   } catch {}
+  releaseMediaHandles(rfb);
+  clearCanvas(attempt.sample);
+  attempt.sample = null;
+  if (!retainFrame) clearCanvas(attempt.canvas);
+  attempt.canvas = null;
   try {
     attempt.stage?.remove();
   } catch {}
+}
+function pauseViewer({ dispose = false } = {}) {
+  stopped = true;
+  clearTimeout(retryTimer);
+  clearTimeout(statusTimer);
+  if (active) teardownAttempt(active, { retainFrame: !dispose });
+  if (dispose) {
+    clearCanvas(retained);
+    retained.hidden = true;
+  }
+}
+function resumeViewer() {
+  if (!stopped && active) return;
+  stopped = false;
+  failures = 0;
+  clearTimeout(retryTimer);
+  void connect();
 }
 function recover(attempt) {
   if (attempt !== active || stopped) return;
@@ -80,6 +160,8 @@ function recover(attempt) {
   );
 }
 function forceReconnect(requestId) {
+  pausedByHost = false;
+  pausedByVisibility = false;
   stopped = false;
   failures = 0;
   clearTimeout(retryTimer);
@@ -127,6 +209,7 @@ async function connect() {
       const connectedAt = performance.now();
       const sample = document.createElement("canvas");
       sample.width = sample.height = 16;
+      attempt.sample = sample;
       const context = sample.getContext("2d", { willReadFrequently: true });
       const painted = () => {
         if (active !== attempt || stopped) return;
@@ -141,6 +224,8 @@ async function connect() {
           if (nonblack || performance.now() - connectedAt > 1500) {
             clearTimeout(attempt.deadline);
             retain(attempt);
+            clearCanvas(sample);
+            attempt.sample = null;
             stage.style.visibility = "visible";
             failures = 0;
             report("connected", "Connected to BrowserOS neo");
@@ -161,18 +246,44 @@ addEventListener("message", (event) => {
   if (event.source !== parent || event.origin !== location.origin) return;
   if (event.data?.type === "omos.browser.reconnect") {
     forceReconnect(event.data.requestId);
+  } else if (event.data?.type === "omos.browser.pause") {
+    pausedByHost = true;
+    pauseViewer({ dispose: false });
+  } else if (event.data?.type === "omos.browser.dispose") {
+    pausedByHost = true;
+    pauseViewer({ dispose: true });
+  } else if (event.data?.type === "omos.browser.resume") {
+    pausedByHost = false;
+    pausedByVisibility = false;
+    resumeViewer();
   }
 });
 addEventListener("online", () => {
-  if (!active) void connect();
+  if (!active && !stopped && !pausedByHost && !pausedByVisibility)
+    void connect();
 });
 addEventListener("pagehide", () => {
-  stopped = true;
-  clearTimeout(retryTimer);
-  clearTimeout(statusTimer);
-  clearTimeout(active?.deadline);
-  cancelAnimationFrame(active?.paint);
-  active?.rfb?.disconnect();
+  pauseViewer({ dispose: true });
 });
+addEventListener("beforeunload", () => {
+  pauseViewer({ dispose: true });
+});
+if (typeof document?.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      if (!stopped) {
+        pausedByVisibility = true;
+        pauseViewer({ dispose: false });
+      }
+    } else if (
+      document.visibilityState === "visible" &&
+      pausedByVisibility &&
+      !pausedByHost
+    ) {
+      pausedByVisibility = false;
+      resumeViewer();
+    }
+  });
+}
 report("connecting", "Connecting to BrowserOS neo…");
 void connect();

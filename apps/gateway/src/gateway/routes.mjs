@@ -1010,7 +1010,11 @@ export function createGatewayHandler({
             ...(reconcile ? { reconcile: true } : {}),
             ...(data.now !== undefined ? { now: data.now } : {}),
           });
-          return reply(201, { ok: true, surface });
+          const status =
+            surface?.reconciled === true && surface?.created !== true
+              ? 200
+              : 201;
+          return reply(status, { ok: true, surface });
         }
         if (action === "wake") {
           const allowAutoProvision =

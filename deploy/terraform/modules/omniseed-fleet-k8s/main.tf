@@ -162,177 +162,172 @@ locals {
     "app.kubernetes.io/managed-by" = "terraform"
   }
 
-  admin_cidr_block = length(var.admin_allowed_cidrs) > 0 ? join("\n", [
-    "  @blocked not remote_ip ${join(" ", var.admin_allowed_cidrs)}",
-    "  respond @blocked \"Forbidden\" 403",
-  ]) : ""
+  admin_cidr_block = length(var.admin_allowed_cidrs) > 0 ? "\n\n\t@blocked not remote_ip ${join(" ", var.admin_allowed_cidrs)}\n\trespond @blocked \"Forbidden\" 403" : ""
 
   caddyfile = <<-CADDY
     {$PUBLIC_HOST} {
-      encode zstd gzip
-      redir /neo /neo/ permanent
+    	encode zstd gzip
+    	redir /neo /neo/ permanent
 
-      # Strip client-supplied actor identity headers at the edge; only verified
-      # headers copied from telegram-bot:8090 /auth-check reach upstream.
-      request_header -X-Omos-Actor-Id
-      request_header -X-Omos-Actor-Name
-      request_header -X-Omos-Actor-Role
+    	# Strip client-supplied actor identity headers at the edge; only verified
+    	# headers copied from telegram-bot:8090 /auth-check reach upstream.
+    	request_header -X-Omos-Actor-Id
+    	request_header -X-Omos-Actor-Name
+    	request_header -X-Omos-Actor-Role
 
-      # Strict 3-origin separation: never serve /admin on the employee host.
-      handle /admin* {
-        respond "Not Found" 404
-      }
+    	# Strict 3-origin separation: never serve /admin on the employee host.
+    	handle /admin* {
+    		respond "Not Found" 404
+    	}
 
-      handle /auth/* {
-        reverse_proxy telegram-bot:8090
-      }
+    	handle /auth/* {
+    		reverse_proxy telegram-bot:8090
+    	}
 
-      @neo_token_login {
-        path /neo*
-        query t=*
-      }
-      handle @neo_token_login {
-        reverse_proxy telegram-bot:8090
-      }
+    	@neo_token_login {
+    		path /neo*
+    		query t=*
+    	}
+    	handle @neo_token_login {
+    		reverse_proxy telegram-bot:8090
+    	}
 
-      @web_token_login {
-        path / /web*
-        query t=*
-      }
-      handle @web_token_login {
-        reverse_proxy telegram-bot:8090
-      }
+    	@web_token_login {
+    		path / /web*
+    		query t=*
+    	}
+    	handle @web_token_login {
+    		reverse_proxy telegram-bot:8090
+    	}
 
-      handle /api/* {
-        @public_branding {
-          method GET HEAD
-          path /api/branding /api/branding/logo
-        }
-        handle @public_branding {
-          reverse_proxy gateway:3220 {
-            transport http {
-              keepalive 60s
-            }
-          }
-        }
-        @api_bearer {
-          header_regexp Authorization (?i)^Bearer\s+\S+
-        }
-        handle @api_bearer {
-          reverse_proxy gateway:3220 {
-            transport http {
-              keepalive 60s
-            }
-          }
-        }
-        handle {
-          forward_auth telegram-bot:8090 {
-            uri /auth-check
-            copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
-          }
-          reverse_proxy gateway:3220 {
-            transport http {
-              keepalive 60s
-            }
-          }
-        }
-      }
+    	handle /api/* {
+    		@public_branding {
+    			method GET HEAD
+    			path /api/branding /api/branding/logo
+    		}
+    		handle @public_branding {
+    			reverse_proxy gateway:3220 {
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
+    		@api_bearer {
+    			header_regexp Authorization (?i)^Bearer\s+\S+
+    		}
+    		handle @api_bearer {
+    			reverse_proxy gateway:3220 {
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
+    		handle {
+    			forward_auth telegram-bot:8090 {
+    				uri /auth-check
+    				copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+    			}
+    			reverse_proxy gateway:3220 {
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
+    	}
 
-      handle /vault/card/* {
-        reverse_proxy vault-broker:3230
-      }
+    	handle /vault/card/* {
+    		reverse_proxy vault-broker:3230
+    	}
 
-      handle /v1/sms/webhook {
-        reverse_proxy vault-broker:3230
-      }
+    	handle /v1/sms/webhook {
+    		reverse_proxy vault-broker:3230
+    	}
 
-      handle /webhook/whatsapp* {
-        reverse_proxy whatsapp-bot:3250
-      }
+    	handle /webhook/whatsapp* {
+    		reverse_proxy whatsapp-bot:3250
+    	}
 
-      handle /v1/* {
-        respond "Not Found" 404
-      }
+    	handle /v1/* {
+    		respond "Not Found" 404
+    	}
 
-      handle {
-        forward_auth telegram-bot:8090 {
-          uri /auth-check
-          copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
-        }
-        reverse_proxy gateway:3220 {
-          transport http {
-            keepalive 60s
-          }
-        }
-      }
+    	handle {
+    		forward_auth telegram-bot:8090 {
+    			uri /auth-check
+    			copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+    		}
+    		reverse_proxy gateway:3220 {
+    			transport http {
+    				keepalive 60s
+    			}
+    		}
+    	}
     }
 
     # Dedicated Fleet Admin Console origin (zero cookie sharing with {$PUBLIC_HOST}).
     {$ADMIN_HOST} {
-      encode zstd gzip
+    	encode zstd gzip
 
-      request_header -X-Omos-Actor-Id
-      request_header -X-Omos-Actor-Name
-      request_header -X-Omos-Actor-Role
+    	request_header -X-Omos-Actor-Id
+    	request_header -X-Omos-Actor-Name
+    	request_header -X-Omos-Actor-Role${local.admin_cidr_block}
 
-    ${local.admin_cidr_block}
+    	handle /auth/* {
+    		reverse_proxy telegram-bot:8090
+    	}
 
-      handle /auth/* {
-        reverse_proxy telegram-bot:8090
-      }
+    	@admin_token_login {
+    		path /
+    		query t=*
+    	}
+    	handle @admin_token_login {
+    		reverse_proxy telegram-bot:8090
+    	}
 
-      @admin_token_login {
-        path /
-        query t=*
-      }
-      handle @admin_token_login {
-        reverse_proxy telegram-bot:8090
-      }
+    	handle /api/* {
+    		@admin_public_branding {
+    			method GET HEAD
+    			path /api/branding /api/branding/logo
+    		}
+    		handle @admin_public_branding {
+    			reverse_proxy gateway:3220 {
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
+    		@api_bearer {
+    			header_regexp Authorization (?i)^Bearer\s+\S+
+    		}
+    		handle @api_bearer {
+    			reverse_proxy gateway:3220 {
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
+    		handle {
+    			forward_auth telegram-bot:8090 {
+    				uri /auth-check
+    			}
+    			reverse_proxy gateway:3220 {
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
+    	}
 
-      handle /api/* {
-        @admin_public_branding {
-          method GET HEAD
-          path /api/branding /api/branding/logo
-        }
-        handle @admin_public_branding {
-          reverse_proxy gateway:3220 {
-            transport http {
-              keepalive 60s
-            }
-          }
-        }
-        @api_bearer {
-          header_regexp Authorization (?i)^Bearer\s+\S+
-        }
-        handle @api_bearer {
-          reverse_proxy gateway:3220 {
-            transport http {
-              keepalive 60s
-            }
-          }
-        }
-        handle {
-          forward_auth telegram-bot:8090 {
-            uri /auth-check
-          }
-          reverse_proxy gateway:3220 {
-            transport http {
-              keepalive 60s
-            }
-          }
-        }
-      }
-
-      handle {
-        forward_auth telegram-bot:8090 {
-          uri /auth-check
-        }
-        reverse_proxy gateway:3220 {
-          transport http {
-            keepalive 60s
-          }
-        }
-      }
+    	handle {
+    		forward_auth telegram-bot:8090 {
+    			uri /auth-check
+    		}
+    		reverse_proxy gateway:3220 {
+    			transport http {
+    				keepalive 60s
+    			}
+    		}
+    	}
     }
   CADDY
 

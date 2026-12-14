@@ -796,8 +796,9 @@ test("provisionBrowserSurface(..., { reconcile: true }) patches existing Statefu
       "/api/host/surfaces/alice/browser/provision",
       { method: "POST", headers: ownerHeaders, body: { reconcile: true } },
     );
-    assert.equal(prov2.status, 201);
+    assert.equal(prov2.status, 200);
     assert.equal(prov2.json.surface.reconciled, true);
+    assert.equal(prov2.json.surface.created, false);
     const httpPatches = httpCalls
       .slice(beforeReconcile)
       .filter((c) => c.method === "PATCH");
@@ -807,6 +808,26 @@ test("provisionBrowserSurface(..., { reconcile: true }) patches existing Statefu
     );
     assert.ok(httpStsPatch);
     assert.equal(httpStsPatch.body.spec.volumeClaimTemplates, undefined);
+
+    // Brand-new surface provisioned with { reconcile: true } still returns 201,
+    // while subsequent reconcile on the now-existing surface returns 200.
+    const provNewWithReconcile = await httpJson(
+      srv.baseUrl,
+      "/api/host/surfaces/bob/browser/provision",
+      { method: "POST", headers: ownerHeaders, body: { reconcile: true } },
+    );
+    assert.equal(provNewWithReconcile.status, 201);
+    assert.equal(provNewWithReconcile.json.surface.created, true);
+    assert.equal(provNewWithReconcile.json.surface.reconciled, true);
+
+    const provExistingWithReconcile = await httpJson(
+      srv.baseUrl,
+      "/api/host/surfaces/bob/browser/provision",
+      { method: "POST", headers: ownerHeaders, body: { reconcile: true } },
+    );
+    assert.equal(provExistingWithReconcile.status, 200);
+    assert.equal(provExistingWithReconcile.json.surface.created, false);
+    assert.equal(provExistingWithReconcile.json.surface.reconciled, true);
   } finally {
     await srv.close();
     await gw.close();

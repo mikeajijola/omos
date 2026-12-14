@@ -1020,18 +1020,35 @@ pub const Manager = struct {
 
     fn commitSparseFiles(self: Manager, current: ?[]const u8, files: []const CompanyFile, branch: []const u8, scratch: []const u8, message: []const u8) !SparseCommit {
         const base = current orelse try self.revision("trunk");
+        return self.commitSparseFilesAt(base, current == null, files, branch, scratch, message);
+    }
+
+    fn commitSparseFilesAt(self: Manager, base: []const u8, create_branch: bool, files: []const CompanyFile, branch: []const u8, scratch: []const u8, message: []const u8) !SparseCommit {
         const before = try self.fileManifest(base);
         var changed: std.ArrayList(CompanyFile) = .empty;
+        var added_paths: std.ArrayList([]const u8) = .empty;
         for (files) |file| {
             for (before) |entry| if (caseCollides(entry.path, file.path)) return error.WorkspaceProjectionConflict;
             for (changed.items) |entry| if (caseCollides(entry.path, file.path)) return error.WorkspaceProjectionConflict;
             const prior = for (before) |entry| {
                 if (std.mem.eql(u8, entry.path, file.path)) break entry;
             } else null;
-            if (prior) |entry| if (entry.mode == .regular and std.mem.eql(u8, file.content, try self.contentAt(file.path, base))) continue;
+            if (prior) |entry| {
+                if (entry.mode == .regular) {
+                    if (entry.artifact) |art| {
+                        if (fossil_manifest.verifyObject(art, file.content)) |_| {
+                            continue;
+                        } else |_| {}
+                    } else if (std.mem.eql(u8, file.content, try self.contentAt(file.path, base))) {
+                        continue;
+                    }
+                }
+            } else {
+                try added_paths.append(self.alloc, file.path);
+            }
             try changed.append(self.alloc, file);
         }
-        if (changed.items.len == 0) return .{ .revision = base };
+        if (!create_branch and changed.items.len == 0) return .{ .revision = base };
         const tree = try join(self.alloc, self.root, scratch);
         if (exists(tree)) {
             // A successful transaction removes its scratch tree. Anything left
@@ -1041,22 +1058,25 @@ pub const Manager = struct {
             try std.Io.Dir.rename(std.Io.Dir.cwd(), tree, std.Io.Dir.cwd(), try self.alloc.print("{s}.recovery-{s}", .{ tree, std.fmt.bytesToHex(&nonce, .lower) }), io_mod.getIo());
         }
         try mkdir(tree);
-        _ = try self.run(tree, &.{ "open", "--keep", "--nosync", self.repository, if (current == null) "trunk" else branch });
+        _ = try self.run(tree, &.{ "open", "--keep", "--nosync", self.repository, base });
         if (!std.mem.eql(u8, base, try self.fullRevision(tree, "current"))) return error.WorkspaceRevisionChanged;
         var add: std.ArrayList([]const u8) = .empty;
-        try add.appendSlice(self.alloc, &.{ "add", "--" });
+        if (added_paths.items.len > 0) {
+            try add.appendSlice(self.alloc, &.{ "add", "--" });
+            try add.appendSlice(self.alloc, added_paths.items);
+        }
         var commit_args: std.ArrayList([]const u8) = .empty;
-        try commit_args.appendSlice(self.alloc, &.{ "commit", "--hash", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
-        if (current == null) try commit_args.appendSlice(self.alloc, &.{ "--branch", branch });
+        try commit_args.appendSlice(self.alloc, &.{ "commit", "--delta", "--hash", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
+        if (create_branch) try commit_args.appendSlice(self.alloc, &.{ "--branch", branch });
+        if (create_branch and changed.items.len == 0) try commit_args.append(self.alloc, "--allow-empty");
         for (changed.items) |file| {
             var parent = try contentParent(self.alloc, tree, file.path);
             defer parent.close(io_mod.getIo());
             try atomicWriteAt(self.alloc, parent, std.Io.Dir.path.basename(file.path), file.content);
-            try add.append(self.alloc, file.path);
             try commit_args.append(self.alloc, file.path);
         }
         if (std.mem.eql(u8, branch, company_branch)) try fault("company-sparse-written");
-        _ = try self.run(tree, add.items);
+        if (add.items.len > 0) _ = try self.run(tree, add.items);
         _ = try self.run(tree, commit_args.items);
         const revision_id = try self.fullRevision(tree, "current");
         const after = try self.fileManifest(revision_id);
@@ -1068,8 +1088,10 @@ pub const Manager = struct {
             } else return error.WorkspaceVerificationFailed;
             const saved = change.after orelse return error.WorkspaceVerificationFailed;
             if (saved.mode != .regular) return error.WorkspaceVerificationFailed;
-            try fossil_manifest.verifyObject(saved.artifact orelse return error.WorkspaceVerificationFailed, expected.content);
-            if (!std.mem.eql(u8, expected.content, try self.contentAt(expected.path, revision_id))) return error.WorkspaceVerificationFailed;
+            const artifact_id = saved.artifact orelse return error.WorkspaceVerificationFailed;
+            try fossil_manifest.verifyObject(artifact_id, expected.content);
+            const stored = try self.retrievalArtifact(artifact_id);
+            if (!std.mem.eql(u8, expected.content, stored)) return error.WorkspaceVerificationFailed;
         }
         if (std.mem.eql(u8, branch, company_branch)) try fault("company-sparse-commit-verified");
         return .{ .revision = revision_id, .tree = tree };
@@ -2192,6 +2214,7 @@ pub const Manager = struct {
             .manifest = undefined,
         };
         ensureWalMode(alloc, repository);
+        ensureFastRepositorySettings(alloc, repository);
         self.manifest = try parse(alloc, Manifest, try self.trunkContent(manifest_path));
         if ((self.manifest.format != 1 and self.manifest.format != 2) or !std.mem.eql(u8, self.manifest.kind, "omos-agent-workspace") or !safeId(self.manifest.id)) return error.InvalidWorkspaceFormat;
         return self;
@@ -2264,6 +2287,7 @@ pub const Manager = struct {
         _ = try self.run(null, &.{ "settings", "autosync", "off", "-R", absolute });
         if (comptime !builtin.target.cpu.arch.isWasm()) {
             fossil_sqlite_reader.enableWalMode(alloc, absolute) catch {};
+            fossil_sqlite_reader.disableRepoChecksum(alloc, absolute) catch {};
         }
         const tree = try self.checkout("trunk");
         try atomicWrite(alloc, try join(alloc, tree, manifest_path), try json(alloc, self.manifest));
@@ -2312,7 +2336,7 @@ pub const Manager = struct {
         }
         const target = try self.revision(revision_id);
         const clean = if (repository_matches)
-            (try self.run(tree, &.{ "changes", "--hash", "--differ" })).len == 0 and (try self.run(tree, &.{ "extras", "--dotfiles" })).len == 0
+            (try self.run(tree, &.{ "changes", "--differ", "--merge", "--dotfiles" })).len == 0
         else
             false;
         if (clean) {
@@ -2399,7 +2423,26 @@ pub const Manager = struct {
             if (!allowedPath(path) and !std.mem.eql(u8, path, "registry.json")) return unexpectedEntry("checkout inventory", path);
         }
         _ = try self.run(tree, &.{ "addremove", "--dotfiles" });
-        _ = try self.run(tree, &.{ "commit", "--hash", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
+        _ = try self.run(tree, &.{ "commit", "--delta", "--hash", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
+        return self.fullRevision(tree, "current");
+    }
+
+    /// Commit a merged integration checkout where the host wrote only explicit
+    /// known files after `fossil merge`. Avoids full-tree `addremove` scans and
+    /// avoids re-hashing unchanged files when no existing tracked file was
+    /// overwritten outside `fossil merge`.
+    fn commitMergedTree(self: Manager, tree: []const u8, message: []const u8, written_files: []const []const u8, full_hash: bool) ![]const u8 {
+        if (written_files.len > 0) {
+            var add_args: std.ArrayList([]const u8) = .empty;
+            try add_args.appendSlice(self.alloc, &.{ "add", "--" });
+            try add_args.appendSlice(self.alloc, written_files);
+            _ = try self.run(tree, add_args.items);
+        }
+        var commit_args: std.ArrayList([]const u8) = .empty;
+        try commit_args.appendSlice(self.alloc, &.{ "commit", "--delta" });
+        if (full_hash) try commit_args.append(self.alloc, "--hash");
+        try commit_args.appendSlice(self.alloc, &.{ "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", message });
+        _ = try self.run(tree, commit_args.items);
         return self.fullRevision(tree, "current");
     }
 
@@ -2666,12 +2709,16 @@ pub const Manager = struct {
         const binding: SessionBinding = .{ .task = task.id, .payload = .{ .workspace = self.manifest.id, .session = selected_session } };
         const path = try self.alloc.print("runtime/sessions/{s}.json", .{selected_session});
         try self.validateSessionBinding(binding, path);
-        const tree = try self.runtimeCheckout();
         const bytes = try json(self.alloc, binding);
-        const destination = try join(self.alloc, tree, path);
-        if (!std.mem.eql(u8, bytes, read(self.alloc, destination) catch "")) {
-            try atomicWrite(self.alloc, destination, bytes);
-            _ = try self.commit(tree, "Record selected workspace task");
+        const runtime_rev = try self.runtimeRevisionIfPresent();
+        const existing = if (runtime_rev) |rev|
+            self.readAtRevision(path, rev) catch ""
+        else
+            "";
+        if (!std.mem.eql(u8, bytes, existing)) {
+            const files = [_]CompanyFile{.{ .path = path, .content = bytes }};
+            const result = try self.commitSparseFiles(runtime_rev, &files, runtime_branch, "runtime-session-scratch", "Record selected workspace task");
+            if (result.tree) |tree| try self.cleanCompanyTree(tree, &files);
         }
         try atomicWrite(self.alloc, try self.sessionPath(session), task.id);
     }
@@ -2779,6 +2826,20 @@ pub const Manager = struct {
     pub fn backgroundRecord(self: Manager, task: []const u8) !?background_contract.Record {
         if (!safeId(task)) return error.InvalidTaskId;
         const revision_id = (try self.runtimeRevisionIfPresent()) orelse return null;
+        if (comptime !builtin.target.cpu.arch.isWasm()) {
+            try self.checkOperation();
+            const path = try self.alloc.print("runtime/background/{s}.json", .{task});
+            if (fossil_sqlite_reader.readFileAtRevision(self.alloc, self.repository, revision_id, path)) |bytes| {
+                const entry = try parse(self.alloc, background_contract.Record, bytes);
+                try background_contract.validate(entry);
+                if (!std.mem.eql(u8, entry.workspace, self.manifest.id) or !std.mem.eql(u8, entry.task, task)) return error.WorkspaceBindingMismatch;
+                return entry;
+            } else |err| switch (err) {
+                error.FileNotFoundInRevision => return null,
+                error.OutOfMemory, error.InvalidBackgroundContract, error.WorkspaceBindingMismatch, error.Cancelled, error.Timeout => return err,
+                else => {},
+            }
+        }
         const query = try self.alloc.print("SELECT CAST(content(uuid) AS TEXT) AS entry FROM files_of_checkin('{s}') WHERE filename='runtime/background/{s}.json';", .{ revision_id, task });
         const raw = try self.run(null, &.{ "sql", "--readonly", "-init", "/dev/null", "-batch", "-json", "-R", self.repository, query });
         const rows = try parse(self.alloc, []const struct { entry: []const u8 }, if (std.mem.trim(u8, raw, " \t\r\n").len == 0) "[]" else raw);
@@ -3122,7 +3183,6 @@ pub const Manager = struct {
             const checked_definition = try contract.parse(self.alloc, try json(self.alloc, definition));
             checked_definition.deinit();
         }
-        _ = try self.run(null, &.{ "branch", "new", branch, base, "--nosign", "-R", self.repository });
         const task: Task = .{
             .id = id,
             .created_at_ms = io_mod.milliTimestamp(),
@@ -3139,10 +3199,11 @@ pub const Manager = struct {
             .model_basis = model_basis,
             .definition = definition,
         };
-        const tree = try self.checkout(branch);
-        if (request_artifact) |path| try atomicWrite(self.alloc, try join(self.alloc, tree, path), request_text);
-        try atomicWrite(self.alloc, try join(self.alloc, tree, try self.taskPath(id)), try json(self.alloc, task));
-        _ = try self.commit(tree, "Record task contract");
+        var files: std.ArrayList(CompanyFile) = .empty;
+        if (request_artifact) |path| try files.append(self.alloc, .{ .path = path, .content = request_text });
+        try files.append(self.alloc, .{ .path = try self.taskPath(id), .content = try json(self.alloc, task) });
+        const committed = try self.commitSparseFilesAt(base, true, files.items, branch, "task-contract-scratch", "Record task contract");
+        if (committed.tree) |tree| try self.cleanCompanyTree(tree, files.items);
         try self.saveTask(task);
         try self.selectSession(session, task);
         return id;
@@ -3158,12 +3219,24 @@ pub const Manager = struct {
         const admission = @import("contract_admission.zig");
         const all_tasks = try self.tasks();
         var candidates: std.ArrayList(admission.RecyclableCandidate) = .empty;
+        var decl_cache: std.StringHashMapUnmanaged(?model.Declaration) = .empty;
+        var runtime_db: ?fossil_sqlite_reader.Db = null;
+        defer if (runtime_db) |*db| db.close();
+        var runtime_index: ?fossil_sqlite_reader.Db.RevisionIndex = null;
+        var runtime_index_loaded = false;
         for (all_tasks) |task| {
             var candidate = admission.RecyclableCandidate.fromTask(task);
             if (candidate.capability_id == null) {
                 if (task.definition.realisation_id) |realisation_id| {
                     if (task.model_basis) |basis| {
-                        if (self.loadDeclaration(basis.revision)) |declaration| {
+                        const maybe_decl: ?model.Declaration = if (decl_cache.get(basis.revision)) |cached|
+                            cached
+                        else blk: {
+                            const loaded = self.loadDeclaration(basis.revision) catch null;
+                            try decl_cache.put(self.alloc, basis.revision, loaded);
+                            break :blk loaded;
+                        };
+                        if (maybe_decl) |declaration| {
                             for (model.items(model.spec(declaration.value), "realisations")) |entry| {
                                 if (std.mem.eql(u8, model.text(entry, "id"), realisation_id)) {
                                     const cap = model.text(entry, "capability");
@@ -3171,12 +3244,40 @@ pub const Manager = struct {
                                     break;
                                 }
                             }
-                        } else |_| {}
+                        }
                     }
                 }
             }
             if (!candidate.completed) {
-                if (try self.backgroundRecord(task.id)) |worker| {
+                const active_worker = blk: {
+                    if (comptime !builtin.target.cpu.arch.isWasm()) {
+                        if (!runtime_index_loaded) {
+                            runtime_index_loaded = true;
+                            if (try self.runtimeRevisionIfPresent()) |rev| {
+                                if (fossil_sqlite_reader.Db.openReadOnly(self.alloc, self.repository)) |opened| {
+                                    runtime_db = opened;
+                                    runtime_index = runtime_db.?.indexRevision(self.alloc, rev) catch null;
+                                } else |_| {}
+                            }
+                        }
+                        if (runtime_index) |*idx| {
+                            const bg_path = try self.alloc.print("runtime/background/{s}.json", .{task.id});
+                            const raw_opt: ?[]const u8 = idx.readFile(self.alloc, bg_path) catch |err| switch (err) {
+                                error.FileNotFoundInRevision => null,
+                                else => break :blk try self.backgroundRecord(task.id),
+                            };
+                            if (raw_opt) |raw| {
+                                const entry = try parse(self.alloc, background_contract.Record, raw);
+                                try background_contract.validate(entry);
+                                if (!std.mem.eql(u8, entry.workspace, self.manifest.id) or !std.mem.eql(u8, entry.task, task.id)) return error.WorkspaceBindingMismatch;
+                                break :blk entry;
+                            }
+                            break :blk null;
+                        }
+                    }
+                    break :blk try self.backgroundRecord(task.id);
+                };
+                if (active_worker) |worker| {
                     if (worker.state == .queued or worker.state == .starting or worker.state == .running) {
                         candidate.completed = true;
                     }
@@ -3578,49 +3679,76 @@ pub const Manager = struct {
         return names.toOwnedSlice(self.alloc);
     }
 
+    const PendingJournal = struct {
+        directory: []const u8,
+        names: []const []const u8,
+        files: []const CompanyFile,
+        has_tool_evidence: bool,
+    };
+
+    fn readPendingJournal(self: Manager, task: Task) !PendingJournal {
+        const directory = try self.journalDir(task);
+        const names = try self.entries(directory);
+        if (names.len == 0) {
+            return .{ .directory = directory, .names = &.{}, .files = &.{}, .has_tool_evidence = false };
+        }
+        var files: std.ArrayList(CompanyFile) = .empty;
+        var has_tool_evidence = false;
+        for (names) |name| {
+            if (!safeId(name)) return error.InvalidWorkspaceJournal;
+            const bytes = try read(self.alloc, try join(self.alloc, directory, name));
+            if (std.mem.startsWith(u8, bytes, "{\"kind\":\"tool_evidence\",")) has_tool_evidence = true;
+            if (!std.mem.eql(u8, name, try hash(self.alloc, bytes))) return error.InvalidWorkspaceJournal;
+            const relative = try self.alloc.print("history/{s}/{s}.json", .{ task.id, name });
+            try files.append(self.alloc, .{ .path = relative, .content = bytes });
+        }
+        return .{
+            .directory = directory,
+            .names = names,
+            .files = try files.toOwnedSlice(self.alloc),
+            .has_tool_evidence = has_tool_evidence,
+        };
+    }
+
+    fn verifyAndCleanPendingJournal(self: Manager, task: Task, journal: PendingJournal, revision_id: []const u8) !void {
+        var db: ?fossil_sqlite_reader.Db = if (comptime !builtin.target.cpu.arch.isWasm())
+            fossil_sqlite_reader.Db.openReadOnly(self.alloc, self.repository) catch null
+        else
+            null;
+        defer if (db) |*d| d.close();
+        const rev_index: ?fossil_sqlite_reader.Db.RevisionIndex = if (db) |*d|
+            d.indexRevision(self.alloc, revision_id) catch null
+        else
+            null;
+        for (journal.names) |name| {
+            const relative = try self.alloc.print("history/{s}/{s}.json", .{ task.id, name });
+            const bytes = if (rev_index) |*idx|
+                idx.readFile(self.alloc, relative) catch try self.readAtRevision(relative, revision_id)
+            else
+                try self.readAtRevision(relative, revision_id);
+            if (!std.mem.eql(u8, name, try hash(self.alloc, bytes))) return error.WorkspaceVerificationFailed;
+            try remove(try join(self.alloc, journal.directory, name));
+        }
+    }
+
+    fn commitTaskFilesSparse(self: Manager, task: Task, files: []const CompanyFile, message: []const u8) ![]const u8 {
+        const base = try self.revision(task.branch);
+        const result = try self.commitSparseFilesAt(base, false, files, task.branch, "task-sparse-scratch", message);
+        if (result.tree) |tree| try self.cleanCompanyTree(tree, files);
+        return result.revision;
+    }
+
     fn drain(self: Manager, task: Task) !void {
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
         var worker = self;
         worker.alloc = scratch.allocator();
-        const directory = try worker.journalDir(task);
-        const names = try worker.entries(directory);
-        if (names.len == 0) return;
-        const tree = try worker.checkout(task.branch);
-        var has_tool_evidence = false;
-        for (names) |name| {
-            if (!safeId(name)) return error.InvalidWorkspaceJournal;
-            const bytes = try read(worker.alloc, try join(worker.alloc, directory, name));
-            if (std.mem.startsWith(u8, bytes, "{\"kind\":\"tool_evidence\",")) has_tool_evidence = true;
-            if (!std.mem.eql(u8, name, try hash(worker.alloc, bytes))) return error.InvalidWorkspaceJournal;
-            const relative = try worker.alloc.print("history/{s}/{s}.json", .{ task.id, name });
-            try atomicWrite(worker.alloc, try join(worker.alloc, tree, relative), bytes);
-        }
-        const changes = try worker.run(tree, &.{ "changes", "--hash", "--differ" });
-        const extras = try worker.run(tree, &.{"extras"});
-        if (std.mem.trim(u8, changes, " \r\n").len > 0 or std.mem.trim(u8, extras, " \r\n").len > 0) _ = try worker.commit(tree, "Checkpoint task evidence");
+        const journal = try worker.readPendingJournal(task);
+        if (journal.names.len == 0) return;
+        const revision_id = try worker.commitTaskFilesSparse(task, journal.files, "Checkpoint task evidence");
         try fault("checkpoint-committed");
-        if (has_tool_evidence) try fault("evidence-checkpoint-committed");
-        // Verify the committed bytes before acknowledging the durable journal.
-        const revision_id = try worker.revision(task.branch);
-        var db: ?fossil_sqlite_reader.Db = if (comptime !builtin.target.cpu.arch.isWasm())
-            fossil_sqlite_reader.Db.openReadOnly(worker.alloc, worker.repository) catch null
-        else
-            null;
-        defer if (db) |*d| d.close();
-        const rev_index: ?fossil_sqlite_reader.Db.RevisionIndex = if (db) |*d|
-            d.indexRevision(worker.alloc, revision_id) catch null
-        else
-            null;
-        for (names) |name| {
-            const relative = try worker.alloc.print("history/{s}/{s}.json", .{ task.id, name });
-            const bytes = if (rev_index) |*idx|
-                idx.readFile(worker.alloc, relative) catch try worker.readAtRevision(relative, revision_id)
-            else
-                try worker.readAtRevision(relative, revision_id);
-            if (!std.mem.eql(u8, name, try hash(worker.alloc, bytes))) return error.WorkspaceVerificationFailed;
-            try remove(try join(worker.alloc, directory, name));
-        }
+        if (journal.has_tool_evidence) try fault("evidence-checkpoint-committed");
+        try worker.verifyAndCleanPendingJournal(task, journal, revision_id);
     }
 
     pub fn checkpoint(self: Manager, task: Task) ![]const u8 {
@@ -3630,16 +3758,57 @@ pub const Manager = struct {
         worker.alloc = scratch.allocator();
         const lease = try worker.writerLease();
         defer lease.release();
-        try worker.drain(task);
+
+        const journal = try worker.readPendingJournal(task);
         const latest = try worker.refreshTaskContextLocked(try worker.loadTask(task.id));
-        try worker.checkReviewFence(latest);
-        if (worker.review_fence == null) if (latest.review_job) |id| {
-            const job = try worker.loadReviewJob(latest, id);
-            if (job.state == .queued or job.state == .running) return error.TaskReviewInProgress;
+
+        const fence_err: ?anyerror = blk: {
+            worker.checkReviewFence(latest) catch |err| break :blk err;
+            if (worker.review_fence == null) if (latest.review_job) |id| {
+                const job = worker.loadReviewJob(latest, id) catch |err| break :blk err;
+                if (job.state == .queued or job.state == .running) break :blk error.TaskReviewInProgress;
+            };
+            break :blk null;
         };
-        if (latest.state != .accepted and latest.state != .publication_pending) {
-            try worker.retainTaskState(latest);
+        if (fence_err) |err| {
+            // Preserve legacy behavior: flush durable journal entries before
+            // surfacing any active review fence/job error.
+            if (journal.names.len > 0) {
+                const rev = try worker.commitTaskFilesSparse(task, journal.files, "Checkpoint task evidence");
+                try fault("checkpoint-committed");
+                if (journal.has_tool_evidence) try fault("evidence-checkpoint-committed");
+                try worker.verifyAndCleanPendingJournal(task, journal, rev);
+            }
+            return err;
         }
+
+        const task_path = try worker.taskPath(latest.id);
+        var state_file: ?CompanyFile = null;
+        if (latest.state != .accepted and latest.state != .publication_pending) {
+            const task_bytes = try json(worker.alloc, latest);
+            const existing = worker.readAtRevision(task_path, latest.branch) catch null;
+            if (existing == null or !std.mem.eql(u8, task_bytes, existing.?)) {
+                state_file = .{ .path = task_path, .content = task_bytes };
+            }
+        }
+
+        if (journal.names.len > 0) {
+            var combined: std.ArrayList(CompanyFile) = .empty;
+            try combined.appendSlice(worker.alloc, journal.files);
+            if (state_file) |sf| try combined.append(worker.alloc, sf);
+            const revision_id = try worker.commitTaskFilesSparse(latest, combined.items, "Checkpoint task evidence");
+            try fault("checkpoint-committed");
+            if (journal.has_tool_evidence) try fault("evidence-checkpoint-committed");
+            try worker.verifyAndCleanPendingJournal(latest, journal, revision_id);
+            return self.alloc.dupe(u8, revision_id);
+        }
+
+        if (state_file) |sf| {
+            const files = [_]CompanyFile{sf};
+            const revision_id = try worker.commitTaskFilesSparse(latest, &files, "Retain task state");
+            return self.alloc.dupe(u8, revision_id);
+        }
+
         return self.alloc.dupe(u8, try worker.revision(task.branch));
     }
 
@@ -3649,12 +3818,8 @@ pub const Manager = struct {
         if (self.readAtRevision(task_path, task.branch)) |existing| {
             if (std.mem.eql(u8, bytes, existing)) return;
         } else |_| {}
-        const tree = try self.checkout(task.branch);
-        const path = try join(self.alloc, tree, task_path);
-        if (!std.mem.eql(u8, bytes, try read(self.alloc, path))) {
-            try atomicWrite(self.alloc, path, bytes);
-            _ = try self.commit(tree, "Retain task state");
-        }
+        const files = [_]CompanyFile{.{ .path = task_path, .content = bytes }};
+        _ = try self.commitTaskFilesSparse(task, &files, "Retain task state");
     }
 
     pub fn content(self: Manager, task: Task, path: []const u8) ![]const u8 {
@@ -5496,18 +5661,17 @@ pub const Manager = struct {
                 if (!@import("review_job.zig").owns(job, fence, io_mod.milliTimestamp())) return error.StaleReviewLease;
             }
             if (!try self.sameRevision(try self.revision(publication.task.branch), publication.source)) return error.WorkspaceRevisionChanged;
-            const tree = try self.checkoutAt("workspace-integration", try self.revision(publication.target));
+            const target_head = try self.revision(publication.target);
             // The lease protects this manager's writers; Fossil's no-fork commit
             // also fences external processes that advance the target branch.
-            _ = try self.run(tree, &.{ "update", "--nosync", publication.target });
-            try self.requireMergeable(publication.task, publication.source, try self.revision(publication.target));
+            const tree = try self.checkoutAt("workspace-integration", target_head);
+            try self.requireMergeable(publication.task, publication.source, target_head);
             try self.validateDependencies(publication.task);
             if (publication.task.authority != null and publication.version >= 2) {
                 const authority_revision = (try self.companyRevision()) orelse return error.CompanyNotInitialized;
                 const current = try record_json.decode(@import("company_authority.zig").State, self.alloc, try self.contentAt("authority/state.json", authority_revision), .{});
                 publication.issuer_proof = try company_publication.seal(self, try self.publicationClaims(publication, authority_revision, current.epoch, io_mod.milliTimestamp()));
             }
-            const target_head = try self.revision(publication.target);
             const runtime_activation = try @import("capability_runtime.zig").activation(self, publication.task, publication.source, target_head);
             if (runtime_activation) |activation| {
                 const expected = publication.capability_activation orelse return error.InvalidCapabilityRuntimeProof;
@@ -5521,30 +5685,43 @@ pub const Manager = struct {
                 if (!std.mem.eql(u8, expected.graph_hash, activation.graph_hash) or !std.mem.eql(u8, expected.plan, activation.plan_artifact)) return error.InvalidCapabilityPromotion;
                 publication.capability_promotion.?.definition_hash = activation.definition_hash;
             } else if (publication.capability_promotion != null) return error.InvalidCapabilityPromotion;
-            const changes = try self.run(tree, &.{ "changes", "--hash", "--differ" });
-            if (std.mem.trim(u8, changes, " \r\n").len != 0) return error.WorkspaceRecoveryRequired;
             try self.merge(tree, publication.source, publication.task);
+            var written_files: std.ArrayList([]const u8) = .empty;
             if (runtime_activation) |activation| {
+                const act_path = try self.alloc.print("activations/{s}.json", .{publication.operation});
                 try atomicWrite(self.alloc, try join(self.alloc, tree, model.declaration_path), activation.definition);
                 try atomicWrite(self.alloc, try join(self.alloc, tree, activation.record_path), activation.record);
-                try atomicWrite(self.alloc, try join(self.alloc, tree, try self.alloc.print("activations/{s}.json", .{publication.operation})), try json(self.alloc, publication.capability_activation.?));
+                try atomicWrite(self.alloc, try join(self.alloc, tree, act_path), try json(self.alloc, publication.capability_activation.?));
+                try written_files.appendSlice(self.alloc, &.{ model.declaration_path, activation.record_path, act_path });
             }
             if (promotion_activation) |activation| {
+                const act_path = try self.alloc.print("activations/{s}.json", .{publication.operation});
                 try atomicWrite(self.alloc, try join(self.alloc, tree, model.declaration_path), activation.definition);
                 try atomicWrite(self.alloc, try join(self.alloc, tree, activation.record_path), activation.record);
-                try atomicWrite(self.alloc, try join(self.alloc, tree, try self.alloc.print("activations/{s}.json", .{publication.operation})), try json(self.alloc, publication.capability_promotion.?));
+                try atomicWrite(self.alloc, try join(self.alloc, tree, act_path), try json(self.alloc, publication.capability_promotion.?));
+                try written_files.appendSlice(self.alloc, &.{ model.declaration_path, activation.record_path, act_path });
             }
             if (publication.review_fence) |fence| {
                 var job = try self.loadReviewJob(publication.task, fence.job);
                 job.state = .published;
                 job.lease_expires_ms = 0;
                 job.reported_tokens = try self.retainedReviewTokens(publication.task, job);
-                try atomicWrite(self.alloc, try join(self.alloc, tree, try self.jobPath(job.id)), try self.reviewJobBytes(job));
+                const job_path = try self.jobPath(job.id);
+                try atomicWrite(self.alloc, try join(self.alloc, tree, job_path), try self.reviewJobBytes(job));
+                try written_files.append(self.alloc, job_path);
             }
-            try atomicWrite(self.alloc, try join(self.alloc, tree, receipt), try json(self.alloc, publication));
-            accepted_revision = try self.commit(tree, try self.alloc.print("Accept verified task {s} operation {s}", .{ publication.task.id, publication.operation }));
+            const publication_bytes = try json(self.alloc, publication);
+            try atomicWrite(self.alloc, try join(self.alloc, tree, receipt), publication_bytes);
+            try written_files.append(self.alloc, receipt);
+            const overwrote_existing = runtime_activation != null or promotion_activation != null or publication.review_fence != null;
+            accepted_revision = try self.commitMergedTree(
+                tree,
+                try self.alloc.print("Accept verified task {s} operation {s}", .{ publication.task.id, publication.operation }),
+                written_files.items,
+                overwrote_existing,
+            );
             const committed = try self.readAtRevision(receipt, accepted_revision);
-            if (!std.mem.eql(u8, committed, try json(self.alloc, publication))) return error.WorkspaceVerificationFailed;
+            if (!std.mem.eql(u8, committed, publication_bytes)) return error.WorkspaceVerificationFailed;
         }
         if (try self.companyRevision() != null) try @import("company_keys.zig").observe(self);
         try fault("publication-committed");
@@ -6052,14 +6229,19 @@ pub const Manager = struct {
         const encoded = try json(self.alloc, current.definition);
         _ = try contract.parse(self.alloc, encoded);
         current.model_basis.?.capability = capability;
-        const tree = try self.checkout(current.branch);
+        var files: std.ArrayList(CompanyFile) = .empty;
+        const pending_journal = if (superseded == null) try self.readPendingJournal(current) else PendingJournal{ .directory = "", .names = &.{}, .files = &.{}, .has_tool_evidence = false };
+        if (pending_journal.files.len > 0) {
+            try files.appendSlice(self.alloc, pending_journal.files);
+        }
         const plan = try json(self.alloc, .{ .kind = "task_plan", .task = current.id, .contract_version = current.definition.version, .value = .{ .task = current.id, .summary = recorded_summary, .obligations = current.definition.obligations, .checks = checks, .basis = current.model_basis } });
         if (model.hasOperation(declaration_value, "omos_record_plan")) {
             const row = (try std.json.parseFromSlice(std.json.Value, self.alloc, plan, .{})).value;
             try model.validateOperation(self.alloc, declaration_value, "omos_record_plan", model.field(row, "value").?, .input);
         }
-        try atomicWrite(self.alloc, try join(self.alloc, tree, try self.taskPath(current.id)), try json(self.alloc, current));
-        try atomicWrite(self.alloc, try join(self.alloc, tree, try self.alloc.print("history/{s}/{s}.json", .{ current.id, try hash(self.alloc, plan) })), plan);
+        try files.append(self.alloc, .{ .path = try self.taskPath(current.id), .content = try json(self.alloc, current) });
+        const plan_path = try self.alloc.print("history/{s}/{s}.json", .{ current.id, try hash(self.alloc, plan) });
+        try files.append(self.alloc, .{ .path = plan_path, .content = plan });
         if (self.review_fence) |fence| {
             var job = try self.loadReviewJob(current, fence.job);
             const completion = job.kind == .completion and current.authority != null and model.hasOperation(declaration_value, "omos_company_completion_plan") and @import("company_planning.zig").supported(declaration_value);
@@ -6070,18 +6252,27 @@ pub const Manager = struct {
                 const now = io_mod.milliTimestamp();
                 const carried = try json(self.alloc, .{ .kind = "review_candidate", .task = current.id, .contract_version = current.definition.version, .recorded_at_ms = now, .definition_hash = current.model_basis.?.definition_hash, .definition_revision = current.model_basis.?.revision, .review_job = fence.job, .review_generation = fence.generation, .value = .{ .at_ms = now, .text = answer, .authority = "actor_claim", .carried_from_contract_version = previous.definition.version } });
                 const pending = try json(self.alloc, .{ .kind = "review_failure", .task = current.id, .contract_version = current.definition.version, .recorded_at_ms = now, .review_job = fence.job, .review_generation = fence.generation, .value = .{ .at_ms = now + 1, .reason = "IndependentCompanyReviewRequired", .candidate_retained = true } });
-                for ([_][]const u8{ carried, pending }) |carried_bytes| try atomicWrite(self.alloc, try join(self.alloc, tree, try self.alloc.print("history/{s}/{s}.json", .{ current.id, try hash(self.alloc, carried_bytes) })), carried_bytes);
+                for ([_][]const u8{ carried, pending }) |carried_bytes| {
+                    try files.append(self.alloc, .{ .path = try self.alloc.print("history/{s}/{s}.json", .{ current.id, try hash(self.alloc, carried_bytes) }), .content = carried_bytes });
+                }
             }
             // A resumed planner must observe the strengthened contract and its
             // matching fence in the same commit, without repeating the model.
             job.contract_version = current.definition.version;
-            try atomicWrite(self.alloc, try join(self.alloc, tree, try self.jobPath(job.id)), try self.reviewJobBytes(job));
+            try files.append(self.alloc, .{ .path = try self.jobPath(job.id), .content = try self.reviewJobBytes(job) });
         }
         if (superseded) |ids| {
             const revision_record = try json(self.alloc, .{ .kind = "contract_revision", .task = current.id, .contract_version = current.definition.version, .value = .{ .previous_contract = previous_definition, .contract = current.definition, .previous_capability = previous_capability, .capability = capability, .superseded = ids, .removed_host_obligations = removed_host_obligations, .summary = recorded_summary, .amendments = current.amendments[planned_amendments..], .origin = "authenticated_user_amendment" } });
-            try atomicWrite(self.alloc, try join(self.alloc, tree, try self.alloc.print("history/{s}/{s}.json", .{ current.id, try hash(self.alloc, revision_record) })), revision_record);
+            try files.append(self.alloc, .{ .path = try self.alloc.print("history/{s}/{s}.json", .{ current.id, try hash(self.alloc, revision_record) }), .content = revision_record });
         }
-        _ = try self.commit(tree, if (superseded == null) "Pin task plan and preserve original acceptance criteria" else "Revise requirements from authenticated user amendments");
+        const committed_rev = try self.commitTaskFilesSparse(
+            current,
+            files.items,
+            if (superseded == null) "Pin task plan and preserve original acceptance criteria" else "Revise requirements from authenticated user amendments",
+        );
+        if (pending_journal.names.len > 0) {
+            try self.verifyAndCleanPendingJournal(current, pending_journal, committed_rev);
+        }
         try self.saveTask(current);
         if (self.review_fence != null) try fault("company-plan-committed");
         return current.id;
@@ -6440,6 +6631,20 @@ fn ensureWalMode(alloc: Allocator, repository: []const u8) void {
         }
     } else |_| {}
     fossil_sqlite_reader.enableWalMode(alloc, repository) catch {};
+}
+
+fn ensureFastRepositorySettings(alloc: Allocator, repository: []const u8) void {
+    if (comptime builtin.target.cpu.arch.isWasm()) return;
+    if (fossil_sqlite_reader.queryReadOnly(alloc, repository, "SELECT value FROM config WHERE name='repo-cksum';")) |qr| {
+        defer qr.deinit(alloc);
+        if (qr.rows.len == 1 and qr.rows[0].len == 1) {
+            switch (qr.rows[0][0]) {
+                .text => |val| if (std.ascii.eqlIgnoreCase(val, "off") or std.mem.eql(u8, val, "0")) return,
+                else => {},
+            }
+        }
+    } else |_| {}
+    fossil_sqlite_reader.disableRepoChecksum(alloc, repository) catch {};
 }
 
 fn mapSqliteReaderError(err: anyerror) anyerror {
@@ -7080,6 +7285,108 @@ test "fossil_workspace: startWithAssignment persists specialist realisation requ
     }
     try std.testing.expect(found_plain);
     try std.testing.expect(found_minimal);
+}
+
+test "fossil_workspace: sparse task lifecycle disables repo-cksum, coalesces checkpoint and setPlan, and preserves merge publication" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const repo_path = try join(alloc, root, "repo.fossil");
+    const project_dir = try join(alloc, root, "project");
+    try mkdir(project_dir);
+
+    const EnvFallback = struct {
+        var empty: std.process.Environ.Map = .init(std.heap.page_allocator);
+    };
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.setEnvironMap(&EnvFallback.empty);
+
+    var writer_queue: WriterQueue = .{};
+    defer writer_queue.deinit();
+
+    var manager = try Manager.init(alloc, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    // Verify repo-cksum is automatically disabled on init and open.
+    {
+        const qr = try fossil_sqlite_reader.queryReadOnly(alloc, repo_path, "SELECT value FROM config WHERE name='repo-cksum';");
+        defer qr.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), qr.rows.len);
+        try std.testing.expectEqualStrings("off", qr.rows[0][0].text);
+    }
+
+    // 1. startWithAssignment creates task branch and runtime session binding sparsely
+    //    without materializing full checkouts for task-content or omos-runtime.
+    const task = try manager.start("sparse-session", project_dir, "Check page heading in browser", null);
+    const task_checkout = try join(alloc, try join(alloc, manager.root, "checkouts"), try hash(alloc, "task-content"));
+    const runtime_checkout = try join(alloc, try join(alloc, manager.root, "checkouts"), try hash(alloc, Manager.runtime_branch));
+    try std.testing.expect(!exists(task_checkout));
+    try std.testing.expect(!exists(runtime_checkout));
+
+    const rev_after_start = try manager.revision(task.branch);
+
+    // 2. Record pending user_request, then call setPlan: both commit in ONE sparse commit.
+    try manager.record(task, "user_request", .{ .text = "Check page heading in browser", .origin = "user" });
+    try std.testing.expectEqual(@as(usize, 1), (try manager.entries(try manager.journalDir(task))).len);
+    const planned = try manager.setPlan(task, "general_task", "Verify browser heading", &.{}, &.{});
+    try std.testing.expectEqual(@as(usize, 0), (try manager.entries(try manager.journalDir(planned))).len);
+    try std.testing.expect(!exists(task_checkout));
+    const rev_after_plan = try manager.revision(planned.branch);
+    try std.testing.expect(!std.mem.eql(u8, rev_after_start, rev_after_plan));
+    const plan_checkin = try manager.checkinMetadata(rev_after_plan);
+    try std.testing.expectEqualStrings(rev_after_start, plan_checkin.parent.?);
+
+    // 3. Mutate local task state (state=paused) AND add pending evidence + review_assessment,
+    //    then call checkpoint: both drain and retainTaskState coalesce into ONE sparse commit.
+    const paused = try manager.setState(planned.id, .paused);
+    const active = try manager.setState(paused.id, .active);
+    try manager.record(active, "tool_evidence", &[_]struct { id: []const u8, kind: []const u8, status: []const u8, content: []const u8 }{
+        .{ .id = "ev1", .kind = "tool", .status = "success", .content = "# Heading" },
+    });
+    const assessment_json = try std.json.Stringify.valueAlloc(alloc, contract.Assessment{
+        .contractId = active.definition.id,
+        .version = active.definition.version,
+        .obligations = &.{.{ .id = "request_complete", .status = .met, .evidence = &.{"ev1"}, .note = "Verified" }},
+    }, .{});
+    const assessment_rec = try manager.recordReceipt(active, "review_assessment", .{ .at_ms = io_mod.milliTimestamp(), .data = assessment_json });
+    // Also mutate a local dependency field so task state differs from Fossil branch.
+    var dirty_task = try manager.loadTask(active.id);
+    dirty_task.dependencies = &.{.{ .path = "workspace.json", .base_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .observed_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }};
+    try manager.saveTask(dirty_task);
+
+    const rev_after_checkpoint = try manager.checkpoint(dirty_task);
+    try std.testing.expectEqual(@as(usize, 0), (try manager.entries(try manager.journalDir(dirty_task))).len);
+    try std.testing.expect(!exists(task_checkout));
+    // Exactly ONE commit parent step from rev_after_plan (not two!).
+    const cp_checkin = try manager.checkinMetadata(rev_after_checkpoint);
+    try std.testing.expectEqualStrings(rev_after_plan, cp_checkin.parent.?);
+
+    // 4. Verify publish preserves Fossil merge ancestry and passes full repository verification.
+    // Clear synthetic dependency pointing to non-mutable path before publish validation.
+    var pub_task = try manager.loadTask(active.id);
+    pub_task.dependencies = &.{};
+    try manager.saveTask(pub_task);
+    const reviewed_rev = try manager.checkpoint(pub_task);
+    const accepted_rev = try manager.publish(pub_task, .{
+        .task_id = pub_task.id,
+        .revision = reviewed_rev,
+        .contract_version = pub_task.definition.version,
+        .disposition = "fulfilled",
+        .candidate = "Heading verified.",
+        .assessment = assessment_json,
+        .workspace_snapshot = "",
+        .assessment_record = assessment_rec,
+    });
+    try std.testing.expect(try manager.revisionDescendsFrom(accepted_rev, reviewed_rev));
+    try std.testing.expectEqualStrings(accepted_rev, try manager.acceptedRevision(pub_task));
+    try manager.verify();
 }
 
 test "fossil_workspace detects transient SQLite busy stderr for retry backoff" {

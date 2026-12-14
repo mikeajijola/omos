@@ -634,6 +634,39 @@ pub fn enableWalMode(alloc: Allocator, repo_path: []const u8) !void {
     }
 }
 
+/// Disable Fossil's legacy whole-repository MD5 R-card checksum scan
+/// (`repo-cksum=off`) on a repository. Individual artifacts and check-in
+/// manifests remain verified by Fossil's SHA3-256 content hashes and Z-cards.
+pub fn disableRepoChecksum(alloc: Allocator, repo_path: []const u8) !void {
+    const path_z = try alloc.dupeSentinel(u8, repo_path, 0);
+    defer alloc.free(path_z);
+
+    var db: ?*c.sqlite3 = null;
+    const flags = c.SQLITE_OPEN_READWRITE | c.SQLITE_OPEN_NOMUTEX;
+    const rc = c.sqlite3_open_v2(path_z.ptr, &db, flags, null);
+    if (rc != c.SQLITE_OK) {
+        if (db) |d| _ = c.sqlite3_close(d);
+        return mapSqliteOpenError(rc);
+    }
+    const handle = db orelse return error.SqliteOpenFailed;
+    defer _ = c.sqlite3_close(handle);
+
+    _ = c.sqlite3_busy_timeout(handle, busy_timeout_ms);
+
+    const sql: [:0]const u8 = "INSERT OR REPLACE INTO config(name, value, mtime) VALUES('repo-cksum', 'off', CAST(strftime('%s','now') AS INTEGER));";
+    var stmt: ?*c.sqlite3_stmt = null;
+    if (c.sqlite3_prepare_v2(handle, sql.ptr, @intCast(sql.len), &stmt, null) != c.SQLITE_OK) {
+        return error.SqlitePrepareFailed;
+    }
+    const prepared = stmt orelse return error.SqlitePrepareFailed;
+    defer _ = c.sqlite3_finalize(prepared);
+
+    const step_rc = c.sqlite3_step(prepared);
+    if (step_rc != c.SQLITE_ROW and step_rc != c.SQLITE_DONE) {
+        return mapSqliteStepError(step_rc);
+    }
+}
+
 /// Convenience wrapper for `Db.openReadOnly` + `fullRevision`.
 pub fn fullRevision(alloc: Allocator, repo_path: []const u8, rev_or_branch: []const u8) ![]u8 {
     var db = try Db.openReadOnly(alloc, repo_path);
@@ -1342,4 +1375,56 @@ test "fossil_sqlite_reader: concurrent multi-thread reads succeed while lock fil
     for (&threads) |*t| t.join();
 
     try std.testing.expect(!ctx.failed.load(.acquire));
+}
+
+test "fossil_sqlite_reader: disableRepoChecksum sets repo-cksum off and preserves delta commit integrity" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "repo.fossil" });
+    defer alloc.free(repo_path);
+    const work_dir = try std.Io.Dir.path.join(alloc, &.{ root, "work" });
+    defer alloc.free(work_dir);
+    try tmp.dir.createDir(std.testing.io, "work", .default_dir);
+
+    {
+        const out = try runFossilForTest(alloc, root, &.{ fossil_bin, "init", "--admin-user", "tester", repo_path });
+        alloc.free(out);
+    }
+    try disableRepoChecksum(alloc, repo_path);
+
+    const qr = try queryReadOnly(alloc, repo_path, "SELECT value FROM config WHERE name='repo-cksum';");
+    defer qr.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), qr.rows.len);
+    try std.testing.expectEqualStrings("off", qr.rows[0][0].text);
+
+    {
+        const out = try runFossilForTest(alloc, work_dir, &.{ fossil_bin, "open", repo_path });
+        alloc.free(out);
+    }
+    {
+        const out = try runFossilForTest(alloc, work_dir, &.{ fossil_bin, "user", "default", "tester" });
+        alloc.free(out);
+    }
+    const work_sub = try tmp.dir.openDir(std.testing.io, "work", .{});
+    defer work_sub.close(std.testing.io);
+    try work_sub.writeFile(std.testing.io, .{ .sub_path = "note.txt", .data = "delta check\n" });
+    {
+        const out = try runFossilForTest(alloc, work_dir, &.{ fossil_bin, "add", "note.txt" });
+        alloc.free(out);
+    }
+    {
+        const out = try runFossilForTest(alloc, work_dir, &.{ fossil_bin, "commit", "--delta", "--nosync", "--nosign", "--no-verify", "--no-warnings", "-m", "delta commit" });
+        alloc.free(out);
+    }
+    const content = try readFileAtRevision(alloc, repo_path, "trunk", "note.txt");
+    defer alloc.free(content);
+    try std.testing.expectEqualStrings("delta check\n", content);
+
+    const integrity = try runFossilForTest(alloc, root, &.{ fossil_bin, "test-integrity", "-R", repo_path });
+    defer alloc.free(integrity);
+    try std.testing.expect(std.mem.find(u8, integrity, "0 errors") != null);
 }

@@ -1166,7 +1166,7 @@ export class SurfaceLifecycleManager {
       existing.reconciledAt = nowIso;
       existing.updatedAt = nowIso;
       this._persistState();
-      return { ...existing, reconciled: true };
+      return { ...existing, reconciled: true, created: false };
     }
 
     const manifests = this._buildSurfaceManifests(cleanActorId, cleanType, {
@@ -1222,7 +1222,11 @@ export class SurfaceLifecycleManager {
 
     this.surfaces.set(key, record);
     this._persistState();
-    return { ...record, ...(shouldReconcile ? { reconciled: true } : {}) };
+    return {
+      ...record,
+      created: true,
+      ...(shouldReconcile ? { reconciled: true } : {}),
+    };
   }
 
   async provisionBrowserSurface(actorId, options = {}) {

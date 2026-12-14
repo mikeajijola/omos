@@ -17,9 +17,6 @@ const PULUMI_DIR = path.join(DEPLOY_DIR, "pulumi");
  * Pure zero-dependency YAML parser for Kubernetes manifests (mirrors k8s/test).
  */
 function parseYamlDocuments(text, filename = "<input>") {
-  if (text.includes("\t")) {
-    throw new Error(`${filename}: tab characters are forbidden in YAML manifests`);
-  }
   const rawLines = text.replace(/\r\n/g, "\n").split("\n");
   const chunks = [];
   let current = [];
@@ -92,9 +89,12 @@ function findKeyColon(str) {
 
 function parseChunk(lines, filename) {
   let idx = 0;
-  const indentOf = (s) => {
+  const indentOf = (s, lineNum) => {
     let n = 0;
     while (n < s.length && s[n] === " ") n++;
+    if (s[n] === "\t") {
+      throw new Error(`${filename}:${lineNum}: tab characters are forbidden in YAML indentation`);
+    }
     return n;
   };
   const skipEmpty = () => {
@@ -114,18 +114,24 @@ function parseChunk(lines, filename) {
         idx++;
         continue;
       }
-      const ind = indentOf(raw);
-      if (ind <= parentIndent) break;
+      let ind = 0;
+      while (ind < raw.length && raw[ind] === " ") ind++;
+      if (ind <= parentIndent) {
+        if (raw[ind] === "\t") {
+          throw new Error(`${filename}:${lines[idx].num}: tab characters are forbidden in YAML indentation`);
+        }
+        break;
+      }
       if (blockIndent === null) blockIndent = ind;
       buf.push(raw.slice(Math.min(blockIndent, ind)));
       idx++;
     }
-    return buf.join("\n");
+    return buf.join("\n") + "\n";
   };
   const parseNode = (minIndent) => {
     skipEmpty();
     if (idx >= lines.length) return null;
-    const ind = indentOf(lines[idx].text);
+    const ind = indentOf(lines[idx].text, lines[idx].num);
     if (ind < minIndent) return null;
     const trimmed = lines[idx].text.slice(ind);
     return trimmed === "-" || trimmed.startsWith("- ") ? parseSequence(ind) : parseMapping(ind);
@@ -136,7 +142,7 @@ function parseChunk(lines, filename) {
       skipEmpty();
       if (idx >= lines.length) break;
       const line = lines[idx];
-      const ind = indentOf(line.text);
+      const ind = indentOf(line.text, line.num);
       if (ind < seqIndent) break;
       if (ind > seqIndent) throw new Error(`${filename}:${line.num}: unexpected sequence indentation`);
       const restRaw = line.text.slice(ind);
@@ -168,7 +174,7 @@ function parseChunk(lines, filename) {
       skipEmpty();
       if (idx >= lines.length) break;
       const line = lines[idx];
-      const ind = indentOf(line.text);
+      const ind = indentOf(line.text, line.num);
       if (ind < mapIndent) break;
       if (ind > mapIndent) throw new Error(`${filename}:${line.num}: unexpected mapping indentation`);
       const trimmed = line.text.slice(ind);
@@ -182,7 +188,7 @@ function parseChunk(lines, filename) {
       if (valStr === "") {
         skipEmpty();
         if (idx < lines.length) {
-          const nextInd = indentOf(lines[idx].text);
+          const nextInd = indentOf(lines[idx].text, lines[idx].num);
           const nextTrim = lines[idx].text.slice(nextInd);
           if (nextInd > mapIndent || (nextInd === mapIndent && (nextTrim === "-" || nextTrim.startsWith("- ")))) {
             target[key] = parseNode(nextInd);
@@ -896,5 +902,99 @@ describe("Caddyfile v2.8+ Clean Proxy Directives", () => {
         `${rel}: must still reverse_proxy gateway:3220`,
       );
     }
+  });
+
+  it("formats all Caddyfile templates canonically (tab indentation, zero consecutive blank lines, single trailing newline)", async () => {
+    function assertCanonicalCaddyfile(text, label) {
+      assert.ok(text.endsWith("\n"), `${label}: must end with a single trailing newline`);
+      assert.equal(text.endsWith("\n\n"), false, `${label}: must not end with trailing blank line`);
+      let nesting = 0;
+      let prevBlank = false;
+      const lines = text.slice(0, -1).split("\n");
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const lineNo = i + 1;
+        if (line === "") {
+          assert.equal(prevBlank, false, `${label}:${lineNo}: consecutive blank lines are not allowed`);
+          prevBlank = true;
+          continue;
+        }
+        prevBlank = false;
+        assert.equal(line.replace(/[ \t]+$/, ""), line, `${label}:${lineNo}: trailing whitespace is not allowed`);
+        const stripped = line.replace(/^[ \t]+/, "");
+        const indent = line.slice(0, line.length - stripped.length);
+        if (stripped.startsWith("}")) {
+          nesting = Math.max(0, nesting - 1);
+        }
+        assert.equal(
+          indent,
+          "\t".repeat(nesting),
+          `${label}:${lineNo}: expected ${nesting} tab(s), got ${JSON.stringify(indent)} (${stripped.slice(0, 40)})`,
+        );
+        if (!stripped.startsWith("#")) {
+          const code = stripped.split(" #", 1)[0].trimEnd();
+          if (code.endsWith("{")) {
+            nesting += 1;
+          }
+        }
+      }
+      assert.equal(nesting, 0, `${label}: unbalanced braces (final nesting=${nesting})`);
+    }
+
+    // 1. deploy/docker/Caddyfile
+    assertCanonicalCaddyfile(
+      fs.readFileSync(path.join(DEPLOY_DIR, "docker", "Caddyfile"), "utf8"),
+      "deploy/docker/Caddyfile",
+    );
+
+    // 2. deploy/k8s/base/control-plane.yaml ConfigMap caddy-config
+    const cpDocs = parseYamlDocuments(
+      fs.readFileSync(path.join(DEPLOY_DIR, "k8s", "base", "control-plane.yaml"), "utf8"),
+      "deploy/k8s/base/control-plane.yaml",
+    );
+    const caddyCm = cpDocs.find((d) => d.kind === "ConfigMap" && d.metadata?.name === "caddy-config");
+    assert.ok(caddyCm?.data?.Caddyfile, "Missing caddy-config Caddyfile");
+    assertCanonicalCaddyfile(caddyCm.data.Caddyfile, "deploy/k8s/base/control-plane.yaml");
+
+    // 3. deploy/terraform/modules/omniseed-fleet-k8s/main.tf (with & without admin_allowed_cidrs)
+    const tfMain = fs.readFileSync(
+      path.join(TF_DIR, "modules", "omniseed-fleet-k8s", "main.tf"),
+      "utf8",
+    );
+    const tfMatch = /caddyfile = <<-CADDY\n([\s\S]*?)\n  CADDY/.exec(tfMain);
+    assert.ok(tfMatch?.[1], "Missing caddyfile heredoc in main.tf");
+    const tfBase =
+      tfMatch[1]
+        .split("\n")
+        .map((l) => (l.startsWith("    ") ? l.slice(4) : l))
+        .join("\n") + "\n";
+    assertCanonicalCaddyfile(
+      tfBase.replace("${local.admin_cidr_block}", ""),
+      "deploy/terraform/modules/omniseed-fleet-k8s/main.tf (empty CIDRs)",
+    );
+    assertCanonicalCaddyfile(
+      tfBase.replace(
+        "${local.admin_cidr_block}",
+        '\n\n\t@blocked not remote_ip 10.0.0.0/8\n\trespond @blocked "Forbidden" 403',
+      ),
+      "deploy/terraform/modules/omniseed-fleet-k8s/main.tf (with CIDRs)",
+    );
+
+    // 4. deploy/pulumi/src/k8s.ts renderCaddyfile (with & without adminAllowedCidrs)
+    const { renderCaddyfile, resolveFleetConfig } = await import(path.join(PULUMI_DIR, "src", "k8s.ts"));
+    assertCanonicalCaddyfile(
+      renderCaddyfile(resolveFleetConfig("fmt-empty", { cloud: "kubernetes", publicHost: "app.example.com" })),
+      "deploy/pulumi/src/k8s.ts (empty CIDRs)",
+    );
+    assertCanonicalCaddyfile(
+      renderCaddyfile(
+        resolveFleetConfig("fmt-cidrs", {
+          cloud: "kubernetes",
+          publicHost: "app.example.com",
+          adminAllowedCidrs: ["10.0.0.0/8", "192.168.0.0/16"],
+        }),
+      ),
+      "deploy/pulumi/src/k8s.ts (with CIDRs)",
+    );
   });
 });

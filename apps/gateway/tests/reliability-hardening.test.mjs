@@ -15,6 +15,7 @@ import { buildNeoSurfaceManifests } from "../src/gateway/surface-lifecycle.mjs";
 import { scheduleBridge } from "../src/schedule-bridge.mjs";
 import {
   CompanyControlPlane,
+  DEFINITION_PROPOSE_RETRY_DELAY_MS,
   FOSSIL_MAX_BUFFER,
   canonicalJsonStringify,
   shouldProposePersonalDefinition,
@@ -859,4 +860,530 @@ test("company-control-plane skips redundant definition propose when personal.fos
   } finally {
     await fsp.rm(homeDir, { recursive: true, force: true });
   }
+});
+
+test("company-control-plane retries once on WorkspaceRevisionChanged after re-reading trunk with zero startup warnings", async () => {
+  assert.equal(DEFINITION_PROPOSE_RETRY_DELAY_MS, 300);
+
+  const companyDef = {
+    version: "omniform.company/v1",
+    spec: {
+      capabilities: [{ id: "cap_r3", name: "Round 3 Capability" }],
+      realisations: [],
+      resources: { skills: [] },
+    },
+  };
+  const emptyPersonalDef = {
+    version: "omniform.company/v1",
+    spec: {
+      capabilities: [],
+      realisations: [],
+      resources: { skills: [] },
+    },
+  };
+
+  const homeDir = makeTempDir("omos-cp-rev-retry-");
+  const companyRepo = path.join(homeDir, ".fx", "instances", "company.fossil");
+  const hostPersonalRepo = path.join(homeDir, ".fx", "instances", "personal.fossil");
+
+  try {
+    await seedMinimalFossil(companyRepo, {
+      "omniform/company.json": JSON.stringify(companyDef, null, 2) + "\n",
+      "records/omos_capability_promotion/promo-r3.json": JSON.stringify({
+        task: "task-r3",
+        actor: "alice",
+        data: { capabilities: ["cap_r3"], files: [] },
+      }),
+    });
+    await seedMinimalFossil(hostPersonalRepo, {
+      "omniform/company.json": JSON.stringify(emptyPersonalDef, null, 2) + "\n",
+    });
+
+    const warnings = [];
+    const cpDefault = new CompanyControlPlane({
+      binary: "/bin/sh",
+      env: { HOME: homeDir, PATH: process.env.PATH || "/usr/bin:/bin" },
+      homeDir,
+      companyRepoPath: companyRepo,
+    });
+    assert.equal(cpDefault.definitionRetryDelayMs, 300);
+
+    // Scenario A: first definition propose fails with WorkspaceRevisionChanged, retry succeeds cleanly.
+    const cp = new CompanyControlPlane({
+      binary: "/bin/sh",
+      env: { HOME: homeDir, PATH: process.env.PATH || "/usr/bin:/bin" },
+      homeDir,
+      companyRepoPath: companyRepo,
+      definitionRetryDelayMs: 5,
+      logger: {
+        info() {},
+        warn(msg) {
+          warnings.push(String(msg));
+        },
+      },
+    });
+    cp.enabled = true;
+    cp.started = true;
+
+    let catCount = 0;
+    const origFossilCat = cp._fossilCat.bind(cp);
+    cp._fossilCat = async (filePath, rev, repoPath) => {
+      if (repoPath === hostPersonalRepo && filePath === "omniform/company.json") {
+        catCount += 1;
+      }
+      return origFossilCat(filePath, rev, repoPath);
+    };
+
+    let proposeAttempts = 0;
+    cp._runOmosJson = async () => {
+      proposeAttempts += 1;
+      if (proposeAttempts === 1) {
+        throw Object.assign(
+          new Error("Command failed: fx: WorkspaceRevisionChanged"),
+          { stderr: "fx: WorkspaceRevisionChanged" },
+        );
+      }
+      return { ok: true };
+    };
+
+    const resA = await cp.syncApprovedCapabilities();
+    assert.equal(resA.proposedPersonalDef, true);
+    assert.equal(proposeAttempts, 2, "Expected initial propose + 1 clean retry");
+    assert.equal(catCount, 2, "Expected latest personal.fossil trunk re-read before retry");
+    assert.equal(
+      warnings.length,
+      0,
+      `Expected 0 warnings after WorkspaceRevisionChanged retry, got: ${warnings.join("; ")}`,
+    );
+
+    // Scenario B: first propose hits WorkspaceRevisionChanged, and by retry trunk is already synced -> skips 2nd propose!
+    proposeAttempts = 0;
+    catCount = 0;
+    cp._fossilCat = async (filePath, rev, repoPath) => {
+      if (repoPath === hostPersonalRepo && filePath === "omniform/company.json") {
+        catCount += 1;
+        return catCount === 1
+          ? JSON.stringify(emptyPersonalDef)
+          : JSON.stringify(companyDef);
+      }
+      return origFossilCat(filePath, rev, repoPath);
+    };
+    cp._runOmosJson = async () => {
+      proposeAttempts += 1;
+      throw Object.assign(
+        new Error("Command failed: fx: WorkspaceRevisionChanged"),
+        { stderr: "fx: WorkspaceRevisionChanged" },
+      );
+    };
+
+    const resB = await cp.syncApprovedCapabilities();
+    assert.equal(resB.proposedPersonalDef, false);
+    assert.equal(catCount, 2, "Expected trunk re-read on retry");
+    assert.equal(proposeAttempts, 1, "Must skip 2nd propose once trunk is already synced");
+    assert.equal(
+      warnings.length,
+      0,
+      `Expected 0 warnings when already synced on retry, got: ${warnings.join("; ")}`,
+    );
+  } finally {
+    await fsp.rm(homeDir, { recursive: true, force: true });
+  }
+});
+
+test("time-context caches GET /api/timezone once per session, dedupes concurrent fetches, and invalidates on omniseedos:timezone-changed", async () => {
+  const cacheDir = path.join(GATEWAY_ROOT, ".cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(path.join(cacheDir, "omos-time-context-"));
+  const prevInitial = globalThis.__OMOS_INITIAL__;
+  const prevParent = globalThis.parent;
+  const prevAddEventListener = globalThis.addEventListener;
+  const prevWindow = globalThis.window;
+  const listeners = new Map();
+  globalThis.__OMOS_INITIAL__ = {
+    channel: "time-context-test",
+    route: "/chat",
+    state: {},
+    projection: { records: [] },
+    bootstrap: {},
+  };
+  globalThis.parent = { postMessage() {} };
+  globalThis.addEventListener = (name, fn) => {
+    const arr = listeners.get(name) || [];
+    arr.push(fn);
+    listeners.set(name, arr);
+  };
+  globalThis.window = {
+    addEventListener: globalThis.addEventListener,
+    removeEventListener: () => {},
+    dispatchEvent: (event) => {
+      for (const fn of listeners.get(event.type) || []) fn(event);
+      return true;
+    },
+  };
+  try {
+    const out = await esbuild({
+      entryPoints: [
+        path.join(
+          GATEWAY_ROOT,
+          "template/src/components/layout/time-context.tsx",
+        ),
+      ],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      packages: "external",
+      tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+      loader: { ".css": "empty" },
+    });
+    const modPath = path.join(tmpDir, "time-context.mjs");
+    fs.writeFileSync(modPath, out.outputFiles[0].text);
+    const {
+      fetchOrganisationTimezone,
+      invalidateTimezoneCache,
+      getCachedTimezone,
+    } = await import(pathToFileURL(modPath));
+
+    invalidateTimezoneCache();
+    let fetchCount = 0;
+    let resolveFirst;
+    const mockFetcher = () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = () =>
+            resolve({
+              ok: true,
+              async json() {
+                return {
+                  timezone: "Europe/London",
+                  revision: 1,
+                  updatedAt: "2026-12-14T10:00:00.000Z",
+                  canEdit: true,
+                };
+              },
+            });
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        async json() {
+          return {
+            timezone: "America/New_York",
+            revision: 2,
+            updatedAt: "2026-12-14T10:05:00.000Z",
+            canEdit: true,
+          };
+        },
+      });
+    };
+
+    // 1. Concurrent callers share a single in-flight fetch.
+    const p1 = fetchOrganisationTimezone({ fetcher: mockFetcher });
+    const p2 = fetchOrganisationTimezone({ fetcher: mockFetcher });
+    const p3 = fetchOrganisationTimezone({ fetcher: mockFetcher });
+    assert.equal(fetchCount, 1);
+    resolveFirst();
+    const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+    assert.equal(r1.timezone, "Europe/London");
+    assert.equal(r2.timezone, "Europe/London");
+    assert.equal(r3.timezone, "Europe/London");
+
+    // 2. Subsequent passive reads across 15 route transitions hit cache (still 1 fetch total).
+    for (let i = 0; i < 15; i += 1) {
+      const cached = await fetchOrganisationTimezone({ fetcher: mockFetcher });
+      assert.equal(cached.timezone, "Europe/London");
+    }
+    assert.equal(fetchCount, 1, "Timezone must be fetched only once per session");
+
+    // 3. omniseedos:timezone-changed invalidates the cache immediately.
+    globalThis.window.dispatchEvent({ type: "omniseedos:timezone-changed" });
+    assert.equal(getCachedTimezone(), null);
+    const refreshed = await fetchOrganisationTimezone({ fetcher: mockFetcher });
+    assert.equal(fetchCount, 2);
+    assert.equal(refreshed.timezone, "America/New_York");
+  } finally {
+    globalThis.__OMOS_INITIAL__ = prevInitial;
+    globalThis.parent = prevParent;
+    globalThis.addEventListener = prevAddEventListener;
+    globalThis.window = prevWindow;
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("recent-conversations dedupes concurrent fetches, caches passive transitions for 10s, and refreshes immediately on invalidation/force", async () => {
+  const cacheDir = path.join(GATEWAY_ROOT, ".cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(
+    path.join(cacheDir, "omos-recent-conversations-"),
+  );
+  const prevInitial = globalThis.__OMOS_INITIAL__;
+  const prevParent = globalThis.parent;
+  const prevAddEventListener = globalThis.addEventListener;
+  globalThis.__OMOS_INITIAL__ = {
+    channel: "recent-conv-test",
+    route: "/chat",
+    state: {},
+    projection: { records: [] },
+    bootstrap: {},
+  };
+  globalThis.parent = { postMessage() {} };
+  globalThis.addEventListener = () => {};
+  try {
+    const out = await esbuild({
+      entryPoints: [
+        path.join(
+          GATEWAY_ROOT,
+          "template/src/components/layout/recent-conversations.tsx",
+        ),
+      ],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      packages: "external",
+      tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+      loader: { ".css": "empty" },
+    });
+    const modPath = path.join(tmpDir, "recent-conversations.mjs");
+    fs.writeFileSync(modPath, out.outputFiles[0].text);
+    const {
+      RECENT_CONVERSATIONS_TTL_MS,
+      fetchRecentConversations,
+      invalidateRecentConversationsCache,
+    } = await import(pathToFileURL(modPath));
+
+    assert.equal(RECENT_CONVERSATIONS_TTL_MS, 10_000);
+    invalidateRecentConversationsCache();
+
+    let fetchCount = 0;
+    let resolveFirst;
+    const mockFetcher = () => {
+      fetchCount += 1;
+      const callNum = fetchCount;
+      const payload = {
+        conversations: [{ id: `conv-${callNum}`, title: `Chat ${callNum}` }],
+      };
+      if (callNum === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = () =>
+            resolve({
+              ok: true,
+              async json() {
+                return payload;
+              },
+            });
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        async json() {
+          return payload;
+        },
+      });
+    };
+
+    const t0 = 1_700_000_000_000;
+    // 1. Concurrent callers dedupe into 1 in-flight fetch.
+    const a = fetchRecentConversations({ now: t0, fetcher: mockFetcher });
+    const b = fetchRecentConversations({ now: t0 + 50, fetcher: mockFetcher });
+    assert.equal(fetchCount, 1);
+    resolveFirst();
+    const [resA, resB] = await Promise.all([a, b]);
+    assert.equal(resA[0].id, "conv-1");
+    assert.equal(resB[0].id, "conv-1");
+
+    // 2. Passive route transitions inside the 10s TTL window hit cache (0 extra fetches).
+    for (let i = 1; i <= 9; i += 1) {
+      const res = await fetchRecentConversations({
+        now: t0 + i * 1_000,
+        fetcher: mockFetcher,
+      });
+      assert.equal(res[0].id, "conv-1");
+    }
+    assert.equal(fetchCount, 1);
+
+    // 3. After 10s TTL elapses, passive fetch refreshes cleanly.
+    const afterTtl = await fetchRecentConversations({
+      now: t0 + 10_000,
+      fetcher: mockFetcher,
+    });
+    assert.equal(fetchCount, 2);
+    assert.equal(afterTtl[0].id, "conv-2");
+
+    // 4. Forced refresh (omniseed:conversations-updated / new chat) bypasses TTL immediately.
+    invalidateRecentConversationsCache();
+    const forced = await fetchRecentConversations({
+      force: true,
+      now: t0 + 10_500,
+      fetcher: mockFetcher,
+    });
+    assert.equal(fetchCount, 3);
+    assert.equal(forced[0].id, "conv-3");
+  } finally {
+    globalThis.__OMOS_INITIAL__ = prevInitial;
+    globalThis.parent = prevParent;
+    globalThis.addEventListener = prevAddEventListener;
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("browser-viewer closes WebCodecs VideoFrames/VideoDecoders and disconnects RFB cleanly on pause, visibilitychange, and unload", async () => {
+  const vm = await import("node:vm");
+  const viewerSrc = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "src/browser-viewer.js"),
+    "utf8",
+  );
+  const hostSrc = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "src/browser-host.js"),
+    "utf8",
+  );
+
+  // Host wires pause/resume/dispose messages cleanly.
+  assert.ok(hostSrc.includes('notifyBrowserViewer("omos.browser.pause")'));
+  assert.ok(hostSrc.includes('notifyBrowserViewer("omos.browser.resume")'));
+  assert.ok(hostSrc.includes('notifyBrowserViewer("omos.browser.dispose")'));
+
+  const listeners = new Map();
+  const docListeners = new Map();
+  const attempts = [];
+  const closedHandles = [];
+  const elements = new Map();
+  function makeEl(id) {
+    return {
+      id,
+      style: {},
+      hidden: true,
+      width: 0,
+      height: 0,
+      children: [],
+      append(c) {
+        this.children.push(c);
+        c.parent = this;
+      },
+      remove() {
+        if (this.parent) {
+          this.parent.children = this.parent.children.filter((x) => x !== this);
+        }
+      },
+      querySelector() {
+        return this.canvas;
+      },
+      getContext() {
+        return {
+          drawImage() {},
+          getImageData: () => ({ data: new Uint8Array([30, 40, 50, 255]) }),
+        };
+      },
+    };
+  }
+  for (const id of ["desktop", "retained", "connection"])
+    elements.set(id, makeEl(id));
+
+  class MockRFB {
+    constructor(stage) {
+      this.stage = stage;
+      this.listeners = new Map();
+      this.disconnected = false;
+      this._display = {
+        _renderQ: [
+          {
+            type: "img",
+            img: {
+              close() {
+                closedHandles.push("videoFrame");
+              },
+            },
+          },
+        ],
+        flush() {
+          closedHandles.push("displayFlush");
+        },
+      };
+      this._decoders = {
+        h264: {
+          _decoder: {
+            state: "configured",
+            close() {
+              this.state = "closed";
+              closedHandles.push("videoDecoder");
+            },
+          },
+        },
+      };
+      attempts.push(this);
+    }
+    addEventListener(name, fn) {
+      this.listeners.set(name, fn);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+  }
+
+  const parent = { postMessage() {} };
+  const doc = {
+    visibilityState: "visible",
+    getElementById: (id) => elements.get(id),
+    createElement: () => makeEl(),
+    addEventListener: (name, fn) => docListeners.set(name, fn),
+  };
+  const context = vm.createContext({
+    document: doc,
+    location: { protocol: "http:", origin: "http://localhost" },
+    parent,
+    URL,
+    performance: { now: () => 0 },
+    Date,
+    loadRfb: async () => ({ default: MockRFB }),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    addEventListener: (name, fn) => listeners.set(name, fn),
+    removeEventListener: () => {},
+  });
+  const runnable = viewerSrc
+    .replaceAll(
+      "import.meta.url",
+      JSON.stringify("http://localhost/api/browser/desktop/viewer.js"),
+    )
+    .replace('import("./rfb.js")', "loadRfb()");
+  vm.runInContext(runnable, context);
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  assert.equal(attempts.length, 1);
+
+  // Sending omos.browser.pause disconnects RFB and closes queued VideoFrames + VideoDecoder.
+  listeners.get("message")({
+    source: parent,
+    origin: "http://localhost",
+    data: { type: "omos.browser.pause" },
+  });
+  assert.equal(attempts[0].disconnected, true);
+  assert.ok(closedHandles.includes("videoFrame"));
+  assert.ok(closedHandles.includes("videoDecoder"));
+  assert.equal(attempts[0]._display._renderQ.length, 0);
+
+  // Sending omos.browser.resume reconnects cleanly.
+  listeners.get("message")({
+    source: parent,
+    origin: "http://localhost",
+    data: { type: "omos.browser.resume" },
+  });
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  assert.equal(attempts.length, 2);
+
+  // Document visibilitychange -> hidden pauses cleanly, visible resumes cleanly.
+  doc.visibilityState = "hidden";
+  docListeners.get("visibilitychange")();
+  assert.equal(attempts[1].disconnected, true);
+
+  doc.visibilityState = "visible";
+  docListeners.get("visibilitychange")();
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  assert.equal(attempts.length, 3);
+
+  // beforeunload disposes cleanly.
+  listeners.get("beforeunload")();
+  assert.equal(attempts[2].disconnected, true);
 });

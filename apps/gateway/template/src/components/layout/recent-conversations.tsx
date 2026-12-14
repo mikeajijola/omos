@@ -24,6 +24,81 @@ export function shouldShowConversationInHistory(
 const MICRO_ACK_RE =
   /^(?:ok|okay|k|kk|yes|yep|yeah|yup|no|nope|nah|sure|thanks|thank\s+you|thx|ty|go|go\s+ahead|continue|proceed|do\s+it|done|great|nice|cool|awesome|sounds\s+good|got\s+it|alright|right|fine|👍|👌|✅|\.+|!+|\?+)$/i;
 
+export const RECENT_CONVERSATIONS_TTL_MS = 10_000;
+
+type ConversationsFetcher = (
+  input: string,
+  init?: RequestInit,
+) => Promise<{ ok: boolean; json: () => Promise<unknown> }>;
+
+let cachedConversations: { items: GraphNode[]; fetchedAt: number } | null = null;
+let inflightConversationsPromise: Promise<GraphNode[] | null> | null = null;
+
+export function getCachedRecentConversations(): {
+  items: GraphNode[];
+  fetchedAt: number;
+} | null {
+  return cachedConversations;
+}
+
+export function invalidateRecentConversationsCache(): void {
+  cachedConversations = null;
+  inflightConversationsPromise = null;
+}
+
+export function updateRecentConversationsCache(
+  items: GraphNode[],
+  now = Date.now(),
+): void {
+  cachedConversations = { items, fetchedAt: now };
+}
+
+export async function fetchRecentConversations({
+  force = false,
+  now,
+  ttlMs = RECENT_CONVERSATIONS_TTL_MS,
+  fetcher = companyFetch,
+}: {
+  force?: boolean;
+  now?: number;
+  ttlMs?: number;
+  fetcher?: ConversationsFetcher;
+} = {}): Promise<GraphNode[] | null> {
+  const checkNow = typeof now === "number" ? now : Date.now();
+  if (
+    !force &&
+    cachedConversations &&
+    checkNow - cachedConversations.fetchedAt < ttlMs
+  ) {
+    return cachedConversations.items;
+  }
+  if (!force && inflightConversationsPromise) {
+    return inflightConversationsPromise;
+  }
+  if (force) {
+    cachedConversations = null;
+  }
+  const request = (async (): Promise<GraphNode[] | null> => {
+    const response = await fetcher("/api/conversations", {
+      cache: "no-store",
+    });
+    if (!response.ok) return null;
+    const data = (await response.json()) as { conversations?: GraphNode[] };
+    const items = Array.isArray(data?.conversations) ? data.conversations : [];
+    const fetchedAt = typeof now === "number" ? now : Date.now();
+    cachedConversations = { items, fetchedAt };
+    return items;
+  })();
+  inflightConversationsPromise = request;
+  try {
+    return await request;
+  } finally {
+    if (inflightConversationsPromise === request) {
+      inflightConversationsPromise = null;
+    }
+  }
+}
+
 type ConversationUpdateDetail = {
   conversationId?: string;
   title?: string;
@@ -31,7 +106,9 @@ type ConversationUpdateDetail = {
 };
 
 export function RecentConversations({ path }: { path: string }) {
-  const [chats, setChats] = useState<GraphNode[]>([]);
+  const [chats, setChats] = useState<GraphNode[]>(
+    () => cachedConversations?.items ?? [],
+  );
   const [editing, setEditing] = useState<string | null>(null);
   const [title, setTitle] = useState("");
   const [automatic, setAutomatic] = useState(true);
@@ -92,33 +169,40 @@ export function RecentConversations({ path }: { path: string }) {
     );
   }, []);
 
-  const refresh = useCallback(async () => {
-    if (document.visibilityState === "hidden") return;
-    const current = ++generation.current;
-    try {
-      const response = await companyFetch("/api/conversations", {
-        cache: "no-store",
-      });
-      if (!response.ok) return;
-      const data = await response.json();
-      if (current === generation.current) {
-        setChats(mergeWithOptimistic(data.conversations ?? []));
+  const refresh = useCallback(
+    async (force = false) => {
+      if (document.visibilityState === "hidden" && !force) return;
+      const current = ++generation.current;
+      try {
+        const items = await fetchRecentConversations({ force });
+        if (!items) return;
+        if (current === generation.current) {
+          setChats(mergeWithOptimistic(items));
+        }
+      } catch {
+        // Sidebar refreshes never interrupt the active conversation.
       }
-    } catch {
-      // Sidebar refreshes never interrupt the active conversation.
-    }
-  }, [mergeWithOptimistic]);
+    },
+    [mergeWithOptimistic],
+  );
   useEffect(() => {
-    void refresh();
+    const activeChatId = /^\/chat\/([^/?#]+)$/.exec(path)?.[1] ?? null;
+    const isNewChatRoute = Boolean(
+      activeChatId &&
+        (!cachedConversations ||
+          !cachedConversations.items.some((chat) => chat.id === activeChatId)),
+    );
+    void refresh(isNewChatRoute);
     const unsubscribe = subscribeCompanyEvents(
       ["activity", "authority"],
       (notification) => {
         if (notification.type === "revoked") {
           generation.current++;
           optimistic.current.clear();
+          invalidateRecentConversationsCache();
           setChats([]);
           setEditing(null);
-        } else void refresh();
+        } else void refresh(false);
       },
     );
     const update = (event?: Event) => {
@@ -192,15 +276,21 @@ export function RecentConversations({ path }: { path: string }) {
           return [mergedNode, ...prev.filter((c) => c.id !== id)];
         });
       }
-      void refresh();
+      invalidateRecentConversationsCache();
+      void refresh(true);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        void refresh(false);
+      }
     };
     window.addEventListener("omniseed:conversations-updated", update);
-    document.addEventListener("visibilitychange", update);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
       generation.current++;
       unsubscribe();
       window.removeEventListener("omniseed:conversations-updated", update);
-      document.removeEventListener("visibilitychange", update);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
   }, [path, refresh]);
 
@@ -224,9 +314,13 @@ export function RecentConversations({ path }: { path: string }) {
       if (!response.ok)
         throw new Error(data.error ?? "Could not rename conversation");
       generation.current++;
-      setChats((items) =>
-        items.map((chat) => (chat.id === id ? data.conversation : chat)),
-      );
+      setChats((items) => {
+        const nextItems = items.map((chat) =>
+          chat.id === id ? data.conversation : chat,
+        );
+        updateRecentConversationsCache(nextItems);
+        return nextItems;
+      });
       setEditing(null);
     } catch (cause) {
       setError(

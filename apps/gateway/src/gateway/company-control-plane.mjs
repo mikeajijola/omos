@@ -28,6 +28,7 @@ const GRANT_TTL_MS = 365 * 24 * 60 * 60 * 1000;
 const APPROVAL_TTL_MS = 60 * 60 * 1000;
 const MIN_REMAINING_GRANT_MS = 7 * 24 * 60 * 60 * 1000;
 export const FOSSIL_MAX_BUFFER = 32 * 1024 * 1024;
+export const DEFINITION_PROPOSE_RETRY_DELAY_MS = 300;
 
 export const ACTOR_PROMOTION_ACTIONS = Object.freeze([
   "discover",
@@ -234,6 +235,7 @@ export class CompanyControlPlane {
     companyRepoPath = null,
     servePort = undefined,
     approveWaitTimeoutMs = undefined,
+    definitionRetryDelayMs = undefined,
     logger = console,
   } = {}) {
     this.env = env || process.env;
@@ -271,6 +273,12 @@ export class CompanyControlPlane {
         : Number(
             this.env.OMOS_COMPANY_APPROVE_WAIT_MS || DEFAULT_APPROVE_WAIT_MS,
           );
+    this.definitionRetryDelayMs =
+      definitionRetryDelayMs !== undefined &&
+      Number.isFinite(Number(definitionRetryDelayMs)) &&
+      Number(definitionRetryDelayMs) >= 0
+        ? Number(definitionRetryDelayMs)
+        : DEFINITION_PROPOSE_RETRY_DELAY_MS;
 
     this.enabled =
       this.env.OMOS_COMPANY_CONTROL_PLANE !== "0" && Boolean(this.binary);
@@ -1887,17 +1895,21 @@ export class CompanyControlPlane {
       fs.existsSync(personalRepo)
     ) {
       try {
-        const personalDefRaw = await this._fossilCat(
-          "omniform/company.json",
-          "trunk",
-          personalRepo,
-        );
-        const alreadyMatchesCompanyRaw =
-          typeof bundle.companyDefRaw === "string" &&
-          (personalDefRaw === bundle.companyDefRaw ||
-            personalDefRaw.trim() === bundle.companyDefRaw.trim());
+        for (let attempt = 0; attempt <= 1; attempt += 1) {
+          const personalDefRaw = await this._fossilCat(
+            "omniform/company.json",
+            "trunk",
+            personalRepo,
+          );
+          const alreadyMatchesCompanyRaw =
+            typeof bundle.companyDefRaw === "string" &&
+            (personalDefRaw === bundle.companyDefRaw ||
+              personalDefRaw.trim() === bundle.companyDefRaw.trim());
 
-        if (!alreadyMatchesCompanyRaw) {
+          if (alreadyMatchesCompanyRaw) {
+            break;
+          }
+
           const personalDef = JSON.parse(personalDefRaw);
           const pSpec = (personalDef.spec = personalDef.spec || {});
           pSpec.capabilities = Array.isArray(pSpec.capabilities)
@@ -2009,38 +2021,50 @@ export class CompanyControlPlane {
           }
 
           if (
-            changed &&
-            shouldProposePersonalDefinition(
+            !changed ||
+            !shouldProposePersonalDefinition(
               personalDefRaw,
               personalDef,
               bundle.companyDefRaw,
             )
           ) {
-            const defPath = path.join(
-              this.companyFxDir,
-              `sync-personal-def-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.json`,
+            break;
+          }
+
+          const defPath = path.join(
+            this.companyFxDir,
+            `sync-personal-def-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.json`,
+          );
+          writeFileAtomicSync(defPath, JSON.stringify(personalDef), 0o600);
+          let shouldRetryRevision = false;
+          try {
+            await this._runOmosJson(
+              ["fossil", "definition", "propose", defPath, "--json"],
+              { env: this._envForHome(targetHomeDir) },
             );
-            writeFileAtomicSync(defPath, JSON.stringify(personalDef), 0o600);
-            try {
-              await this._runOmosJson(
-                ["fossil", "definition", "propose", defPath, "--json"],
-                { env: this._envForHome(targetHomeDir) },
-              );
-              proposedDef = true;
-            } catch (proposeErr) {
-              const msg = `${proposeErr?.message || ""} ${proposeErr?.stderr || ""}`;
+            proposedDef = true;
+          } catch (proposeErr) {
+            const msg = `${proposeErr?.code || ""} ${proposeErr?.message || ""} ${proposeErr?.stderr || ""}`;
+            if (/WorkspaceRevisionChanged/i.test(msg) && attempt < 1) {
+              shouldRetryRevision = true;
+            } else {
               const isNoopMetadataSync =
                 addedCapIds.size === 0 &&
                 /FossilCommandFailed|nothing has changed|no changes/i.test(msg);
               if (!isNoopMetadataSync) {
                 throw proposeErr;
               }
-            } finally {
-              try {
-                fs.unlinkSync(defPath);
-              } catch {}
             }
+          } finally {
+            try {
+              fs.unlinkSync(defPath);
+            } catch {}
           }
+          if (shouldRetryRevision) {
+            await sleep(this.definitionRetryDelayMs);
+            continue;
+          }
+          break;
         }
       } catch (err) {
         this.logger?.warn?.(

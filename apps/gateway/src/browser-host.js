@@ -369,9 +369,24 @@ async function load() {
 let uiActivity = { type: "ui.activity", targets: [] };
 const connections = new Map();
 let browserSurface = null;
+function notifyBrowserViewer(type) {
+  if (!browserSurface?.available || !browserSurface.frame?.contentWindow) return;
+  try {
+    const targetOrigin =
+      typeof location !== "undefined" && location?.origin
+        ? location.origin
+        : "*";
+    browserSurface.frame.contentWindow.postMessage({ type }, targetOrigin);
+  } catch {}
+}
 function closeBrowserSurface() {
-  // Keep the transport alive when changing routes or opening overlays; returning reuses it.
+  // Keep the iframe mounted when changing routes or opening overlays, while pausing
+  // the active RFB/WebCodecs stream cleanly so hidden frames never leak VideoFrames.
   if (browserSurface) {
+    if (!browserSurface.paused) {
+      browserSurface.paused = true;
+      notifyBrowserViewer("omos.browser.pause");
+    }
     browserSurface.frame.style.display = "none";
     browserSurface.frame.style.pointerEvents = "none";
   }
@@ -448,7 +463,10 @@ function projectBrowser(owner, data) {
       frame.srcdoc =
         '<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%;background:#fafbf8;color:#252c28;font:14px system-ui}body{display:grid;place-items:center}section{max-width:420px;text-align:center;padding:32px}h2{font-size:20px;font-weight:500}p{color:#7d857f;line-height:1.6}</style></head><body><section role="status"><h2>Browser is not configured</h2><p>An administrator can connect a browser for this company workspace.</p></section></body></html>';
     document.body.append(frame);
-    browserSurface = { frame, owner, available };
+    browserSurface = { frame, owner, available, paused: false };
+  } else if (browserSurface.paused) {
+    browserSurface.paused = false;
+    notifyBrowserViewer("omos.browser.resume");
   }
   browserSurface.owner = owner;
   updateBrowserLayers();
@@ -463,6 +481,10 @@ function projectBrowser(owner, data) {
     );
 }
 addEventListener("resize", updateBrowserLayers);
+addEventListener("pagehide", () => notifyBrowserViewer("omos.browser.dispose"));
+addEventListener("beforeunload", () =>
+  notifyBrowserViewer("omos.browser.dispose"),
+);
 async function requestBridge(owner, data) {
   const controller = new AbortController();
   connections.set(owner.channel + ":" + data.id, controller);
@@ -545,6 +567,7 @@ function clearBrowserReconnectTimers() {
 }
 function reloadBrowserSurface(owner) {
   if (browserSurface?.frame) {
+    notifyBrowserViewer("omos.browser.dispose");
     try {
       browserSurface.frame.remove();
     } catch {}
@@ -558,6 +581,7 @@ function reloadBrowserSurface(owner) {
     frame,
     owner,
     available: true,
+    paused: false,
     status: {
       type: "browser.status",
       status: "connecting",

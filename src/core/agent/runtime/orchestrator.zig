@@ -7690,7 +7690,7 @@ fn processQueuedPromptLoop(
     }
     const managed_capability_override = request_capability_id orelse if (request_capability) |cap| @tagName(cap) else null;
     var managed: ?managed_task.Turn = if (comptime builtin.target.cpu.arch.isWasm()) null else if (!retrieval_turn and config.fossil_session_id != null and !config.fossil_ephemeral)
-        try managed_task.Turn.beginResolvedWithContext(
+        try managed_task.Turn.beginResolvedWithOptions(
             arena,
             config.fossil_session_id.?,
             config.fossil_parent_session_id,
@@ -7699,6 +7699,7 @@ fn processQueuedPromptLoop(
             contract_selection.continuing or contract_selection.new_goal != null,
             managed_capability_override,
             config.skill_catalog.skills,
+            request_capability != null,
         )
     else
         null;
@@ -7760,8 +7761,13 @@ fn processQueuedPromptLoop(
                 // setPlan adds native coding requirements when applicable;
                 // normal permissions and independent publication still apply.
                 turn.task = try turn.manager.setPlan(turn.task, @tagName(capability), "Retain the complete authenticated request as the work contract; verify every requested outcome independently.", &.{}, &.{});
+                turn.initial_checkpoint_deferred = false;
                 debug_trace.eventf("workspace", "request_contract_bound", .{ .turn_id = turn_id }, "capability={s} task={s}", .{ @tagName(capability), turn.task.id });
             }
+        }
+        if (turn.initial_checkpoint_deferred) {
+            _ = try turn.manager.checkpoint(turn.task);
+            turn.initial_checkpoint_deferred = false;
         }
         _ = planManagedTask(deps, arena, &summary_accumulator, .{ .config = &config, .job = &job, .candidate = "", .messages = &.{}, .api_key = active_api_key, .model = job.model, .root_user_context = root_user_intent_context, .usage_owner = agent, .conversation = history_messages.items, .turn_id = turn_id, .step = 0, .managed = turn }) catch |err| {
             if (err != error.TaskGovernancePending and err != error.TaskGovernanceUnavailable) return err;

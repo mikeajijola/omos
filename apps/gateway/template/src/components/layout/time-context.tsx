@@ -61,6 +61,83 @@ const initial: OrganisationTime = {
   updatedAt: "",
   canEdit: false,
 };
+
+type TimezoneFetcher = (
+  input: string,
+  init?: RequestInit,
+) => Promise<{ ok: boolean; json: () => Promise<unknown> }>;
+
+let cachedTimezone: OrganisationTime | null = null;
+let inflightTimezonePromise: Promise<OrganisationTime> | null = null;
+let dispatchingTimezoneEvent = false;
+
+export function getCachedTimezone(): OrganisationTime | null {
+  return cachedTimezone;
+}
+
+export function primeTimezoneCache(next: OrganisationTime): void {
+  if (!cachedTimezone || next.revision >= cachedTimezone.revision) {
+    cachedTimezone = next;
+  }
+}
+
+export function invalidateTimezoneCache(): void {
+  cachedTimezone = null;
+  inflightTimezonePromise = null;
+}
+
+export function handleTimezoneChangedEvent(): void {
+  if (dispatchingTimezoneEvent) return;
+  invalidateTimezoneCache();
+}
+
+export async function fetchOrganisationTimezone({
+  force = false,
+  fetcher = fetch,
+}: {
+  force?: boolean;
+  fetcher?: TimezoneFetcher;
+} = {}): Promise<OrganisationTime> {
+  if (!force && cachedTimezone) {
+    return cachedTimezone;
+  }
+  if (!force && inflightTimezonePromise) {
+    return inflightTimezonePromise;
+  }
+  if (force) {
+    cachedTimezone = null;
+  }
+  const request = (async () => {
+    const response = await fetcher("/api/timezone", { cache: "no-store" });
+    const result = (await response.json()) as OrganisationTime & {
+      error?: string;
+    };
+    if (!response.ok) {
+      throw new Error(result?.error || "Unable to load organisation timezone");
+    }
+    primeTimezoneCache(result);
+    return result;
+  })();
+  inflightTimezonePromise = request;
+  try {
+    return await request;
+  } finally {
+    if (inflightTimezonePromise === request) {
+      inflightTimezonePromise = null;
+    }
+  }
+}
+
+if (
+  typeof window !== "undefined" &&
+  typeof window.addEventListener === "function"
+) {
+  window.addEventListener(
+    "omniseedos:timezone-changed",
+    handleTimezoneChangedEvent,
+  );
+}
+
 interface TimeContext {
   config: OrganisationTime;
   loading: boolean;
@@ -85,10 +162,12 @@ export function OrganisationTimeProvider({
 }: {
   children: React.ReactNode;
 }) {
-  const [config, setConfig] = useState(initial);
-  const [loading, setLoading] = useState(true);
+  const [config, setConfig] = useState<OrganisationTime>(
+    () => cachedTimezone ?? initial,
+  );
+  const [loading, setLoading] = useState(() => cachedTimezone === null);
   const [error, setError] = useState("");
-  const current = useRef(initial);
+  const current = useRef<OrganisationTime>(cachedTimezone ?? initial);
   const mounted = useRef(true);
   const channel = useRef<BroadcastChannel | null>(null);
   const apply = useCallback((next: OrganisationTime) => {
@@ -97,31 +176,41 @@ export function OrganisationTimeProvider({
       next.revision !== current.current.revision ||
       next.timezone !== current.current.timezone;
     current.current = next;
+    primeTimezoneCache(next);
     setConfig(next);
-    if (changed)
-      window.dispatchEvent(
-        new CustomEvent("omniseedos:timezone-changed", { detail: next }),
-      );
-  }, []);
-  const refresh = useCallback(async () => {
-    try {
-      const response = await fetch("/api/timezone", { cache: "no-store" });
-      const result = await response.json();
-      if (!response.ok)
-        throw new Error(result.error || "Unable to load organisation timezone");
-      apply(result);
-      if (mounted.current) setError("");
-    } catch (cause) {
-      if (mounted.current)
-        setError(
-          cause instanceof Error
-            ? cause.message
-            : "Unable to load organisation timezone",
+    if (changed) {
+      dispatchingTimezoneEvent = true;
+      try {
+        window.dispatchEvent(
+          new CustomEvent("omniseedos:timezone-changed", { detail: next }),
         );
-    } finally {
-      if (mounted.current) setLoading(false);
+      } finally {
+        dispatchingTimezoneEvent = false;
+      }
     }
-  }, [apply]);
+  }, []);
+  const loadTimezone = useCallback(
+    async (force = false) => {
+      try {
+        const result = await fetchOrganisationTimezone({ force });
+        apply(result);
+        if (mounted.current) setError("");
+      } catch (cause) {
+        if (mounted.current)
+          setError(
+            cause instanceof Error
+              ? cause.message
+              : "Unable to load organisation timezone",
+          );
+      } finally {
+        if (mounted.current) setLoading(false);
+      }
+    },
+    [apply],
+  );
+  const refresh = useCallback(async () => {
+    await loadTimezone(true);
+  }, [loadTimezone]);
   const save = useCallback(
     async (timezone: string) => {
       const response = await fetch("/api/timezone", {
@@ -134,38 +223,56 @@ export function OrganisationTimeProvider({
       });
       const result = await response.json();
       if (!response.ok) {
-        if (response.status === 409) await refresh();
+        if (response.status === 409) {
+          invalidateTimezoneCache();
+          await loadTimezone(true);
+        }
         throw new Error(result.error || "Unable to save organisation timezone");
       }
+      invalidateTimezoneCache();
       apply(result);
       setError("");
       channel.current?.postMessage({ type: "timezone-changed" });
     },
-    [apply, refresh],
+    [apply, loadTimezone],
   );
   useEffect(() => {
     mounted.current = true;
-    void refresh();
+    void loadTimezone(false);
     const visibleRefresh = () => {
-      if (document.visibilityState === "visible") void refresh();
+      if (document.visibilityState === "visible") void loadTimezone(false);
+    };
+    const onTimezoneChanged = () => {
+      if (dispatchingTimezoneEvent) return;
+      invalidateTimezoneCache();
+      void loadTimezone(true);
     };
     const unsubscribe = subscribeCompanyEvents(
       ["publication", "authority"],
       (notification) => {
-        if (notification.type !== "revoked") visibleRefresh();
+        if (notification.type === "revoked") {
+          invalidateTimezoneCache();
+        } else {
+          visibleRefresh();
+        }
       },
     );
     window.addEventListener("focus", visibleRefresh);
+    window.addEventListener("omniseedos:timezone-changed", onTimezoneChanged);
     document.addEventListener("visibilitychange", visibleRefresh);
     return () => {
       mounted.current = false;
       unsubscribe();
       window.removeEventListener("focus", visibleRefresh);
+      window.removeEventListener(
+        "omniseedos:timezone-changed",
+        onTimezoneChanged,
+      );
       document.removeEventListener("visibilitychange", visibleRefresh);
       channel.current?.close();
       channel.current = null;
     };
-  }, [refresh]);
+  }, [loadTimezone]);
   const value = useMemo(
     () => ({
       config,
