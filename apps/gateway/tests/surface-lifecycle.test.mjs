@@ -637,3 +637,181 @@ test("HTTP surface routes enforce RBAC and POST /api/host/actors/:actorId/revoke
     await gw.close();
   }
 });
+
+test("provisionBrowserSurface(..., { reconcile: true }) patches existing StatefulSet in-place without touching PVCs or replicas, and works via HTTP route", async () => {
+  const dir = makeTempDir("omos-surface-reconcile-");
+  const { transport, calls } = createMockTransport();
+  let clock = Date.parse("2026-12-14T10:00:00.000Z");
+
+  const mgr = new SurfaceLifecycleManager({
+    mode: "k8s-sandbox",
+    stateDir: dir,
+    apiUrl: "https://k8s.internal",
+    token: "sa-token",
+    transport,
+    now: () => clock,
+  });
+
+  // 1. Initial provision + wake (replicas: 1).
+  await mgr.provisionBrowserSurface("alice", { idleTimeoutMinutes: 15 });
+  await mgr.wakeBrowserSurface("alice", { now: clock });
+  const callsAfterWake = calls.length;
+  assert.equal(callsAfterWake, 4);
+
+  // 2. Default provision (reconcile: false) returns cached state with 0 extra K8s calls.
+  const cached = await mgr.provisionBrowserSurface("alice", {
+    idleTimeoutMinutes: 15,
+    now: clock + 1_000,
+  });
+  assert.equal(calls.length, callsAfterWake);
+  assert.equal(cached.status, "awake");
+  assert.equal(cached.replicas, 1);
+
+  // 3. Reconcile provision (reconcile: true) patches Service, StatefulSet, NetworkPolicy in-place!
+  const reconciled = await mgr.provisionBrowserSurface("alice", {
+    reconcile: true,
+    now: clock + 5_000,
+  });
+  assert.equal(reconciled.reconciled, true);
+  assert.equal(reconciled.status, "awake");
+  assert.equal(reconciled.replicas, 1);
+  assert.equal(reconciled.pvcName, "neo-profile-alice");
+  assert.ok(reconciled.reconciledAt);
+
+  const patchCalls = calls.slice(callsAfterWake);
+  assert.equal(patchCalls.length, 3);
+  assert.ok(
+    patchCalls.every((c) => c.method === "PATCH"),
+    "Reconcile on existing surface must use in-place PATCH calls",
+  );
+
+  const stsPatchCall = patchCalls.find((c) =>
+    c.url.endsWith("/apis/apps/v1/namespaces/omos-system/statefulsets/neo-alice"),
+  );
+  assert.ok(stsPatchCall, "Expected PATCH call against statefulsets/neo-alice");
+  assert.equal(
+    stsPatchCall.body.spec.volumeClaimTemplates,
+    undefined,
+    "In-place StatefulSet PATCH must never include immutable volumeClaimTemplates",
+  );
+  assert.equal(
+    stsPatchCall.body.spec.replicas,
+    undefined,
+    "In-place StatefulSet PATCH must preserve existing replica count",
+  );
+  assert.equal(
+    stsPatchCall.body.spec.selector,
+    undefined,
+    "In-place StatefulSet PATCH must omit immutable selector",
+  );
+  assert.equal(
+    stsPatchCall.body.spec.serviceName,
+    undefined,
+    "In-place StatefulSet PATCH must omit immutable serviceName",
+  );
+  const patchedContainer = stsPatchCall.body.spec.template.spec.containers[0];
+  const patchedArgs = patchedContainer.args.join("\n");
+  assert.ok(patchedArgs.includes("neo.toml"));
+  assert.ok(patchedArgs.includes('"taskCleanupTipEnabled":false'));
+  assert.ok(patchedArgs.includes("--restore-last-session"));
+  assert.ok(Array.isArray(patchedContainer.lifecycle?.preStop?.exec?.command));
+  assert.equal(
+    calls.some((c) => c.method === "DELETE"),
+    false,
+    "Reconcile must never DELETE PVCs or StatefulSets",
+  );
+
+  // 4. Reconcile when local state is empty but K8s already has resources (POST 409 -> PATCH fallback).
+  const dirFresh = makeTempDir("omos-surface-reconcile-409-");
+  const { transport: conflictTransport, calls: conflictCalls } = createMockTransport(
+    (call) => {
+      if (call.method === "POST") {
+        return {
+          ok: false,
+          status: 409,
+          async text() {
+            return JSON.stringify({ message: "AlreadyExists" });
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async text() {
+          return JSON.stringify(call.body || { status: "ok" });
+        },
+      };
+    },
+  );
+  const freshMgr = new SurfaceLifecycleManager({
+    mode: "k8s-sandbox",
+    stateDir: dirFresh,
+    apiUrl: "https://k8s.internal",
+    token: "sa-token",
+    transport: conflictTransport,
+    now: () => clock,
+  });
+  const recovered = await freshMgr.provisionBrowserSurface("alice", {
+    reconcile: true,
+  });
+  assert.equal(recovered.reconciled, true);
+  const fallbackStsPatch = conflictCalls.find(
+    (c) =>
+      c.method === "PATCH" &&
+      c.url.endsWith("/apis/apps/v1/namespaces/omos-system/statefulsets/neo-alice"),
+  );
+  assert.ok(fallbackStsPatch, "Expected PATCH fallback after 409 on reconcile: true");
+  assert.equal(fallbackStsPatch.body.spec.volumeClaimTemplates, undefined);
+
+  // 5. HTTP POST /api/host/surfaces/alice/browser/provision forwards { reconcile: true }.
+  const gwDir = makeTempDir("omos-surface-http-reconcile-");
+  const { transport: httpTransport, calls: httpCalls } = createMockTransport();
+  const gw = await createGateway({
+    binary: "/bin/false",
+    project: gwDir,
+    cacheRoot: gwDir,
+    token: "owner-secret",
+    env: {
+      ...process.env,
+      OMOS_RUNNER_MODE: "k8s-sandbox",
+      OMOS_SURFACE_MODE: "k8s-sandbox",
+      K8S_API_URL: "https://k8s.internal",
+    },
+    createClient: () => new FakeNative(),
+    k8sTransport: httpTransport,
+  });
+  const srv = await startHttpServer(gw.handle);
+  try {
+    const ownerHeaders = { authorization: "Bearer owner-secret" };
+    const prov1 = await httpJson(
+      srv.baseUrl,
+      "/api/host/surfaces/alice/browser/provision",
+      { method: "POST", headers: ownerHeaders, body: {} },
+    );
+    assert.equal(prov1.status, 201);
+    const beforeReconcile = httpCalls.length;
+
+    const prov2 = await httpJson(
+      srv.baseUrl,
+      "/api/host/surfaces/alice/browser/provision",
+      { method: "POST", headers: ownerHeaders, body: { reconcile: true } },
+    );
+    assert.equal(prov2.status, 201);
+    assert.equal(prov2.json.surface.reconciled, true);
+    const httpPatches = httpCalls
+      .slice(beforeReconcile)
+      .filter((c) => c.method === "PATCH");
+    assert.equal(httpPatches.length, 3);
+    const httpStsPatch = httpPatches.find((c) =>
+      c.url.endsWith("/statefulsets/neo-alice"),
+    );
+    assert.ok(httpStsPatch);
+    assert.equal(httpStsPatch.body.spec.volumeClaimTemplates, undefined);
+  } finally {
+    await srv.close();
+    await gw.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dirFresh, { recursive: true, force: true });
+    fs.rmSync(gwDir, { recursive: true, force: true });
+  }
+});

@@ -991,6 +991,124 @@ export class SurfaceLifecycleManager {
     }
   }
 
+  async _reconcileK8sResource(
+    collectionPath,
+    resourceName,
+    createBody,
+    patchBody,
+    { preferPatch = true } = {},
+  ) {
+    const itemPath = `${collectionPath}/${encodeURIComponent(resourceName)}`;
+    if (preferPatch) {
+      try {
+        return await this.k8sFetch(itemPath, {
+          method: "PATCH",
+          body: patchBody,
+        });
+      } catch (error) {
+        if (error?.status === 404) {
+          return this._createK8sResourceIdempotent(collectionPath, createBody);
+        }
+        throw error;
+      }
+    }
+    const created = await this._createK8sResourceIdempotent(
+      collectionPath,
+      createBody,
+    );
+    if (created === null) {
+      return this.k8sFetch(itemPath, {
+        method: "PATCH",
+        body: patchBody,
+      });
+    }
+    return created;
+  }
+
+  _buildSurfaceManifests(
+    cleanActorId,
+    cleanType,
+    { namespace = this.namespace, storageClassName = this.storageClassName, replicas = 0 } = {},
+  ) {
+    return cleanType === "browser"
+      ? buildNeoSurfaceManifests({
+          actorId: cleanActorId,
+          namespace,
+          systemNamespace: this.systemNamespace,
+          sandboxNamespace: this.sandboxNamespace,
+          image: this.neoImage,
+          storageClassName,
+          replicas,
+        })
+      : buildAndroidSurfaceManifests({
+          actorId: cleanActorId,
+          namespace,
+          image: this.androidImage,
+          storageClassName,
+          replicas,
+        });
+  }
+
+  async _reconcileSurfaceK8sResources(
+    manifests,
+    namespace,
+    { preferPatch = true } = {},
+  ) {
+    // Strictly preserve existing volumeClaimTemplates, PVCs, selector, serviceName,
+    // and current replica count when patching an existing StatefulSet in-place.
+    const servicePatch = {
+      metadata: {
+        labels: manifests.service.metadata.labels,
+        annotations: manifests.service.metadata.annotations,
+      },
+      spec: {
+        selector: manifests.service.spec.selector,
+        ports: manifests.service.spec.ports,
+      },
+    };
+    const statefulSetPatch = {
+      metadata: {
+        labels: manifests.statefulSet.metadata.labels,
+        annotations: manifests.statefulSet.metadata.annotations,
+      },
+      spec: {
+        template: manifests.statefulSet.spec.template,
+        ...(manifests.statefulSet.spec.updateStrategy
+          ? { updateStrategy: manifests.statefulSet.spec.updateStrategy }
+          : {}),
+      },
+    };
+    const networkPolicyPatch = {
+      metadata: {
+        labels: manifests.networkPolicy.metadata.labels,
+        annotations: manifests.networkPolicy.metadata.annotations,
+      },
+      spec: manifests.networkPolicy.spec,
+    };
+
+    await this._reconcileK8sResource(
+      `/api/v1/namespaces/${namespace}/services`,
+      manifests.service.metadata.name,
+      manifests.service,
+      servicePatch,
+      { preferPatch },
+    );
+    await this._reconcileK8sResource(
+      `/apis/apps/v1/namespaces/${namespace}/statefulsets`,
+      manifests.statefulSet.metadata.name,
+      manifests.statefulSet,
+      statefulSetPatch,
+      { preferPatch },
+    );
+    await this._reconcileK8sResource(
+      `/apis/networking.k8s.io/v1/namespaces/${namespace}/networkpolicies`,
+      manifests.networkPolicy.metadata.name,
+      manifests.networkPolicy,
+      networkPolicyPatch,
+      { preferPatch },
+    );
+  }
+
   async _deleteK8sResourceIfExists(apiPath) {
     try {
       return await this.k8sFetch(apiPath, { method: "DELETE" });
@@ -1008,11 +1126,13 @@ export class SurfaceLifecycleManager {
     {
       idleTimeoutMinutes = this.defaultIdleTimeoutMinutes,
       storageClassName = this.storageClassName,
+      reconcile = false,
       now = undefined,
     } = {},
   ) {
     const cleanActorId = normalizeActorId(actorId);
     const cleanType = normalizeSurfaceType(type);
+    const shouldReconcile = reconcile === true;
     const timeoutMin = normalizeIdleTimeoutMinutes(
       idleTimeoutMinutes,
       this.defaultIdleTimeoutMinutes,
@@ -1022,46 +1142,58 @@ export class SurfaceLifecycleManager {
     const key = surfaceKey(cleanActorId, cleanType);
     const existing = this.surfaces.get(key);
     if (existing) {
-      if (existing.idleTimeoutMinutes !== timeoutMin) {
-        existing.idleTimeoutMinutes = timeoutMin;
-        existing.updatedAt = nowIso;
-        this._persistState();
+      if (!shouldReconcile) {
+        if (existing.idleTimeoutMinutes !== timeoutMin) {
+          existing.idleTimeoutMinutes = timeoutMin;
+          existing.updatedAt = nowIso;
+          this._persistState();
+        }
+        return { ...existing };
       }
-      return { ...existing };
+
+      const targetNamespace = existing.namespace || this.namespace;
+      const manifests = this._buildSurfaceManifests(cleanActorId, cleanType, {
+        namespace: targetNamespace,
+        storageClassName,
+        replicas: Number.isInteger(existing.replicas) ? existing.replicas : 0,
+      });
+      if (this.mode === "k8s-sandbox") {
+        await this._reconcileSurfaceK8sResources(manifests, targetNamespace, {
+          preferPatch: true,
+        });
+      }
+      existing.idleTimeoutMinutes = timeoutMin;
+      existing.reconciledAt = nowIso;
+      existing.updatedAt = nowIso;
+      this._persistState();
+      return { ...existing, reconciled: true };
     }
 
-    const manifests =
-      cleanType === "browser"
-        ? buildNeoSurfaceManifests({
-            actorId: cleanActorId,
-            namespace: this.namespace,
-            systemNamespace: this.systemNamespace,
-            sandboxNamespace: this.sandboxNamespace,
-            image: this.neoImage,
-            storageClassName,
-            replicas: 0,
-          })
-        : buildAndroidSurfaceManifests({
-            actorId: cleanActorId,
-            namespace: this.namespace,
-            image: this.androidImage,
-            storageClassName,
-            replicas: 0,
-          });
+    const manifests = this._buildSurfaceManifests(cleanActorId, cleanType, {
+      namespace: this.namespace,
+      storageClassName,
+      replicas: 0,
+    });
 
     if (this.mode === "k8s-sandbox") {
-      await this._createK8sResourceIdempotent(
-        `/api/v1/namespaces/${this.namespace}/services`,
-        manifests.service,
-      );
-      await this._createK8sResourceIdempotent(
-        `/apis/apps/v1/namespaces/${this.namespace}/statefulsets`,
-        manifests.statefulSet,
-      );
-      await this._createK8sResourceIdempotent(
-        `/apis/networking.k8s.io/v1/namespaces/${this.namespace}/networkpolicies`,
-        manifests.networkPolicy,
-      );
+      if (shouldReconcile) {
+        await this._reconcileSurfaceK8sResources(manifests, this.namespace, {
+          preferPatch: false,
+        });
+      } else {
+        await this._createK8sResourceIdempotent(
+          `/api/v1/namespaces/${this.namespace}/services`,
+          manifests.service,
+        );
+        await this._createK8sResourceIdempotent(
+          `/apis/apps/v1/namespaces/${this.namespace}/statefulsets`,
+          manifests.statefulSet,
+        );
+        await this._createK8sResourceIdempotent(
+          `/apis/networking.k8s.io/v1/namespaces/${this.namespace}/networkpolicies`,
+          manifests.networkPolicy,
+        );
+      }
     }
 
     const routing = this._routingDescriptor(
@@ -1083,13 +1215,18 @@ export class SurfaceLifecycleManager {
       lastActivityAt: nowMs,
       createdAt: nowIso,
       updatedAt: nowIso,
+      ...(shouldReconcile ? { reconciledAt: nowIso } : {}),
       sleptReason: "provisioned_dormant",
       ...routing,
     };
 
     this.surfaces.set(key, record);
     this._persistState();
-    return { ...record };
+    return { ...record, ...(shouldReconcile ? { reconciled: true } : {}) };
+  }
+
+  async provisionBrowserSurface(actorId, options = {}) {
+    return this.provisionSurface(actorId, "browser", options);
   }
 
   async wakeSurface(

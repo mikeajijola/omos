@@ -15,6 +15,7 @@ const c = struct {
     pub const SQLITE_OK: c_int = 0;
     pub const SQLITE_PERM: c_int = 3;
     pub const SQLITE_BUSY: c_int = 5;
+    pub const SQLITE_LOCKED: c_int = 6;
     pub const SQLITE_READONLY: c_int = 8;
     pub const SQLITE_CORRUPT: c_int = 11;
     pub const SQLITE_CANTOPEN: c_int = 14;
@@ -794,7 +795,7 @@ fn isHexPrefix(s: []const u8) bool {
 
 fn mapSqliteOpenError(rc: c_int) anyerror {
     return switch (rc) {
-        c.SQLITE_BUSY => error.SqliteBusy,
+        c.SQLITE_BUSY, c.SQLITE_LOCKED => error.SqliteBusy,
         c.SQLITE_CANTOPEN => error.FileNotFound,
         c.SQLITE_PERM, c.SQLITE_READONLY => error.AccessDenied,
         else => error.SqliteOpenFailed,
@@ -803,7 +804,7 @@ fn mapSqliteOpenError(rc: c_int) anyerror {
 
 fn mapSqliteStepError(rc: c_int) anyerror {
     return switch (rc) {
-        c.SQLITE_BUSY => error.SqliteBusy,
+        c.SQLITE_BUSY, c.SQLITE_LOCKED => error.SqliteBusy,
         c.SQLITE_CORRUPT, c.SQLITE_NOTADB => error.InvalidFossilDatabase,
         else => error.SqliteStepFailed,
     };

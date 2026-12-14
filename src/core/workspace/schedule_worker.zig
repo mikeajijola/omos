@@ -5,6 +5,7 @@ const scheduling = @import("scheduling.zig");
 const sessions = @import("../session/session_store.zig");
 const io = @import("../shared/io.zig");
 const interaction = @import("ui_session.zig");
+const idle_poll = @import("idle_poll.zig");
 
 pub const Executor = struct {
     context: *anyopaque,
@@ -19,11 +20,41 @@ pub const Scheduler = struct {
 
     pub fn loop(self: *Scheduler) void {
         const owner = ownerIdentity();
+        const watch_paths = idle_poll.repositoryWatchPaths(
+            std.heap.c_allocator,
+            self.manager.repository,
+            self.manager.root,
+            &.{ "tasks", "schedule-series-authority" },
+        ) catch null;
+        defer if (watch_paths) |paths| idle_poll.freeWatchPaths(std.heap.c_allocator, paths);
+        var backoff = idle_poll.Backoff.init(1_000, 5_000);
         while (!self.stopping.load(.acquire)) {
+            const now = io.milliTimestamp();
+            const fp = if (watch_paths) |paths| idle_poll.statFingerprint(paths) else @as(idle_poll.Fingerprint, @splat(0));
+            if (watch_paths != null and !backoff.shouldPoll(now, fp)) {
+                backoff.observeSkipped();
+                backoff.sleepCancellable(&self.stopping);
+                continue;
+            }
+            var has_branch = true;
+            {
+                var check_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+                defer check_arena.deinit();
+                var check_manager = self.manager;
+                check_manager.alloc = check_arena.allocator();
+                has_branch = check_manager.hasScheduleBranch() catch true;
+            }
+            if (!has_branch) {
+                const after_fp = if (watch_paths) |paths| idle_poll.statFingerprint(paths) else fp;
+                backoff.observePoll(io.milliTimestamp(), after_fp, false);
+                backoff.sleepCancellable(&self.stopping);
+                continue;
+            }
             self.tick(&owner) catch |err| {
                 @import("../shared/debug_trace.zig").logf("workspace", "schedule worker failed error={s}", .{@errorName(err)});
             };
-            std.Io.sleep(io.getIo(), .fromSeconds(1), .awake) catch {};
+            backoff.resetFast();
+            backoff.sleepCancellable(&self.stopping);
         }
     }
 

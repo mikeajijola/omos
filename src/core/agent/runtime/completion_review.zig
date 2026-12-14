@@ -980,3 +980,279 @@ test "resolveRunnableSelection and gemini default fall back cleanly to active co
     try std.testing.expectEqual(model_provider.ProviderId.codex, configured_cross.provider);
     try std.testing.expectEqualStrings("gpt-review", configured_cross.model);
 }
+
+fn containsPathPrefixIgnoreCase(text: []const u8, needle: []const u8) bool {
+    if (needle.len == 0 or text.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= text.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(text[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isUrlToken(token: []const u8) bool {
+    const trimmed = std.mem.trim(u8, token, " \t\r\n\"'()[]<>,.;:");
+    if (trimmed.len >= 7 and std.ascii.eqlIgnoreCase(trimmed[0..7], "http://")) return true;
+    if (trimmed.len >= 8 and std.ascii.eqlIgnoreCase(trimmed[0..8], "https://")) return true;
+    if (trimmed.len >= 4 and std.ascii.eqlIgnoreCase(trimmed[0..4], "www.")) return true;
+    return false;
+}
+
+fn isDeliverableOrMutationWord(word: []const u8) bool {
+    const blocked_words = [_][]const u8{
+        "save",
+        "write",
+        "create",
+        "edit",
+        "update",
+        "modify",
+        "delete",
+        "remove",
+        "submit",
+        "apply",
+        "application",
+        "applications",
+        "send",
+        "post",
+        "fill",
+        "upload",
+        "download",
+        "export",
+        "generate",
+        "build",
+        "refactor",
+        "fix",
+        "implement",
+        "deploy",
+        "commit",
+        "merge",
+        "publish",
+        "register",
+        "signup",
+        "login",
+        "purchase",
+        "buy",
+        "checkout",
+        "book",
+        "order",
+        "cancel",
+        "ledger",
+        "ledgers",
+        "receipt",
+        "receipts",
+        "csv",
+        "json",
+        "pdf",
+        "docx",
+        "xlsx",
+        "markdown",
+        "spreadsheet",
+        "file",
+        "files",
+    };
+    for (blocked_words) |blocked| {
+        if (std.ascii.eqlIgnoreCase(word, blocked)) return true;
+    }
+    return false;
+}
+
+/// Returns true when the user prompt asks only for a read-only browser lookup
+/// or question (no workspace deliverable file or external mutation requested).
+pub fn isReadOnlyBrowserLookupRequest(prompt: []const u8) bool {
+    const routing = @import("../../workspace/request_routing.zig");
+    const selection = @import("../../workspace/realisation_selection.zig");
+    const clean = routing.userRequestText(prompt);
+    const effective = if (clean.len > 0) clean else std.mem.trim(u8, prompt, " \t\r\n");
+    if (effective.len == 0) return false;
+    if (!selection.hasBrowserTaskSignal(effective)) return false;
+
+    // Inspect non-URL tokens so URL path segments (such as `/apply` or `.html`)
+    // never cause false negatives, while real deliverable paths/verbs do.
+    var prev_word: []const u8 = "";
+    var ws_it = std.mem.tokenizeAny(u8, effective, " \t\r\n");
+    while (ws_it.next()) |raw_token| {
+        if (isUrlToken(raw_token)) {
+            prev_word = "";
+            continue;
+        }
+        for ([_][]const u8{ "documents/", "artifacts/", "skills/", "memory/", "ui/" }) |dir_prefix| {
+            if (containsPathPrefixIgnoreCase(raw_token, dir_prefix)) return false;
+        }
+        var word_start: ?usize = null;
+        for (raw_token, 0..) |byte, idx| {
+            if (std.ascii.isAlphanumeric(byte)) {
+                if (word_start == null) word_start = idx;
+                continue;
+            }
+            if (word_start) |start| {
+                const word = raw_token[start..idx];
+                if (isDeliverableOrMutationWord(word)) return false;
+                if (std.ascii.eqlIgnoreCase(prev_word, "sign") and
+                    (std.ascii.eqlIgnoreCase(word, "in") or std.ascii.eqlIgnoreCase(word, "up")))
+                {
+                    return false;
+                }
+                prev_word = word;
+                word_start = null;
+            }
+        }
+        if (word_start) |start| {
+            const word = raw_token[start..];
+            if (isDeliverableOrMutationWord(word)) return false;
+            if (std.ascii.eqlIgnoreCase(prev_word, "sign") and
+                (std.ascii.eqlIgnoreCase(word, "in") or std.ascii.eqlIgnoreCase(word, "up")))
+            {
+                return false;
+            }
+            prev_word = word;
+        }
+    }
+    return true;
+}
+
+/// Returns true when a completed turn can use lightweight host verification
+/// instead of a full LLM contract-review round-trip and workspace diff:
+/// - the prompt is a strictly read-only browser lookup,
+/// - the candidate reply is non-empty,
+/// - no user steering/amendment occurred in the turn,
+/// - every tool call in the turn was strictly read-only (zero workspace or
+///   external mutations), and
+/// - at least one browser tool call succeeded with non-empty output.
+pub fn canFastVerifyReadOnlyBrowserLookup(
+    prompt: []const u8,
+    candidate: []const u8,
+    messages: []const types.ChatMessage,
+) bool {
+    if (std.mem.trim(u8, candidate, " \t\r\n").len == 0) return false;
+    if (!isReadOnlyBrowserLookupRequest(prompt)) return false;
+
+    const managed_task = @import("../../workspace/managed_task.zig");
+    const tool_select = @import("../../workspace/tool_select.zig");
+
+    var saw_browser_call = false;
+    var saw_browser_success = false;
+    for (messages, 0..) |message, index| {
+        if (message.role == .user and (message.context_origin == .user_turn or message.restored_steering)) {
+            return false;
+        }
+        if (message.role == .assistant) {
+            for (message.tool_calls) |call| {
+                if (managed_task.toolCallMayMutateWorkspace(call.name, call.arguments_json)) {
+                    return false;
+                }
+                if (tool_select.isBrowserToolName(call.name)) {
+                    saw_browser_call = true;
+                }
+            }
+            continue;
+        }
+        if (message.role == .tool) {
+            if (message.permission_feedback) return false;
+            if (message.tool_result_status != .success) return false;
+            var tool_name = message.tool_name;
+            if (message.tool_call_id) |call_id| {
+                for (messages[0..index]) |prev| {
+                    for (prev.tool_calls) |call| {
+                        if (std.mem.eql(u8, call.id, call_id)) {
+                            tool_name = call.name;
+                        }
+                    }
+                }
+            }
+            if (tool_name) |name| {
+                if (tool_select.isBrowserToolName(name)) {
+                    const body = std.mem.trim(u8, message.content orelse "", " \t\r\n");
+                    if (body.len > 0) saw_browser_success = true;
+                }
+            }
+        }
+    }
+    return saw_browser_call and saw_browser_success;
+}
+
+test "read-only browser lookup predicate allows pure lookups and rejects deliverable or mutating requests" {
+    try std.testing.expect(isReadOnlyBrowserLookupRequest(
+        "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and tell me the page heading.",
+    ));
+    try std.testing.expect(isReadOnlyBrowserLookupRequest(
+        "Open https://example.com/docs/apply-guide.html in the browser and summarize the requirements.",
+    ));
+
+    // Deliverable files, form submissions, or non-browser prompts must stay on full review.
+    try std.testing.expect(!isReadOnlyBrowserLookupRequest(
+        "Using BrowserOS neo, open https://example.com and save the table to documents/out.json",
+    ));
+    try std.testing.expect(!isReadOnlyBrowserLookupRequest(
+        "Use BrowserOS neo to submit the application form at https://example.com/jobs",
+    ));
+    try std.testing.expect(!isReadOnlyBrowserLookupRequest(
+        "Download the PDF invoice from https://example.com/billing",
+    ));
+    try std.testing.expect(!isReadOnlyBrowserLookupRequest(
+        "Refactor src/main.zig and run zig build test",
+    ));
+}
+
+test "canFastVerifyReadOnlyBrowserLookup requires read-only browser success and rejects mutations or errors" {
+    const prompt = "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and tell me the page heading.";
+    const candidate = "The page heading is Skilled Worker visa.";
+
+    const readonly_run_messages = [_]types.ChatMessage{
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "c1", .name = "mcp_browseros-neo_run", .arguments_json = "{\"script\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); return await page.read();\"}" },
+            },
+        },
+        .{
+            .role = .tool,
+            .tool_call_id = "c1",
+            .tool_name = "mcp_browseros-neo_run",
+            .tool_result_status = .success,
+            .content = "# Skilled Worker visa",
+        },
+    };
+    try std.testing.expect(canFastVerifyReadOnlyBrowserLookup(prompt, candidate, &readonly_run_messages));
+
+    // Granular read-only browser chain also qualifies.
+    const granular_readonly_messages = [_]types.ChatMessage{
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "c1", .name = "mcp_browseros-neo_tabs", .arguments_json = "{\"action\":\"new\",\"url\":\"https://www.gov.uk/skilled-worker-visa\"}" },
+                .{ .id = "c2", .name = "mcp_browseros-neo_read", .arguments_json = "{\"page\":1}" },
+            },
+        },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "mcp_browseros-neo_tabs", .tool_result_status = .success, .content = "{\"page\":1}" },
+        .{ .role = .tool, .tool_call_id = "c2", .tool_name = "mcp_browseros-neo_read", .tool_result_status = .success, .content = "# Skilled Worker visa" },
+    };
+    try std.testing.expect(canFastVerifyReadOnlyBrowserLookup(prompt, candidate, &granular_readonly_messages));
+
+    // Any mutating browser or workspace tool disqualifies fast verify.
+    const mutating_messages = [_]types.ChatMessage{
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "c1", .name = "mcp_browseros-neo_run", .arguments_json = "{\"script\":\"const page = await browser.open('https://example.com'); await page.click('e1');\"}" },
+            },
+        },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "mcp_browseros-neo_run", .tool_result_status = .success, .content = "clicked" },
+    };
+    try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(prompt, candidate, &mutating_messages));
+
+    // Any failed tool call disqualifies fast verify.
+    const failed_messages = [_]types.ChatMessage{
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "c1", .name = "mcp_browseros-neo_read", .arguments_json = "{\"page\":1}" },
+            },
+        },
+        .{ .role = .tool, .tool_call_id = "c1", .tool_name = "mcp_browseros-neo_read", .tool_result_status = .failure, .content = "timeout" },
+    };
+    try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(prompt, candidate, &failed_messages));
+
+    // Empty candidate or zero browser evidence disqualifies fast verify.
+    try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(prompt, "   ", &readonly_run_messages));
+    try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(prompt, candidate, &.{}));
+}

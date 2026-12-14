@@ -4,18 +4,32 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
 import { EventEmitter } from "node:events";
+import { build as esbuild } from "esbuild";
 
 import { createApplication } from "../src/application.mjs";
 import { buildNeoSurfaceManifests } from "../src/gateway/surface-lifecycle.mjs";
 import { scheduleBridge } from "../src/schedule-bridge.mjs";
-import { FOSSIL_MAX_BUFFER } from "../src/gateway/company-control-plane.mjs";
+import {
+  CompanyControlPlane,
+  FOSSIL_MAX_BUFFER,
+  canonicalJsonStringify,
+  shouldProposePersonalDefinition,
+} from "../src/gateway/company-control-plane.mjs";
 import { eventStream } from "../src/gateway/routes.mjs";
 import {
   pruneUiHostLogs,
   UI_HOST_LOG_MAX_BYTES,
   UI_HOST_LOG_MAX_AGE_MS,
+  UI_HOST_REPLAY_MAX_BYTES,
+  UI_HOST_ACTIVE_GRACE_MS,
+  UI_HOST_LOG_MAX_DEPTH,
 } from "../src/gateway/actor-workspace.mjs";
+
+const execFileAsync = promisify(execFile);
 
 const GATEWAY_ROOT = path.resolve(import.meta.dirname, "..");
 
@@ -359,11 +373,16 @@ test("pruneUiHostLogs removes oversized (>25 MiB) and stale (>7d) ndjson files w
     fs.writeFileSync(actorOversized, "x".repeat(2048));
 
     const eightDaysAgo = new Date(now - 8 * 24 * 60 * 60 * 1000);
+    const fifteenMinutesAgo = new Date(now - 15 * 60 * 1000);
     fs.utimesSync(staleOld, eightDaysAgo, eightDaysAgo);
     fs.utimesSync(nonNdjson, eightDaysAgo, eightDaysAgo);
+    fs.utimesSync(actorOversized, fifteenMinutesAgo, fifteenMinutesAgo);
 
     assert.equal(UI_HOST_LOG_MAX_BYTES, 25 * 1024 * 1024);
     assert.equal(UI_HOST_LOG_MAX_AGE_MS, 7 * 24 * 60 * 60 * 1000);
+    assert.equal(UI_HOST_REPLAY_MAX_BYTES, 50 * 1024 * 1024);
+    assert.equal(UI_HOST_ACTIVE_GRACE_MS, 10 * 60 * 1000);
+    assert.equal(UI_HOST_LOG_MAX_DEPTH, 2);
 
     // Use a small maxBytes override in test to avoid writing 26 MiB to disk.
     const report = pruneUiHostLogs({
@@ -379,6 +398,97 @@ test("pruneUiHostLogs removes oversized (>25 MiB) and stale (>7d) ndjson files w
     assert.equal(fs.existsSync(nonNdjson), true);
     assert.equal(fs.existsSync(staleOld), false);
     assert.equal(fs.existsSync(actorOversized), false);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("pruneUiHostLogs recurses into .fx/ui-host/<hash>/*.ndjson and prunes fx-command-replay-*.bin while preserving active (<10m) and .fossil files", async () => {
+  const tmpDir = makeTempDir("omos-log-prune-r2-");
+  try {
+    const now = Date.now();
+    const fifteenMinutesAgo = new Date(now - 15 * 60 * 1000);
+    const twoMinutesAgo = new Date(now - 2 * 60 * 1000);
+    const eightDaysAgo = new Date(now - 8 * 24 * 60 * 60 * 1000);
+
+    // Actor nested .fx/ui-host/<workspace-hash>/*.ndjson (depth 1 & depth 2) plus depth 3 cap check
+    const actorFx = path.join(tmpDir, "actors", "bob", ".fx");
+    const hashDir = path.join(actorFx, "ui-host", "ws-hash-abc123");
+    const depth2Dir = path.join(hashDir, "nested");
+    const depth3Dir = path.join(depth2Dir, "too-deep");
+    const replayDir = path.join(actorFx, "command-replay");
+    const sessionToolResults = path.join(actorFx, "sessions", "sess-1", "tool-results");
+    const instancesDir = path.join(actorFx, "instances");
+    for (const d of [depth3Dir, replayDir, sessionToolResults, instancesDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    const hugeCrashedLog = path.join(hashDir, "crashed-935mb.ndjson");
+    const activeHugeLog = path.join(hashDir, "active-live.ndjson");
+    const depth2StaleLog = path.join(depth2Dir, "old-depth2.ndjson");
+    const depth3Untouched = path.join(depth3Dir, "deep.ndjson");
+
+    const directReplayOversized = path.join(actorFx, "fx-command-replay-001.bin");
+    const dirReplayStale = path.join(replayDir, "fx-command-replay-002.bin");
+    const dirReplayActive = path.join(replayDir, "fx-command-replay-active.bin");
+    const sessionToolOversized = path.join(sessionToolResults, "fx-command-replay-tool.bin");
+    const sessionToolSmallRecent = path.join(sessionToolResults, "small-tool.bin");
+
+    // Protected .fossil files (including a .fossil placed inside tool-results!)
+    const personalFossil = path.join(instancesDir, "personal.fossil");
+    const rogueFossil = path.join(sessionToolResults, "never-delete.fossil");
+    const rogueFossilWal = path.join(sessionToolResults, "never-delete.fossil-wal");
+
+    fs.writeFileSync(hugeCrashedLog, "x".repeat(2048));
+    fs.writeFileSync(activeHugeLog, "x".repeat(2048));
+    fs.writeFileSync(depth2StaleLog, '{"old":true}\n');
+    fs.writeFileSync(depth3Untouched, "x".repeat(2048));
+    fs.writeFileSync(directReplayOversized, "r".repeat(4096));
+    fs.writeFileSync(dirReplayStale, "r".repeat(64));
+    fs.writeFileSync(dirReplayActive, "r".repeat(4096));
+    fs.writeFileSync(sessionToolOversized, "t".repeat(4096));
+    fs.writeFileSync(sessionToolSmallRecent, "t".repeat(64));
+    fs.writeFileSync(personalFossil, "f".repeat(8192));
+    fs.writeFileSync(rogueFossil, "f".repeat(8192));
+    fs.writeFileSync(rogueFossilWal, "f".repeat(8192));
+
+    fs.utimesSync(hugeCrashedLog, fifteenMinutesAgo, fifteenMinutesAgo);
+    fs.utimesSync(activeHugeLog, twoMinutesAgo, twoMinutesAgo);
+    fs.utimesSync(depth2StaleLog, eightDaysAgo, eightDaysAgo);
+    fs.utimesSync(depth3Untouched, eightDaysAgo, eightDaysAgo);
+    fs.utimesSync(directReplayOversized, fifteenMinutesAgo, fifteenMinutesAgo);
+    fs.utimesSync(dirReplayStale, eightDaysAgo, eightDaysAgo);
+    fs.utimesSync(dirReplayActive, twoMinutesAgo, twoMinutesAgo);
+    fs.utimesSync(sessionToolOversized, fifteenMinutesAgo, fifteenMinutesAgo);
+    fs.utimesSync(sessionToolSmallRecent, fifteenMinutesAgo, fifteenMinutesAgo);
+    fs.utimesSync(personalFossil, eightDaysAgo, eightDaysAgo);
+    fs.utimesSync(rogueFossil, eightDaysAgo, eightDaysAgo);
+    fs.utimesSync(rogueFossilWal, eightDaysAgo, eightDaysAgo);
+
+    const report = pruneUiHostLogs({
+      baseHomeDir: tmpDir,
+      maxBytes: 1024,
+      replayMaxBytes: 2048,
+      maxAgeMs: UI_HOST_LOG_MAX_AGE_MS,
+      now,
+    });
+
+    // Pruned: hugeCrashedLog, depth2StaleLog, directReplayOversized, dirReplayStale, sessionToolOversized
+    assert.equal(report.removed, 5);
+    assert.equal(fs.existsSync(hugeCrashedLog), false);
+    assert.equal(fs.existsSync(depth2StaleLog), false);
+    assert.equal(fs.existsSync(directReplayOversized), false);
+    assert.equal(fs.existsSync(dirReplayStale), false);
+    assert.equal(fs.existsSync(sessionToolOversized), false);
+
+    // Preserved: active (<10m) oversized files, depth-3 cap file, small recent tool result, and all .fossil DB files
+    assert.equal(fs.existsSync(activeHugeLog), true);
+    assert.equal(fs.existsSync(dirReplayActive), true);
+    assert.equal(fs.existsSync(depth3Untouched), true);
+    assert.equal(fs.existsSync(sessionToolSmallRecent), true);
+    assert.equal(fs.existsSync(personalFossil), true);
+    assert.equal(fs.existsSync(rogueFossil), true);
+    assert.equal(fs.existsSync(rogueFossilWal), true);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -427,5 +537,326 @@ test("adaptive background polling stays idle instead of hammering native backgro
   } finally {
     await app.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("OnboardingBanner throttles probeSteps across rapid route changes (>=30s cooldown) and avoids re-probing on omos:host-event ticks", async () => {
+  const cacheDir = path.join(GATEWAY_ROOT, ".cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+  const tmpDir = fs.mkdtempSync(
+    path.join(cacheDir, "omos-onboarding-throttle-"),
+  );
+  const prevInitial = globalThis.__OMOS_INITIAL__;
+  const prevParent = globalThis.parent;
+  const prevAddEventListener = globalThis.addEventListener;
+  globalThis.__OMOS_INITIAL__ = {
+    channel: "onboarding-throttle-test",
+    route: "/chat",
+    state: {},
+    projection: { records: [] },
+    bootstrap: {
+      session: { userId: "member-1", name: "Member One", role: "member" },
+    },
+  };
+  globalThis.parent = { postMessage() {} };
+  globalThis.addEventListener = () => {};
+  try {
+    const out = await esbuild({
+      entryPoints: [
+        path.join(
+          GATEWAY_ROOT,
+          "template/src/components/native/onboarding-banner.tsx",
+        ),
+      ],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      packages: "external",
+      tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+      loader: { ".css": "empty" },
+    });
+    const modPath = path.join(tmpDir, "onboarding-banner.mjs");
+    fs.writeFileSync(modPath, out.outputFiles[0].text);
+    const {
+      ONBOARDING_PROBE_COOLDOWN_MS,
+      createOnboardingProbeThrottle,
+    } = await import(pathToFileURL(modPath));
+
+    assert.ok(
+      ONBOARDING_PROBE_COOLDOWN_MS >= 30_000,
+      `Expected cooldown >= 30000ms, got ${ONBOARDING_PROBE_COOLDOWN_MS}`,
+    );
+
+    const throttle = createOnboardingProbeThrottle(ONBOARDING_PROBE_COOLDOWN_MS);
+    let probesFired = 0;
+    const simulateAutoProbe = (now) => {
+      if (!throttle.shouldRun({ now })) return false;
+      throttle.markStarted(now);
+      probesFired += 1;
+      throttle.markFinished();
+      return true;
+    };
+
+    // Simulate initial mount + 15 rapid route changes spaced 1s apart (16 routes total).
+    const t0 = 1_700_000_000_000;
+    for (let i = 0; i < 16; i += 1) {
+      simulateAutoProbe(t0 + i * 1_000);
+    }
+    assert.equal(
+      probesFired,
+      1,
+      "Expected exactly 1 automatic probe batch across 16 rapid route transitions within 30s",
+    );
+
+    // Still inside 30s cooldown at +29.9s -> must remain throttled.
+    assert.equal(simulateAutoProbe(t0 + 29_900), false);
+    assert.equal(probesFired, 1);
+
+    // Explicit user action (force: true) bypasses cooldown immediately.
+    assert.equal(throttle.shouldRun({ force: true, now: t0 + 10_000 }), true);
+
+    // Concurrent in-flight automatic trigger is deduplicated.
+    throttle.markStarted(t0 + 30_000);
+    assert.equal(throttle.shouldRun({ now: t0 + 90_000 }), false);
+    throttle.markFinished();
+
+    // After 30s cooldown elapses from last started time, automatic probe runs again.
+    assert.equal(simulateAutoProbe(t0 + 60_000), true);
+    assert.equal(probesFired, 2);
+
+    // Static guard: OnboardingBanner effect must NOT re-run on cleanPath changes and
+    // omos:host-event must not trigger probeSteps().
+    const bannerSrc = fs.readFileSync(
+      path.join(
+        GATEWAY_ROOT,
+        "template/src/components/native/onboarding-banner.tsx",
+      ),
+      "utf8",
+    );
+    assert.equal(
+      bannerSrc.includes("}, [shouldShow, cleanPath, probeSteps]);"),
+      false,
+      "OnboardingBanner probe effect must not depend on cleanPath",
+    );
+    assert.ok(
+      bannerSrc.includes("}, [shouldShow, userId, probeSteps]);"),
+      "OnboardingBanner probe effect must scope to [shouldShow, userId, probeSteps]",
+    );
+    assert.ok(
+      bannerSrc.includes('if (eventType === "browser.status")'),
+      "omos:host-event handler should handle browser.status in-memory without API chatter",
+    );
+  } finally {
+    globalThis.__OMOS_INITIAL__ = prevInitial;
+    globalThis.parent = prevParent;
+    globalThis.addEventListener = prevAddEventListener;
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+async function seedMinimalFossil(repoPath, files) {
+  fs.mkdirSync(path.dirname(repoPath), { recursive: true });
+  const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omos-cp-seed-"));
+  const fossilEnv = {
+    PATH: process.env.PATH || "/usr/local/bin:/usr/bin:/bin",
+    HOME: workDir,
+    USER: "testuser",
+  };
+  try {
+    await execFileAsync("fossil", ["init", repoPath, "--admin-user", "testuser"], {
+      env: fossilEnv,
+    });
+    await execFileAsync("fossil", ["open", repoPath, "--force"], {
+      cwd: workDir,
+      env: fossilEnv,
+    });
+    for (const [relPath, content] of Object.entries(files)) {
+      const dest = path.join(workDir, relPath);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, content);
+      await execFileAsync("fossil", ["add", relPath], {
+        cwd: workDir,
+        env: fossilEnv,
+      });
+    }
+    await execFileAsync(
+      "fossil",
+      ["commit", "-m", "seed", "--user", "testuser", "--no-warnings"],
+      { cwd: workDir, env: fossilEnv },
+    );
+  } finally {
+    fs.rmSync(workDir, { recursive: true, force: true });
+  }
+}
+
+test("company-control-plane skips redundant definition propose when personal.fossil omniform/company.json is unchanged (zero startup warnings)", async () => {
+  // 1. Pure unit checks on shouldProposePersonalDefinition & canonicalJsonStringify.
+  const defA = {
+    version: "omniform.company/v1",
+    spec: {
+      capabilities: [
+        {
+          id: "cap_alpha",
+          name: "Alpha",
+          rubric_summary: { pass_threshold: 0.85, hard_gates: 2 },
+        },
+      ],
+      realisations: [],
+      resources: { skills: [] },
+    },
+  };
+  const defAReordered = {
+    spec: {
+      resources: { skills: [] },
+      realisations: [],
+      capabilities: [
+        {
+          name: "Alpha",
+          id: "cap_alpha",
+          rubric_summary: { hard_gates: 2, pass_threshold: 0.85 },
+        },
+      ],
+    },
+    version: "omniform.company/v1",
+  };
+  assert.equal(
+    canonicalJsonStringify(defA),
+    canonicalJsonStringify(defAReordered),
+  );
+  assert.equal(
+    shouldProposePersonalDefinition(JSON.stringify(defA), defA, JSON.stringify(defA)),
+    false,
+  );
+  assert.equal(
+    shouldProposePersonalDefinition(
+      JSON.stringify(defA, null, 2) + "\n",
+      defAReordered,
+      JSON.stringify(defA),
+    ),
+    false,
+  );
+  const defB = structuredClone(defA);
+  defB.spec.capabilities.push({ id: "cap_beta", name: "Beta" });
+  assert.equal(
+    shouldProposePersonalDefinition(JSON.stringify(defA), defB, JSON.stringify(defB)),
+    true,
+  );
+
+  // 2. End-to-end syncApprovedCapabilities against real Fossil DBs.
+  const homeDir = makeTempDir("omos-cp-noop-");
+  const companyRepo = path.join(
+    homeDir,
+    ".fx",
+    "instances",
+    "company.fossil",
+  );
+  const hostPersonalRepo = path.join(
+    homeDir,
+    ".fx",
+    "instances",
+    "personal.fossil",
+  );
+  const actorHome = path.join(homeDir, "actors", "alice");
+  const actorPersonalRepo = path.join(
+    actorHome,
+    ".fx",
+    "instances",
+    "personal.fossil",
+  );
+
+  try {
+    const companyJsonRaw = JSON.stringify(defA, null, 2) + "\n";
+    await seedMinimalFossil(companyRepo, {
+      "omniform/company.json": companyJsonRaw,
+      "records/omos_capability_promotion/promo-alpha.json": JSON.stringify({
+        task: "task-alpha",
+        actor: "alice",
+        data: { capabilities: ["cap_alpha"], files: [] },
+      }),
+    });
+    // Host personal.fossil is byte-identical to company.fossil.
+    await seedMinimalFossil(hostPersonalRepo, {
+      "omniform/company.json": companyJsonRaw,
+    });
+    // Actor personal.fossil is semantically identical with different whitespace & key order.
+    await seedMinimalFossil(actorPersonalRepo, {
+      "omniform/company.json": JSON.stringify(defAReordered),
+    });
+
+    const warnings = [];
+    const proposeCalls = [];
+    const cp = new CompanyControlPlane({
+      binary: "/bin/sh",
+      env: { HOME: homeDir, PATH: process.env.PATH || "/usr/bin:/bin" },
+      homeDir,
+      companyRepoPath: companyRepo,
+      logger: {
+        info() {},
+        warn(msg) {
+          warnings.push(String(msg));
+        },
+      },
+    });
+    cp.enabled = true;
+    cp.started = true;
+    cp._runOmosJson = async (args, opts) => {
+      proposeCalls.push({ args, home: opts?.env?.HOME });
+      return {};
+    };
+
+    const syncRes = await cp.syncApprovedCapabilities();
+    assert.equal(syncRes.synced, 1);
+    assert.equal(syncRes.proposedPersonalDef, false);
+    assert.equal(
+      proposeCalls.length,
+      0,
+      `Expected 0 redundant definition propose calls, got ${proposeCalls.length}`,
+    );
+    assert.equal(
+      warnings.length,
+      0,
+      `Expected 0 startup sync warnings, got: ${warnings.join("; ")}`,
+    );
+
+    // Now test metadata-only FossilCommandFailed suppression when all caps already exist.
+    const actorBobHome = path.join(homeDir, "actors", "bob");
+    const actorBobRepo = path.join(
+      actorBobHome,
+      ".fx",
+      "instances",
+      "personal.fossil",
+    );
+    await seedMinimalFossil(actorBobRepo, {
+      "omniform/company.json": JSON.stringify({
+        version: "omniform.company/v1",
+        spec: {
+          capabilities: [{ id: "cap_alpha", name: "Alpha" }],
+          realisations: [],
+          resources: { skills: [] },
+        },
+      }),
+    });
+    cp._runOmosJson = async (args, opts) => {
+      proposeCalls.push({ args, home: opts?.env?.HOME });
+      throw Object.assign(new Error("Command failed: fx: FossilCommandFailed"), {
+        stderr: "fx: FossilCommandFailed",
+      });
+    };
+
+    const res2 = await cp.syncApprovedCapabilities();
+    assert.equal(res2.synced, 1);
+    assert.equal(
+      proposeCalls.length,
+      1,
+      "Only bob (missing rubric_summary) should attempt definition propose",
+    );
+    assert.equal(
+      warnings.length,
+      0,
+      `Expected 0 warnings when already-synced capability metadata propose returns FossilCommandFailed, got: ${warnings.join("; ")}`,
+    );
+  } finally {
+    await fsp.rm(homeDir, { recursive: true, force: true });
   }
 });

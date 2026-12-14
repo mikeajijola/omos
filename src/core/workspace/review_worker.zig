@@ -9,6 +9,7 @@ const streams = @import("../agent/stream_provider.zig");
 const types = @import("../shared/types.zig");
 const provider_id = @import("../config/model_provider.zig");
 const io = @import("../shared/io.zig");
+const idle_poll = @import("idle_poll.zig");
 
 pub const Model = struct {
     provider: streams.Provider,
@@ -160,21 +161,42 @@ pub const Scheduler = struct {
         var owner_bytes: [16]u8 = undefined;
         io.getIo().random(&owner_bytes);
         const owner_text: [32]u8 = std.fmt.bytesToHex(&owner_bytes, .lower);
+        const watch_paths = idle_poll.repositoryWatchPaths(
+            std.heap.c_allocator,
+            self.manager.repository,
+            self.manager.root,
+            &.{ "tasks", "review-selections" },
+        ) catch null;
+        defer if (watch_paths) |paths| idle_poll.freeWatchPaths(std.heap.c_allocator, paths);
+        var backoff = idle_poll.Backoff.init(200, 5_000);
         while (!self.stopping.load(.acquire)) {
+            const now = io.milliTimestamp();
+            const fp = if (watch_paths) |paths| idle_poll.statFingerprint(paths) else @as(idle_poll.Fingerprint, @splat(0));
+            if (watch_paths != null and !backoff.shouldPoll(now, fp)) {
+                backoff.observeSkipped();
+                backoff.sleepCancellable(&self.stopping);
+                continue;
+            }
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             var manager = self.manager;
             manager.alloc = arena.allocator();
             const job = manager.claimReview(&owner_text) catch |err| {
                 @import("../shared/debug_trace.zig").logf("workspace", "review scheduler claim failed error={s}", .{@errorName(err)});
-                std.Io.sleep(io.getIo(), .fromSeconds(1), .awake) catch {};
+                backoff.observeError();
+                backoff.sleepCancellable(&self.stopping);
                 continue;
             };
             if (job) |claimed| {
+                backoff.resetFast();
                 self.executor.run(self.executor.context, manager, claimed, &self.stopping) catch |err| {
                     manager.finishReviewJob(claimed, if (err == error.Cancelled or err == error.WorkspaceExecutionBusy) .queued else if (err == error.TaskGovernancePending or err == error.TaskGovernanceUnavailable or err == error.Timeout) .pending else if (err == error.CompanyApprovalRequired or err == error.CompanyApprovalDenied or err == error.CompanyApprovalExpired or err == error.CompanyApprovalStale) .blocked else if (err == error.StaleWorkContract or err == error.StaleWorkspaceDefinition or err == error.WorkspaceReadDependencyChanged or err == error.CompanyReconciliationRequired) .changes_required else .failed, @errorName(err)) catch {};
                 };
-            } else std.Io.sleep(io.getIo(), .fromSeconds(1), .awake) catch {};
+            } else {
+                const after_fp = if (watch_paths) |paths| idle_poll.statFingerprint(paths) else fp;
+                backoff.observePoll(io.milliTimestamp(), after_fp, false);
+                backoff.sleepCancellable(&self.stopping);
+            }
         }
     }
 };

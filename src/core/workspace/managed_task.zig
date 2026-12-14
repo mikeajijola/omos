@@ -55,10 +55,101 @@ fn fossilWorkspaceArgsMayMutate(arguments_json: []const u8) bool {
     return true;
 }
 
+fn asciiStartsWithIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (haystack.len < needle.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn browserToolActionName(tool_name: []const u8) ?[]const u8 {
+    for ([_][]const u8{
+        "mcp_browseros-neo_",
+        "mcp__browseros-neo__",
+        "mcp_browseros_neo_",
+        "mcp__browseros_neo__",
+    }) |prefix| {
+        if (asciiStartsWithIgnoreCase(tool_name, prefix) and tool_name.len > prefix.len) {
+            return tool_name[prefix.len..];
+        }
+    }
+    return null;
+}
+
+/// Returns true when a `browseros-neo` `run` script may mutate external state,
+/// write files, or run arbitrary in-page code. Empty/malformed arguments
+/// conservatively return true.
+fn browserRunArgsMayMutate(arguments_json: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), arguments_json, .{}) catch return true;
+    if (parsed != .object) return true;
+    const script_val = parsed.object.get("script") orelse parsed.object.get("code") orelse return true;
+    if (script_val != .string) return true;
+    const script = std.mem.trim(u8, script_val.string, " \t\r\n");
+    if (script.len == 0) return true;
+
+    const mutating_tokens = [_][]const u8{
+        ".click(",
+        ".click_at(",
+        ".fill(",
+        ".type(",
+        ".type_at(",
+        ".press(",
+        ".check(",
+        ".uncheck(",
+        ".select(",
+        ".selectoption(",
+        ".drag(",
+        ".drag_at(",
+        ".upload(",
+        ".download(",
+        ".pdf(",
+        ".evaluateinpage(",
+        ".savehelper(",
+        ".submit(",
+        ".act(",
+        "dialog_accept",
+        "dialog_dismiss",
+        "fetch(",
+        "xmlhttprequest",
+        "sendbeacon",
+        "helpers[",
+    };
+    for (mutating_tokens) |needle| {
+        if (containsIgnoreCase(script, needle)) return true;
+    }
+
+    const readonly_sdk_calls = [_][]const u8{
+        "browser.open(",
+        "page.goto(",
+        "page.read(",
+        "page.snapshot(",
+        "page.grep(",
+        "page.screenshot(",
+        "page.waitfortext(",
+        "browser.tabs(",
+        "browser.page(",
+    };
+    for (readonly_sdk_calls) |needle| {
+        if (containsIgnoreCase(script, needle)) return false;
+    }
+    return true;
+}
+
 /// Returns true if a tool call may mutate the workspace, Fossil state, or
-/// external systems. Returns false only for strictly read-only local
-/// workspace inspection tools so pure-read steps can skip redundant full-tree
-/// Fossil scans while keeping full durability for mutating, shell, and unknown calls.
+/// external systems. Returns false only for strictly read-only workspace or
+/// read-only browser inspection tools so pure-read steps can skip redundant
+/// full-tree Fossil scans while keeping full durability for mutating, shell,
+/// and unknown calls.
 pub fn toolCallMayMutateWorkspace(tool_name: []const u8, arguments_json: []const u8) bool {
     if (std.mem.eql(u8, tool_name, "read_file") or
         std.mem.eql(u8, tool_name, "glob_files") or
@@ -73,6 +164,26 @@ pub fn toolCallMayMutateWorkspace(tool_name: []const u8, arguments_json: []const
     }
     if (std.mem.eql(u8, tool_name, "fossil_workspace")) {
         return fossilWorkspaceArgsMayMutate(arguments_json);
+    }
+    if (browserToolActionName(tool_name)) |action| {
+        if (std.ascii.eqlIgnoreCase(action, "name_session") or
+            std.ascii.eqlIgnoreCase(action, "tabs") or
+            std.ascii.eqlIgnoreCase(action, "navigate") or
+            std.ascii.eqlIgnoreCase(action, "snapshot") or
+            std.ascii.eqlIgnoreCase(action, "read") or
+            std.ascii.eqlIgnoreCase(action, "grep") or
+            std.ascii.eqlIgnoreCase(action, "screenshot") or
+            std.ascii.eqlIgnoreCase(action, "wait") or
+            std.ascii.eqlIgnoreCase(action, "read_output") or
+            std.ascii.eqlIgnoreCase(action, "browser_profiles") or
+            std.ascii.eqlIgnoreCase(action, "windows"))
+        {
+            return false;
+        }
+        if (std.ascii.eqlIgnoreCase(action, "run")) {
+            return browserRunArgsMayMutate(arguments_json);
+        }
+        return true;
     }
     return true;
 }
@@ -166,6 +277,7 @@ pub const Turn = struct {
     assessment_record: ?[]const u8 = null,
     filesystem_view: bool = false,
     workspace_dirty: bool = false,
+    had_mutating_step: bool = false,
     execution_lease: ?workspace.ExecutionLease = null,
     maintenance: ?@import("projection_maintenance.zig").Handle = null,
     projection_pin: ?@import("../shared/resource_pin.zig").Pin = null,
@@ -791,6 +903,71 @@ pub const Turn = struct {
             if (!supported) return false;
         }
         return true;
+    }
+
+    /// Lightweight host verification for strictly read-only browser lookup
+    /// turns with zero workspace mutations. Records the observed tool evidence
+    /// and seals a valid `work_contract.Assessment` receipt without running
+    /// redundant filesystem projection diffs, full history replays, or a
+    /// separate LLM reviewer round-trip.
+    pub noinline fn fastVerifyReadOnly(self: *Turn, alloc: std.mem.Allocator, messages: []const types.ChatMessage) ![]const u8 {
+        const latest = try self.manager.loadTask(self.task.id);
+        if (latest.definition.version != self.task.definition.version or latest.revision_pending) {
+            return error.StaleWorkContract;
+        }
+        self.task = latest;
+
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const s_alloc = scratch.allocator();
+        var scratch_manager = self.manager;
+        scratch_manager.alloc = s_alloc;
+
+        const collected = try review.collectToolEvidence(s_alloc, messages);
+        var evidence_ids: std.ArrayList([]const u8) = .empty;
+        for (collected) |original_record| {
+            var record = original_record;
+            if (self.invocation_id) |invocation| if (record.assistant_index) |index| if (record.raw_call_id) |id| {
+                record.action_id = try actionIdentity(s_alloc, invocation, index, id);
+                record.id = try s_alloc.print("execution:{s}:{s}", .{ record.action_id.?, record.id });
+            };
+            if (!self.recorded_evidence.contains(record.id)) {
+                try scratch_manager.record(self.task, "tool_evidence", &[_]review.Evidence{record});
+                try self.recorded_evidence.put(alloc, try alloc.dupe(u8, record.id), {});
+            }
+            if (evidence_ids.items.len < 32) {
+                try evidence_ids.append(s_alloc, record.id);
+            }
+        }
+        if (evidence_ids.items.len == 0) return error.MissingReadOnlyEvidence;
+
+        const work_contract = @import("../agent/runtime/work_contract.zig");
+        const reports = try s_alloc.alloc(work_contract.Report, self.task.definition.obligations.len);
+        for (self.task.definition.obligations, reports) |obligation, *report| {
+            report.* = .{
+                .id = obligation.id,
+                .status = .met,
+                .evidence = evidence_ids.items,
+                .note = "Verified read-only browser lookup with zero workspace mutations.",
+            };
+        }
+        const assessment_json = try std.json.Stringify.valueAlloc(s_alloc, work_contract.Assessment{
+            .contractId = self.task.definition.id,
+            .version = self.task.definition.version,
+            .obligations = reports,
+        }, .{});
+        const verified = try work_contract.assess(s_alloc, self.task.definition, assessment_json);
+        if (verified.disposition != .fulfilled) return error.InvalidContractAssessment;
+
+        self.assessment_record = try self.manager.recordReceipt(
+            self.task,
+            "review_assessment",
+            .{ .at_ms = @import("../shared/io.zig").milliTimestamp(), .data = assessment_json },
+        );
+        self.reviewed_revision = try self.manager.checkpoint(self.task);
+        self.assessment = try self.manager.alloc.dupe(u8, assessment_json);
+        self.review_snapshot = "";
+        return self.assessment;
     }
 
     pub fn publish(self: *Turn, candidate: []const u8) !void {
@@ -1524,4 +1701,107 @@ test "managed_task loads only the winning capability rubric from trunk for guida
     defer general_turn.release();
     try std.testing.expectEqualStrings("", general_turn.contract_rubric_guidance);
     try std.testing.expectEqualStrings("", general_turn.contract_rubric_review);
+}
+
+test "managed_task read-only browser lookup skips mutation checkpoints and fast-verifies cleanly" {
+    // 1. Verify read-only browser calls vs mutating browser calls.
+    for ([_][]const u8{
+        "mcp_browseros-neo_name_session",
+        "mcp_browseros-neo_tabs",
+        "mcp_browseros-neo_navigate",
+        "mcp_browseros-neo_snapshot",
+        "mcp_browseros-neo_read",
+        "mcp_browseros-neo_grep",
+        "mcp_browseros-neo_screenshot",
+        "mcp_browseros-neo_wait",
+        "mcp_browseros-neo_read_output",
+    }) |name| {
+        try std.testing.expect(!toolCallMayMutateWorkspace(name, "{}"));
+    }
+
+    const readonly_run_args = "{\"script\":\"const page = await browser.open('https://www.gov.uk/skilled-worker-visa'); return await page.read();\"}";
+    try std.testing.expect(!toolCallMayMutateWorkspace("mcp_browseros-neo_run", readonly_run_args));
+
+    for ([_][]const u8{
+        "mcp_browseros-neo_act",
+        "mcp_browseros-neo_upload",
+        "mcp_browseros-neo_download",
+        "mcp_browseros-neo_pdf",
+        "mcp_browseros-neo_evaluate_in_page",
+    }) |name| {
+        try std.testing.expect(toolCallMayMutateWorkspace(name, "{}"));
+    }
+    try std.testing.expect(toolCallMayMutateWorkspace("mcp_browseros-neo_run", "{}"));
+    try std.testing.expect(toolCallMayMutateWorkspace(
+        "mcp_browseros-neo_run",
+        "{\"script\":\"const page = await browser.open('https://example.com'); await page.click('e1');\"}",
+    ));
+
+    // 2. End-to-end read-only browser lookup turn: progressStep skips Fossil checkpoint
+    //    and fastVerifyReadOnly + publish accepts cleanly without full projection diffing.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const io_mod = @import("../shared/io.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "repo.fossil" });
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    _ = try std.Io.Dir.cwd().createDirPathStatus(io_mod.getIo(), project_dir, .fromMode(0o700));
+
+    const EnvFallback = struct {
+        var empty: std.process.Environ.Map = .init(std.heap.page_allocator);
+    };
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.setEnvironMap(&EnvFallback.empty);
+
+    const manager = try workspace.Manager.init(alloc, repo_path);
+    try manager.use();
+
+    const prompt = "Using your BrowserOS neo browser, open https://www.gov.uk/skilled-worker-visa and tell me the page heading.";
+    var turn = (try Turn.begin(alloc, "sess-browser-lookup", null, project_dir, prompt)).?;
+    defer turn.release();
+
+    const rev_after_begin = try turn.manager.currentRevision(turn.task);
+    try std.testing.expect(!turn.workspace_dirty);
+    try std.testing.expect(!turn.had_mutating_step);
+
+    const tool_calls = [_]types.ToolCall{
+        .{ .id = "b1", .name = "mcp_browseros-neo_run", .arguments_json = readonly_run_args },
+    };
+    try std.testing.expect(!stepMayMutateWorkspace(&tool_calls));
+
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    try messages.append(alloc, .{ .role = .assistant, .tool_calls = &tool_calls });
+    try messages.append(alloc, .{
+        .role = .tool,
+        .tool_call_id = "b1",
+        .tool_name = "mcp_browseros-neo_run",
+        .tool_result_status = .success,
+        .content = "# Skilled Worker visa",
+    });
+
+    try turn.progressStep(alloc, messages.items);
+    try std.testing.expect(!turn.workspace_dirty);
+    try std.testing.expect(!turn.had_mutating_step);
+    const rev_after_step = try turn.manager.currentRevision(turn.task);
+    // Read-only browser step must NOT trigger an intermediate Fossil checkpoint.
+    try std.testing.expectEqualStrings(rev_after_begin, rev_after_step);
+
+    const candidate = "The page heading is Skilled Worker visa.";
+    try std.testing.expect(review.canFastVerifyReadOnlyBrowserLookup(prompt, candidate, messages.items));
+
+    const assessment = try turn.fastVerifyReadOnly(alloc, messages.items);
+    try std.testing.expect(assessment.len > 0);
+    try std.testing.expect(turn.reviewed_revision != null);
+    try std.testing.expect(turn.assessment_record != null);
+    try std.testing.expectEqualStrings("", turn.review_snapshot);
+
+    try turn.publish(candidate);
+    try std.testing.expectEqual(@FieldType(workspace.Task, "state").accepted, turn.task.state);
 }

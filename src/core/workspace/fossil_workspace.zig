@@ -1423,10 +1423,30 @@ pub const Manager = struct {
     }
 
     fn scheduleBranchExists(self: Manager) !bool {
+        if (comptime !builtin.target.cpu.arch.isWasm()) {
+            try self.checkOperation();
+            if (fossil_sqlite_reader.Db.openReadOnly(self.alloc, self.repository)) |opened| {
+                var db = opened;
+                defer db.close();
+                if (db.tryFullRevision(self.alloc, schedule_branch)) |maybe_rev| {
+                    return maybe_rev != null;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {},
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {},
+            }
+        }
         const branches = try self.run(null, &.{ "branch", "list", "--all", "-R", self.repository });
         var lines = std.mem.splitScalar(u8, branches, '\n');
         while (lines.next()) |line| if (std.mem.eql(u8, try fossil_manifest.branchName(line), schedule_branch)) return true;
         return false;
+    }
+
+    pub fn hasScheduleBranch(self: Manager) !bool {
+        return self.scheduleBranchExists();
     }
 
     fn scheduleRevision(self: Manager) ![]const u8 {
@@ -2034,6 +2054,24 @@ pub const Manager = struct {
         }
     }
 
+    fn isSqliteBusyStderr(stderr: []const u8) bool {
+        if (stderr.len == 0) return false;
+        const needles = [_][]const u8{
+            "database is locked",
+            "sqlite_busy",
+            "database table is locked",
+            "sqlite_locked",
+        };
+        for (needles) |needle| {
+            if (stderr.len < needle.len) continue;
+            var i: usize = 0;
+            while (i + needle.len <= stderr.len) : (i += 1) {
+                if (std.ascii.eqlIgnoreCase(stderr[i .. i + needle.len], needle)) return true;
+            }
+        }
+        return false;
+    }
+
     fn run(self: Manager, cwd: ?[]const u8, arguments: []const []const u8) ![]const u8 {
         if (comptime builtin.target.cpu.arch.isWasm()) return error.UnsupportedPlatform;
         try self.checkOperation();
@@ -2056,24 +2094,38 @@ pub const Manager = struct {
         try environment.put("USER", "omos");
         try environment.put("LC_ALL", "C");
         try environment.put("LANG", "C");
-        try self.checkOperation();
-        const result = try std.process.run(self.alloc, io_mod.getIo(), .{
-            .argv = argv.items,
-            .environ_map = &environment,
-            .cwd = if (cwd) |path| .{ .path = path } else .inherit,
-            .stdout_limit = .limited(max_bytes),
-            .stderr_limit = .limited(64 * 1024),
-            .timeout = if (self.operation_control) |control| .{ .deadline = control.deadline } else .none,
-        });
-        switch (result.term) {
-            .exited => |code| if (code != 0) {
-                debug_trace.logf("workspace", "Fossil action={s} exit={d} detail={s}", .{ if (arguments.len > 0) arguments[0] else "unknown", code, result.stderr[0..@min(result.stderr.len, 2048)] });
-                return error.FossilCommandFailed;
-            },
-            else => return error.FossilCommandFailed,
+        const busy_backoffs_ms = [_]i64{ 50, 100, 200, 400 };
+        var attempt: usize = 0;
+        while (true) {
+            try self.checkOperation();
+            const result = try std.process.run(self.alloc, io_mod.getIo(), .{
+                .argv = argv.items,
+                .environ_map = &environment,
+                .cwd = if (cwd) |path| .{ .path = path } else .inherit,
+                .stdout_limit = .limited(max_bytes),
+                .stderr_limit = .limited(64 * 1024),
+                .timeout = if (self.operation_control) |control| .{ .deadline = control.deadline } else .none,
+            });
+            switch (result.term) {
+                .exited => |code| if (code != 0) {
+                    if (attempt < busy_backoffs_ms.len and isSqliteBusyStderr(result.stderr)) {
+                        const wait_ms = busy_backoffs_ms[attempt];
+                        attempt += 1;
+                        debug_trace.logf("workspace", "Fossil action={s} transient SQLITE_BUSY retry={d} wait_ms={d}", .{ if (arguments.len > 0) arguments[0] else "unknown", attempt, wait_ms });
+                        if (self.operation_control != null)
+                            try io_mod.getIo().sleep(.fromMilliseconds(wait_ms), .awake)
+                        else
+                            io_mod.sleep(@intCast(wait_ms * std.time.ns_per_ms));
+                        continue;
+                    }
+                    debug_trace.logf("workspace", "Fossil action={s} exit={d} detail={s}", .{ if (arguments.len > 0) arguments[0] else "unknown", code, result.stderr[0..@min(result.stderr.len, 2048)] });
+                    return error.FossilCommandFailed;
+                },
+                else => return error.FossilCommandFailed,
+            }
+            if (arguments.len > 0 and std.mem.eql(u8, arguments[0], "merge") and std.mem.find(u8, result.stderr, "conflict") != null) return error.WorkspaceMergeConflict;
+            return result.stdout;
         }
-        if (arguments.len > 0 and std.mem.eql(u8, arguments[0], "merge") and std.mem.find(u8, result.stderr, "conflict") != null) return error.WorkspaceMergeConflict;
-        return result.stdout;
     }
 
     fn merge(self: Manager, tree: []const u8, revision_id: []const u8, previous: Task) !void {
@@ -2645,6 +2697,26 @@ pub const Manager = struct {
     /// The runtime branch is portable host history, separate from the candidate
     /// being assessed. Updating worker status cannot invalidate its assessment.
     pub fn runtimeRevisionIfPresent(self: Manager) !?[]const u8 {
+        if (comptime !builtin.target.cpu.arch.isWasm()) {
+            try self.checkOperation();
+            if (fossil_sqlite_reader.Db.openReadOnly(self.alloc, self.repository)) |opened| {
+                var db = opened;
+                defer db.close();
+                if (db.tryFullRevision(self.alloc, runtime_branch)) |maybe_rev| {
+                    if (maybe_rev) |rev| {
+                        if (!immutableRevision(rev)) return error.InvalidFossilRevision;
+                        return rev;
+                    }
+                    return null;
+                } else |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {},
+                }
+            } else |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {},
+            }
+        }
         const branches = try self.run(null, &.{ "branch", "list", "--all", "-R", self.repository });
         var lines = std.mem.splitScalar(u8, branches, '\n');
         while (lines.next()) |line| if (std.mem.eql(u8, try fossil_manifest.branchName(line), runtime_branch)) return try self.revision(runtime_branch);
@@ -2653,12 +2725,50 @@ pub const Manager = struct {
 
     pub fn backgroundRecords(self: Manager, offset: usize) ![]const background_contract.Record {
         const revision_id = (try self.runtimeRevisionIfPresent()) orelse return &.{};
+        if (comptime !builtin.target.cpu.arch.isWasm()) {
+            try self.checkOperation();
+            if (self.backgroundRecordsDirect(revision_id, offset)) |direct| {
+                return direct;
+            } else |err| switch (err) {
+                error.OutOfMemory, error.InvalidBackgroundContract, error.WorkspaceBindingMismatch, error.Cancelled, error.Timeout => return err,
+                else => {},
+            }
+        }
         const query = try self.alloc.print("SELECT CAST(content(uuid) AS TEXT) AS entry FROM files_of_checkin('{s}') WHERE filename GLOB 'runtime/background/*.json' ORDER BY filename LIMIT 32 OFFSET {d};", .{ revision_id, offset });
         const raw = try self.run(null, &.{ "sql", "--readonly", "-init", "/dev/null", "-batch", "-json", "-R", self.repository, query });
         const rows = try parse(self.alloc, []const struct { entry: []const u8 }, if (std.mem.trim(u8, raw, " \t\r\n").len == 0) "[]" else raw);
         var result: std.ArrayList(background_contract.Record) = .empty;
         for (rows) |row| {
             const entry = try parse(self.alloc, background_contract.Record, row.entry);
+            try background_contract.validate(entry);
+            if (!std.mem.eql(u8, entry.workspace, self.manifest.id)) return error.WorkspaceBindingMismatch;
+            try result.append(self.alloc, entry);
+        }
+        return result.toOwnedSlice(self.alloc);
+    }
+
+    fn backgroundRecordsDirect(self: Manager, revision_id: []const u8, offset: usize) ![]const background_contract.Record {
+        var db = try fossil_sqlite_reader.Db.openReadOnly(self.alloc, self.repository);
+        defer db.close();
+        const files = try db.readResolvedManifest(self.alloc, revision_id);
+        var matching: std.ArrayList(fossil_manifest.File) = .empty;
+        for (files) |file| {
+            if (std.mem.startsWith(u8, file.path, "runtime/background/") and std.mem.endsWith(u8, file.path, ".json")) {
+                try matching.append(self.alloc, file);
+            }
+        }
+        std.mem.sort(fossil_manifest.File, matching.items, {}, struct {
+            fn less(_: void, a: fossil_manifest.File, b: fossil_manifest.File) bool {
+                return std.mem.order(u8, a.path, b.path) == .lt;
+            }
+        }.less);
+        var result: std.ArrayList(background_contract.Record) = .empty;
+        if (offset >= matching.items.len) return result.toOwnedSlice(self.alloc);
+        const end = @min(offset + 32, matching.items.len);
+        for (matching.items[offset..end]) |file| {
+            const artifact_uuid = file.artifact orelse return error.MissingArtifact;
+            const bytes = try db.readArtifactByUuid(self.alloc, artifact_uuid);
+            const entry = try parse(self.alloc, background_contract.Record, bytes);
             try background_contract.validate(entry);
             if (!std.mem.eql(u8, entry.workspace, self.manifest.id)) return error.WorkspaceBindingMismatch;
             try result.append(self.alloc, entry);
@@ -6970,4 +7080,12 @@ test "fossil_workspace: startWithAssignment persists specialist realisation requ
     }
     try std.testing.expect(found_plain);
     try std.testing.expect(found_minimal);
+}
+
+test "fossil_workspace detects transient SQLite busy stderr for retry backoff" {
+    try std.testing.expect(Manager.isSqliteBusyStderr("SQLITE_BUSY: database is locked"));
+    try std.testing.expect(Manager.isSqliteBusyStderr("fossil: Database Is Locked while writing"));
+    try std.testing.expect(Manager.isSqliteBusyStderr("Error: database table is locked (SQLITE_LOCKED)"));
+    try std.testing.expect(!Manager.isSqliteBusyStderr("fossil: no such file"));
+    try std.testing.expect(!Manager.isSqliteBusyStderr(""));
 }

@@ -17,9 +17,7 @@
 	# (/auth/login, /auth/request, /auth/status, /auth/complete, /auth/logout,
 	# /auth/invite, /auth/invite/accept).
 	handle /auth/* {
-		reverse_proxy telegram-bot:8090 {
-			header_up X-Forwarded-Host {host}
-		}
+		reverse_proxy telegram-bot:8090
 	}
 
 	@neo_token_login {
@@ -27,9 +25,7 @@
 		query t=*
 	}
 	handle @neo_token_login {
-		reverse_proxy telegram-bot:8090 {
-			header_up X-Forwarded-Host {host}
-		}
+		reverse_proxy telegram-bot:8090
 	}
 
 	@web_token_login {
@@ -37,15 +33,12 @@
 		query t=*
 	}
 	handle @web_token_login {
-		reverse_proxy telegram-bot:8090 {
-			header_up X-Forwarded-Host {host}
-		}
+		reverse_proxy telegram-bot:8090
 	}
 
 	handle /websockify* {
 		forward_auth telegram-bot:8090 {
 			uri /auth-check
-			header_up X-Forwarded-Host {host}
 			copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
 		}
 		reverse_proxy neo:6080
@@ -54,7 +47,6 @@
 	handle_path /neo* {
 		forward_auth telegram-bot:8090 {
 			uri /auth-check
-			header_up X-Forwarded-Host {host}
 			copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
 		}
 		reverse_proxy neo:6080
@@ -89,7 +81,6 @@
 		handle {
 			forward_auth telegram-bot:8090 {
 				uri /auth-check
-				header_up X-Forwarded-Host {host}
 				copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
 			}
 			reverse_proxy gateway:3220 {
@@ -132,7 +123,6 @@
 	handle {
 		forward_auth telegram-bot:8090 {
 			uri /auth-check
-			header_up X-Forwarded-Host {host}
 			copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
 		}
 		reverse_proxy gateway:3220 {
@@ -160,9 +150,7 @@
 	# Owner-only Telegram-approved Fleet Admin sign-in flow (/auth/login, /auth/request,
 	# /auth/status, /auth/complete, /auth/logout).
 	handle /auth/* {
-		reverse_proxy telegram-bot:8090 {
-			header_up X-Forwarded-Host {host}
-		}
+		reverse_proxy telegram-bot:8090
 	}
 
 	@admin_token_login {
@@ -170,9 +158,7 @@
 		query t=*
 	}
 	handle @admin_token_login {
-		reverse_proxy telegram-bot:8090 {
-			header_up X-Forwarded-Host {host}
-		}
+		reverse_proxy telegram-bot:8090
 	}
 
 	# Fleet Admin API surface:
@@ -185,7 +171,6 @@
 		}
 		handle @admin_public_branding {
 			reverse_proxy gateway:3220 {
-				header_up X-Forwarded-Host {host}
 				transport http {
 					keepalive 60s
 				}
@@ -196,7 +181,6 @@
 		}
 		handle @api_bearer {
 			reverse_proxy gateway:3220 {
-				header_up X-Forwarded-Host {host}
 				transport http {
 					keepalive 60s
 				}
@@ -205,10 +189,8 @@
 		handle {
 			forward_auth telegram-bot:8090 {
 				uri /auth-check
-				header_up X-Forwarded-Host {host}
 			}
 			reverse_proxy gateway:3220 {
-				header_up X-Forwarded-Host {host}
 				transport http {
 					keepalive 60s
 				}
@@ -220,10 +202,8 @@
 	handle {
 		forward_auth telegram-bot:8090 {
 			uri /auth-check
-			header_up X-Forwarded-Host {host}
 		}
 		reverse_proxy gateway:3220 {
-			header_up X-Forwarded-Host {host}
 			transport http {
 				keepalive 60s
 			}

@@ -36,6 +36,45 @@ const INITIAL_COMPLETION: CompletionMap = {
   channels: false,
 };
 
+export const ONBOARDING_PROBE_COOLDOWN_MS = 30_000;
+
+export type ProbeTriggerOptions = {
+  force?: boolean;
+  now?: number;
+};
+
+export function createOnboardingProbeThrottle(
+  cooldownMs: number = ONBOARDING_PROBE_COOLDOWN_MS,
+) {
+  let lastProbeAt = 0;
+  let inFlight = false;
+
+  return {
+    shouldRun({
+      force = false,
+      now = Date.now(),
+    }: ProbeTriggerOptions = {}): boolean {
+      if (inFlight && !force) return false;
+      if (force || lastProbeAt === 0) return true;
+      return now - lastProbeAt >= cooldownMs;
+    },
+    markStarted(now: number = Date.now()): void {
+      inFlight = true;
+      lastProbeAt = now;
+    },
+    markFinished(): void {
+      inFlight = false;
+    },
+    reset(): void {
+      lastProbeAt = 0;
+      inFlight = false;
+    },
+    getLastProbeAt(): number {
+      return lastProbeAt;
+    },
+  };
+}
+
 function normalizeUserId(userId?: string | null): string {
   return (userId || "local-owner").trim() || "local-owner";
 }
@@ -432,110 +471,179 @@ export function OnboardingBanner() {
     channels: probedCompleted.channels || userCompleted.channels,
   };
 
-  // Background probe for live step completion across all 4 setup surfaces
-  const probeSteps = useCallback(async (signal?: AbortSignal) => {
-    const fetchJson = async (
-      fetcher: typeof companyFetch,
-      url: string,
-    ): Promise<{ ok: boolean; data: any }> => {
+  const probeThrottleRef = useRef(
+    createOnboardingProbeThrottle(ONBOARDING_PROBE_COOLDOWN_MS),
+  );
+  const allDoneRef = useRef<boolean>(false);
+  allDoneRef.current =
+    completed.browser &&
+    completed.documents &&
+    completed.calendar &&
+    completed.channels;
+
+  // Reset probe throttle only when switching between two distinct signed-in users.
+  const probeUserIdRef = useRef<string>(initialUserId);
+  useEffect(() => {
+    if (userId && probeUserIdRef.current && probeUserIdRef.current !== userId) {
+      probeThrottleRef.current.reset();
+    }
+    if (userId) {
+      probeUserIdRef.current = userId;
+    }
+  }, [userId]);
+
+  // Background probe for live step completion across all 4 setup surfaces,
+  // throttled by a 30s cooldown so route transitions and host events do not
+  // spam /api/bridge.
+  const probeSteps = useCallback(
+    async ({
+      signal,
+      force = false,
+    }: {
+      signal?: AbortSignal;
+      force?: boolean;
+    } = {}): Promise<boolean> => {
+      if (!force && allDoneRef.current) return false;
+      if (!probeThrottleRef.current.shouldRun({ force })) return false;
+      probeThrottleRef.current.markStarted();
+
+      const fetchJson = async (
+        fetcher: typeof companyFetch,
+        url: string,
+      ): Promise<{ ok: boolean; data: any }> => {
+        try {
+          const res = await fetcher(url, { cache: "no-store", signal });
+          const data = await res.json().catch(() => null);
+          return { ok: res.ok, data };
+        } catch {
+          return { ok: false, data: null };
+        }
+      };
+
       try {
-        const res = await fetcher(url, { cache: "no-store", signal });
-        const data = await res.json().catch(() => null);
-        return { ok: res.ok, data };
-      } catch {
-        return { ok: false, data: null };
+        const [docsRes, checkinsRes, channelsRes, browserRes] =
+          await Promise.allSettled([
+            fetchJson(companyFetch, "/api/documents/uploads"),
+            fetchJson(companyFetch, "/api/checkins"),
+            fetchJson(hostFetch, "/api/channels"),
+            fetchJson(hostFetch, "/api/native/browser"),
+          ]);
+
+        if (signal?.aborted) return false;
+
+        setProbedCompleted((prev) => {
+          const next: CompletionMap = { ...prev };
+
+          if (docsRes.status === "fulfilled" && docsRes.value.ok) {
+            const d = docsRes.value.data;
+            const totalFiles = Number(d?.summary?.totalFiles);
+            next.documents =
+              (Number.isFinite(totalFiles) && totalFiles >= 1) ||
+              (Array.isArray(d?.files) && d.files.length >= 1);
+          }
+
+          if (checkinsRes.status === "fulfilled" && checkinsRes.value.ok) {
+            const d = checkinsRes.value.data;
+            const prefs = d?.preferences;
+            const hasSavedQuietHours = Boolean(
+              prefs?.updatedAt ||
+                (prefs?.personalQuietHours &&
+                  (prefs.personalQuietHours.start !== "22:00" ||
+                    prefs.personalQuietHours.end !== "07:30" ||
+                    prefs.personalQuietHours.enabled === false)),
+            );
+            next.calendar =
+              (Array.isArray(d?.checkins) && d.checkins.length >= 1) ||
+              (Array.isArray(d?.occurrences) && d.occurrences.length >= 1) ||
+              hasSavedQuietHours;
+          }
+
+          if (channelsRes.status === "fulfilled" && channelsRes.value.ok) {
+            const d = channelsRes.value.data;
+            next.channels =
+              (Array.isArray(d?.bindings) && d.bindings.length >= 1) ||
+              Boolean(
+                d?.pendingPairCode ||
+                  d?.pairingCode ||
+                  (Array.isArray(d?.pendingPairings) &&
+                    d.pendingPairings.length >= 1) ||
+                  (Array.isArray(d?.pairCodes) && d.pairCodes.length >= 1),
+              );
+          }
+
+          if (browserRes.status === "fulfilled" && browserRes.value.ok) {
+            const d = browserRes.value.data;
+            next.browser = d?.available === true || d?.connected === true;
+          }
+
+          if (
+            next.browser === prev.browser &&
+            next.documents === prev.documents &&
+            next.calendar === prev.calendar &&
+            next.channels === prev.channels
+          ) {
+            return prev;
+          }
+          return next;
+        });
+        return true;
+      } finally {
+        probeThrottleRef.current.markFinished();
       }
-    };
-
-    const [docsRes, checkinsRes, channelsRes, browserRes] =
-      await Promise.allSettled([
-        fetchJson(companyFetch, "/api/documents/uploads"),
-        fetchJson(companyFetch, "/api/checkins"),
-        fetchJson(hostFetch, "/api/channels"),
-        fetchJson(hostFetch, "/api/native/browser"),
-      ]);
-
-    if (signal?.aborted) return;
-
-    setProbedCompleted((prev) => {
-      const next: CompletionMap = { ...prev };
-
-      if (docsRes.status === "fulfilled" && docsRes.value.ok) {
-        const d = docsRes.value.data;
-        const totalFiles = Number(d?.summary?.totalFiles);
-        next.documents =
-          (Number.isFinite(totalFiles) && totalFiles >= 1) ||
-          (Array.isArray(d?.files) && d.files.length >= 1);
-      }
-
-      if (checkinsRes.status === "fulfilled" && checkinsRes.value.ok) {
-        const d = checkinsRes.value.data;
-        const prefs = d?.preferences;
-        const hasSavedQuietHours = Boolean(
-          prefs?.updatedAt ||
-            (prefs?.personalQuietHours &&
-              (prefs.personalQuietHours.start !== "22:00" ||
-                prefs.personalQuietHours.end !== "07:30" ||
-                prefs.personalQuietHours.enabled === false)),
-        );
-        next.calendar =
-          (Array.isArray(d?.checkins) && d.checkins.length >= 1) ||
-          (Array.isArray(d?.occurrences) && d.occurrences.length >= 1) ||
-          hasSavedQuietHours;
-      }
-
-      if (channelsRes.status === "fulfilled" && channelsRes.value.ok) {
-        const d = channelsRes.value.data;
-        next.channels =
-          (Array.isArray(d?.bindings) && d.bindings.length >= 1) ||
-          Boolean(
-            d?.pendingPairCode ||
-              d?.pairingCode ||
-              (Array.isArray(d?.pendingPairings) &&
-                d.pendingPairings.length >= 1) ||
-              (Array.isArray(d?.pairCodes) && d.pairCodes.length >= 1),
-          );
-      }
-
-      if (browserRes.status === "fulfilled" && browserRes.value.ok) {
-        const d = browserRes.value.data;
-        next.browser = d?.available === true || d?.connected === true;
-      }
-
-      if (
-        next.browser === prev.browser &&
-        next.documents === prev.documents &&
-        next.calendar === prev.calendar &&
-        next.channels === prev.channels
-      ) {
-        return prev;
-      }
-      return next;
-    });
-  }, []);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!shouldShow) return;
     const controller = new AbortController();
-    void probeSteps(controller.signal);
+    void probeSteps({ signal: controller.signal });
 
-    const refresh = () => {
+    const onFocus = () => {
       void probeSteps();
     };
+    const onCompanyChanged = () => {
+      void probeSteps({ force: true });
+    };
+    const onHostEvent = (event: Event) => {
+      // Consume live browser.status events in-memory without re-probing all 4 APIs.
+      const detail = (
+        event as CustomEvent<{
+          type?: string;
+          name?: string;
+          available?: boolean;
+          connected?: boolean;
+          payload?: { available?: boolean; connected?: boolean };
+        }>
+      )?.detail;
+      const eventType = detail?.type || detail?.name || "";
+      if (eventType === "browser.status") {
+        const ready =
+          detail?.available === true ||
+          detail?.connected === true ||
+          detail?.payload?.available === true ||
+          detail?.payload?.connected === true;
+        if (ready) {
+          setProbedCompleted((prev) =>
+            prev.browser ? prev : { ...prev, browser: true },
+          );
+        }
+      }
+    };
     if (typeof window !== "undefined") {
-      window.addEventListener("focus", refresh);
-      window.addEventListener("omos:host-event", refresh);
-      window.addEventListener("omniseed:company-changed", refresh);
+      window.addEventListener("focus", onFocus);
+      window.addEventListener("omos:host-event", onHostEvent);
+      window.addEventListener("omniseed:company-changed", onCompanyChanged);
     }
     return () => {
       controller.abort();
       if (typeof window !== "undefined") {
-        window.removeEventListener("focus", refresh);
-        window.removeEventListener("omos:host-event", refresh);
-        window.removeEventListener("omniseed:company-changed", refresh);
+        window.removeEventListener("focus", onFocus);
+        window.removeEventListener("omos:host-event", onHostEvent);
+        window.removeEventListener("omniseed:company-changed", onCompanyChanged);
       }
     };
-  }, [shouldShow, cleanPath, probeSteps]);
+  }, [shouldShow, userId, probeSteps]);
 
   if (!shouldShow) return null;
 
@@ -612,7 +720,10 @@ export function OnboardingBanner() {
           <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={() => setUserExpanded(true)}
+              onClick={() => {
+                setUserExpanded(true);
+                void probeSteps({ force: true });
+              }}
               className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors"
               style={{
                 background: "var(--soft)",

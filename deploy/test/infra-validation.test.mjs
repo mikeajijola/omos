@@ -866,3 +866,35 @@ describe("Pulumi TypeScript Package Integrity (infra/pulumi/)", () => {
     }
   });
 });
+
+describe("Caddyfile v2.8+ Clean Proxy Directives", () => {
+  it("omits redundant header_up X-Forwarded-Host {host} across Terraform, K8s, Docker, and Pulumi Caddyfiles while preserving telegram-bot and gateway upstreams", () => {
+    const targets = [
+      path.join(DEPLOY_DIR, "terraform", "modules", "omniseed-fleet-k8s", "main.tf"),
+      path.join(DEPLOY_DIR, "k8s", "base", "control-plane.yaml"),
+      path.join(DEPLOY_DIR, "docker", "Caddyfile"),
+      path.join(DEPLOY_DIR, "pulumi", "src", "k8s.ts"),
+    ];
+    for (const filePath of targets) {
+      const rel = path.relative(REPO_ROOT, filePath);
+      const text = fs.readFileSync(filePath, "utf8");
+      assert.equal(
+        text.includes("header_up X-Forwarded-Host"),
+        false,
+        `${rel}: must not specify redundant header_up X-Forwarded-Host (Caddy v2.8+ sets X-Forwarded-Host automatically on reverse_proxy and forward_auth)`,
+      );
+      assert.ok(
+        text.includes("reverse_proxy telegram-bot:8090"),
+        `${rel}: must still reverse_proxy telegram-bot:8090`,
+      );
+      assert.ok(
+        text.includes("forward_auth telegram-bot:8090"),
+        `${rel}: must still forward_auth telegram-bot:8090`,
+      );
+      assert.ok(
+        text.includes("reverse_proxy gateway:3220"),
+        `${rel}: must still reverse_proxy gateway:3220`,
+      );
+    }
+  });
+});

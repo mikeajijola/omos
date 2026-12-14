@@ -7007,6 +7007,35 @@ noinline fn assessCompletionContract(
     summary: *runtime_telemetry.TurnSummaryAccumulator,
     input: ContractCandidate,
 ) !work_contract.Decision {
+    if (deps.assess_contract == null and
+        completion_review.canFastVerifyReadOnlyBrowserLookup(input.job.prompt, input.candidate, input.messages))
+    {
+        const fast_verified = if (input.managed) |turn| blk: {
+            const is_coding = if (turn.task.model_basis) |basis|
+                if (basis.capability) |id| std.mem.eql(u8, id, "coding_task") else false
+            else
+                false;
+            if (!turn.workspace_dirty and !turn.had_mutating_step and
+                !is_coding and
+                turn.task.authority == null and
+                turn.task.parent_task_id == null and
+                turn.task.capability_import == null and
+                turn.task.capability_promotion == null and
+                turn.task.amendments.len == 0 and
+                !turn.task.revision_pending and
+                turn.task.review_job == null)
+            {
+                if (turn.fastVerifyReadOnly(arena, input.messages)) |_| {
+                    break :blk true;
+                } else |_| break :blk false;
+            }
+            break :blk false;
+        } else true;
+        if (fast_verified) {
+            debug_trace.eventf("agent", "contract_assessment_fast_readonly_browser", .{ .turn_id = input.turn_id }, "step={d}", .{input.step});
+            return .{ .disposition = .fulfilled, .feedback = "" };
+        }
+    }
     const policy = if (input.managed) |turn| if (turn.task.model_basis) |basis| basis.execution.review else @import("../../workspace/definition.zig").ReviewPolicy{} else @import("../../workspace/definition.zig").ReviewPolicy{};
     var validation_window: ?CompletionReviewWindow = null;
     if (input.managed) |turn| {
@@ -11404,6 +11433,7 @@ fn processQueuedPromptLoop(
             if (managed_task.stepMayMutateWorkspace(effective_tool_calls)) {
                 try turn.manager.record(turn.task, "action_intent", .{ .calls = intents });
                 turn.workspace_dirty = true;
+                turn.had_mutating_step = true;
             } else {
                 try turn.manager.recordDeferred(turn.task, "action_intent", .{ .calls = intents });
             }

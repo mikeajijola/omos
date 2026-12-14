@@ -813,7 +813,9 @@ describe("Control Plane & Litestream configuration", () => {
       'respond "Not Found" 404',
       "{$ADMIN_HOST} {",
       "@admin_token_login",
-      "header_up X-Forwarded-Host {host}",
+      "reverse_proxy telegram-bot:8090",
+      "forward_auth telegram-bot:8090",
+      "reverse_proxy gateway:3220",
       "/auth/*",
       "/api/*",
       "/vault/card/*",
@@ -825,6 +827,11 @@ describe("Control Plane & Litestream configuration", () => {
     ]) {
       assert.ok(caddyfile.includes(token), `Caddyfile missing ${token}`);
     }
+    assert.equal(
+      caddyfile.includes("header_up X-Forwarded-Host {host}"),
+      false,
+      "Caddyfile must not specify redundant header_up X-Forwarded-Host {host} (Caddy v2.8+ sets it automatically)",
+    );
 
     const vault = docs.find((d) => d.kind === "StatefulSet" && d.metadata.name === "vault-broker");
     assert.ok(vault);

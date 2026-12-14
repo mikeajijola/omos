@@ -995,6 +995,11 @@ export function createGatewayHandler({
         const action = surfaceActionMatch[3];
         const data = await readBody(req);
         if (action === "provision") {
+          const reconcileParam = url.searchParams.get("reconcile");
+          const reconcile =
+            data.reconcile !== undefined
+              ? Boolean(data.reconcile)
+              : reconcileParam === "true" || reconcileParam === "1";
           const surface = await surfaces.provisionSurface(actorId, type, {
             ...(data.idleTimeoutMinutes !== undefined
               ? { idleTimeoutMinutes: data.idleTimeoutMinutes }
@@ -1002,6 +1007,7 @@ export function createGatewayHandler({
             ...(data.storageClassName !== undefined
               ? { storageClassName: data.storageClassName }
               : {}),
+            ...(reconcile ? { reconcile: true } : {}),
             ...(data.now !== undefined ? { now: data.now } : {}),
           });
           return reply(201, { ok: true, surface });

@@ -7,6 +7,7 @@ const dispatch = @import("background_dispatch.zig");
 const control = @import("background_control.zig");
 const records = @import("../shared/record_json.zig");
 const execution = @import("contract_execution.zig");
+const idle_poll = @import("idle_poll.zig");
 
 pub const Executor = struct {
     context: *anyopaque,
@@ -67,13 +68,25 @@ pub const Worker = struct {
         return false;
     }
 
+    fn hasActiveSlot(self: *const Worker) bool {
+        for (self.slots) |slot| if (slot != null) return true;
+        return false;
+    }
+
     pub fn tick(self: *Worker, owner: []const u8) !void {
+        _ = try self.tickWithActivity(owner);
+    }
+
+    /// Scan canonical background records and return true while any slot is
+    /// occupied or any record remains non-terminal / has a pending retry timer.
+    pub fn tickWithActivity(self: *Worker, owner: []const u8) !bool {
         for (&self.slots) |*slot| if (slot.*) |active| {
             if (active.finished.load(.acquire)) {
                 active.destroy();
                 slot.* = null;
             }
         };
+        var active_work = self.hasActiveSlot();
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         var manager = self.manager;
@@ -82,6 +95,11 @@ pub const Worker = struct {
         while (true) : (offset += 32) {
             const page = try manager.backgroundRecords(offset);
             for (page) |entry| {
+                if (entry.state == .queued or entry.state == .starting or entry.state == .running or
+                    (entry.state == .waiting and entry.retry != null))
+                {
+                    active_work = true;
+                }
                 if (self.occupies(entry.task)) continue;
                 self.advance(manager, entry, owner) catch |err| {
                     // A single stale or unavailable contract must not stop the
@@ -95,11 +113,13 @@ pub const Worker = struct {
                     failed.updated_ms = io.milliTimestamp();
                     failed.retry = domain.retryFor(@errorName(err), current.recoveries, failed.updated_ms);
                     failed.wait_condition = null;
+                    if (failed.retry != null) active_work = true;
                     manager.saveBackgroundRecord(failed, dispatch.digest(manager, current) catch continue) catch {};
                 };
             }
             if (page.len < 32) break;
         }
+        return active_work or self.hasActiveSlot();
     }
 
     fn advance(self: *Worker, manager: workspace.Manager, entry: domain.Record, owner: []const u8) !void {
@@ -190,12 +210,35 @@ pub const Worker = struct {
         try manager.saveBackgroundRecord(next, try dispatch.digest(manager, entry));
     }
 
+    fn sleepUntilStopOrDelay(self: *const Worker, stop_path: []const u8, delay_ms: i64) !bool {
+        var remaining = delay_ms;
+        while (remaining > 0) {
+            if (self.stopping.load(.acquire)) return true;
+            if (std.Io.Dir.openFileAbsolute(io.getIo(), stop_path, .{ .follow_symlinks = false })) |file| {
+                file.close(io.getIo());
+                return true;
+            } else |err| if (err != error.FileNotFound) return err;
+            const slice = @min(remaining, @as(i64, 200));
+            io.sleep(@intCast(slice * std.time.ns_per_ms));
+            remaining -= slice;
+        }
+        return false;
+    }
+
     /// The caller holds the private instance host lock until all slots join.
     pub fn loop(self: *Worker) !void {
         var nonce: [32]u8 = undefined;
         io.getIo().random(&nonce);
         const owner = std.fmt.bytesToHex(nonce, .lower);
         const stop_path = try control.path(self.manager, "", "stop");
+        const watch_paths = try idle_poll.repositoryWatchPaths(
+            std.heap.c_allocator,
+            self.manager.repository,
+            self.manager.root,
+            &.{ "background", "background/controls", "background/activations", "tasks" },
+        );
+        defer idle_poll.freeWatchPaths(std.heap.c_allocator, watch_paths);
+        var backoff = idle_poll.Backoff.init(200, 5_000);
         while (!self.stopping.load(.acquire)) {
             if (std.Io.Dir.openFileAbsolute(io.getIo(), stop_path, .{ .follow_symlinks = false })) |file| {
                 file.close(io.getIo());
@@ -206,16 +249,26 @@ pub const Worker = struct {
                 defer arena.deinit();
                 _ = (try workspace.configured(arena.allocator())) orelse return error.WorkspaceBindingChanged;
             }
-            self.tick(&owner) catch |err| switch (err) {
+            const now = io.milliTimestamp();
+            const fp = idle_poll.statFingerprint(watch_paths);
+            if (!self.hasActiveSlot() and !backoff.shouldPoll(now, fp)) {
+                backoff.observeSkipped();
+                if (try self.sleepUntilStopOrDelay(stop_path, backoff.current_ms)) break;
+                continue;
+            }
+            if (self.tickWithActivity(&owner)) |active| {
+                const after_fp = idle_poll.statFingerprint(watch_paths);
+                backoff.observePoll(io.milliTimestamp(), after_fp, active);
+            } else |err| switch (err) {
                 // Foreground commits may outlast the bounded writer-lease wait.
                 // Keep ownership of the host and retry the queue scan on the
                 // normal cadence; claimed workers retain their own slots.
-                error.WorkspaceBusy => {},
+                error.WorkspaceBusy => backoff.observeError(),
                 else => return err,
-            };
+            }
             // Canonical scans are bounded by a host cadence, never tied to
             // animation frames or individual model tokens.
-            io.sleep(200 * std.time.ns_per_ms);
+            if (try self.sleepUntilStopOrDelay(stop_path, backoff.current_ms)) break;
         }
     }
 };

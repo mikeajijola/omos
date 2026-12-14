@@ -159,68 +159,174 @@ export function refreshProvisionedActorMcpConfigs({
 
 export const UI_HOST_LOG_MAX_BYTES = 25 * 1024 * 1024;
 export const UI_HOST_LOG_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const UI_HOST_REPLAY_MAX_BYTES = 50 * 1024 * 1024;
+export const UI_HOST_ACTIVE_GRACE_MS = 10 * 60 * 1000;
+export const UI_HOST_LOG_MAX_DEPTH = 2;
+
+function isProtectedFossilFile(name) {
+  const lower = String(name || "").toLowerCase();
+  return (
+    lower.endsWith(".fossil") ||
+    lower.endsWith(".fossil-wal") ||
+    lower.endsWith(".fossil-shm") ||
+    lower.endsWith(".fossil-journal") ||
+    lower.includes(".fossil.")
+  );
+}
+
+function isCommandReplayFile(name) {
+  return (
+    typeof name === "string" &&
+    name.startsWith("fx-command-replay-") &&
+    name.endsWith(".bin")
+  );
+}
 
 /**
- * Bounded startup retention pruning for stale or oversized `.fx/ui-host/*.ndjson`
- * files across the host home and all provisioned actor homes. Leaves small
- * recent files untouched and never follows symlinks.
+ * Bounded startup retention pruning for stale or oversized `.fx/ui-host/`
+ * (recursing up to depth 2 for `.fx/ui-host/<workspace-hash>/*.ndjson`) plus
+ * command-replay and session tool-results artifacts across the host home and
+ * all provisioned actor homes. Leaves recent active files (< 10m old) and all
+ * `.fossil` databases untouched, and never follows symlinks.
  */
 export function pruneUiHostLogs({
   baseHomeDir = null,
   maxBytes = UI_HOST_LOG_MAX_BYTES,
+  replayMaxBytes = UI_HOST_REPLAY_MAX_BYTES,
   maxAgeMs = UI_HOST_LOG_MAX_AGE_MS,
-  activeGraceMs = 0,
+  activeGraceMs = UI_HOST_ACTIVE_GRACE_MS,
+  maxDepth = UI_HOST_LOG_MAX_DEPTH,
   maxFilesPerDir = 5000,
   now = Date.now(),
 } = {}) {
   const resolvedBase = path.resolve(
     baseHomeDir || process.env.HOME || os.homedir(),
   );
-  const logDirs = [
-    path.join(resolvedBase, ".fx", "ui-host"),
-    ...listProvisionedActorHomes(resolvedBase).map((homeDir) =>
-      path.join(homeDir, ".fx", "ui-host"),
-    ),
-  ];
+  const homeDirs = [resolvedBase, ...listProvisionedActorHomes(resolvedBase)];
   let scanned = 0;
   let removed = 0;
   let reclaimedBytes = 0;
   const prunedFiles = [];
 
-  for (const dirPath of logDirs) {
-    if (!fs.existsSync(dirPath)) continue;
+  const maybePruneFile = (fullPath, name, fileMaxBytes) => {
+    if (isProtectedFossilFile(name)) return;
+    scanned += 1;
+    let stat;
+    try {
+      stat = fs.lstatSync(fullPath);
+      if (!stat.isFile() || stat.isSymbolicLink()) return;
+    } catch {
+      return;
+    }
+    const ageMs = Math.max(0, now - stat.mtimeMs);
+    if (activeGraceMs > 0 && ageMs < activeGraceMs) return;
+    const isTooOld = ageMs > maxAgeMs;
+    const isOversized = stat.size > fileMaxBytes;
+    if (!isTooOld && !isOversized) return;
+    try {
+      fs.unlinkSync(fullPath);
+      removed += 1;
+      reclaimedBytes += stat.size;
+      prunedFiles.push(fullPath);
+    } catch {}
+  };
+
+  const scanDirRecursive = (dirPath, depth, limitDepth, matchFileLimit) => {
+    if (!fs.existsSync(dirPath)) return;
+    let dirStat;
+    try {
+      dirStat = fs.lstatSync(dirPath);
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) return;
+    } catch {
+      return;
+    }
     let entries;
     try {
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
     } catch {
-      continue;
+      return;
     }
     let inspectedInDir = 0;
     for (const entry of entries) {
       if (inspectedInDir >= maxFilesPerDir) break;
-      if (!entry.isFile() || entry.isSymbolicLink()) continue;
-      if (!entry.name.endsWith(".ndjson")) continue;
-      inspectedInDir += 1;
-      scanned += 1;
+      if (entry.isSymbolicLink()) continue;
       const fullPath = path.join(dirPath, entry.name);
-      let stat;
-      try {
-        stat = fs.lstatSync(fullPath);
-        if (!stat.isFile() || stat.isSymbolicLink()) continue;
-      } catch {
+      if (entry.isDirectory()) {
+        if (depth < limitDepth) {
+          inspectedInDir += 1;
+          scanDirRecursive(fullPath, depth + 1, limitDepth, matchFileLimit);
+        }
         continue;
       }
-      const ageMs = Math.max(0, now - stat.mtimeMs);
-      const isTooOld = ageMs > maxAgeMs;
-      const isOversized =
-        stat.size > maxBytes && (activeGraceMs <= 0 || ageMs >= activeGraceMs);
-      if (!isTooOld && !isOversized) continue;
+      if (!entry.isFile()) continue;
+      if (isProtectedFossilFile(entry.name)) continue;
+      const fileMaxBytes = matchFileLimit(entry.name);
+      if (fileMaxBytes === null) continue;
+      inspectedInDir += 1;
+      maybePruneFile(fullPath, entry.name, fileMaxBytes);
+    }
+  };
+
+  for (const homeDir of homeDirs) {
+    const fxDir = path.join(homeDir, ".fx");
+    if (!fs.existsSync(fxDir)) continue;
+
+    // 1. `.fx/ui-host/` up to depth 2 (catches `.fx/ui-host/<workspace-hash>/*.ndjson`).
+    scanDirRecursive(
+      path.join(fxDir, "ui-host"),
+      0,
+      maxDepth,
+      (name) => {
+        if (name.endsWith(".ndjson")) return maxBytes;
+        if (isCommandReplayFile(name)) return replayMaxBytes;
+        return null;
+      },
+    );
+
+    // 2. Direct `fx-command-replay-*.bin` files under `.fx/`.
+    scanDirRecursive(fxDir, 0, 0, (name) =>
+      isCommandReplayFile(name) ? replayMaxBytes : null,
+    );
+
+    // 3. `.fx/command-replay/` up to depth 2.
+    scanDirRecursive(
+      path.join(fxDir, "command-replay"),
+      0,
+      maxDepth,
+      (name) =>
+        isCommandReplayFile(name) || name.endsWith(".bin")
+          ? replayMaxBytes
+          : null,
+    );
+
+    // 4. `.fx/sessions/<session-id>/` replay bins and `tool-results/` artifacts.
+    const sessionsDir = path.join(fxDir, "sessions");
+    if (fs.existsSync(sessionsDir)) {
+      let sessionEntries = [];
       try {
-        fs.unlinkSync(fullPath);
-        removed += 1;
-        reclaimedBytes += stat.size;
-        prunedFiles.push(fullPath);
-      } catch {}
+        const sStat = fs.lstatSync(sessionsDir);
+        if (sStat.isDirectory() && !sStat.isSymbolicLink()) {
+          sessionEntries = fs.readdirSync(sessionsDir, { withFileTypes: true });
+        }
+      } catch {
+        sessionEntries = [];
+      }
+      let inspectedSessions = 0;
+      for (const sessionEntry of sessionEntries) {
+        if (inspectedSessions >= maxFilesPerDir) break;
+        if (sessionEntry.isSymbolicLink() || !sessionEntry.isDirectory()) continue;
+        inspectedSessions += 1;
+        const sessionPath = path.join(sessionsDir, sessionEntry.name);
+        scanDirRecursive(sessionPath, 0, 0, (name) =>
+          isCommandReplayFile(name) ? replayMaxBytes : null,
+        );
+        scanDirRecursive(
+          path.join(sessionPath, "tool-results"),
+          0,
+          1,
+          (name) => (isProtectedFossilFile(name) ? null : replayMaxBytes),
+        );
+      }
     }
   }
 

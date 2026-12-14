@@ -184,9 +184,7 @@ locals {
       }
 
       handle /auth/* {
-        reverse_proxy telegram-bot:8090 {
-          header_up X-Forwarded-Host {host}
-        }
+        reverse_proxy telegram-bot:8090
       }
 
       @neo_token_login {
@@ -194,9 +192,7 @@ locals {
         query t=*
       }
       handle @neo_token_login {
-        reverse_proxy telegram-bot:8090 {
-          header_up X-Forwarded-Host {host}
-        }
+        reverse_proxy telegram-bot:8090
       }
 
       @web_token_login {
@@ -204,9 +200,7 @@ locals {
         query t=*
       }
       handle @web_token_login {
-        reverse_proxy telegram-bot:8090 {
-          header_up X-Forwarded-Host {host}
-        }
+        reverse_proxy telegram-bot:8090
       }
 
       handle /api/* {
@@ -234,7 +228,6 @@ locals {
         handle {
           forward_auth telegram-bot:8090 {
             uri /auth-check
-            header_up X-Forwarded-Host {host}
             copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
           }
           reverse_proxy gateway:3220 {
@@ -264,7 +257,6 @@ locals {
       handle {
         forward_auth telegram-bot:8090 {
           uri /auth-check
-          header_up X-Forwarded-Host {host}
           copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
         }
         reverse_proxy gateway:3220 {
@@ -286,9 +278,7 @@ locals {
     ${local.admin_cidr_block}
 
       handle /auth/* {
-        reverse_proxy telegram-bot:8090 {
-          header_up X-Forwarded-Host {host}
-        }
+        reverse_proxy telegram-bot:8090
       }
 
       @admin_token_login {
@@ -296,9 +286,7 @@ locals {
         query t=*
       }
       handle @admin_token_login {
-        reverse_proxy telegram-bot:8090 {
-          header_up X-Forwarded-Host {host}
-        }
+        reverse_proxy telegram-bot:8090
       }
 
       handle /api/* {
@@ -308,7 +296,6 @@ locals {
         }
         handle @admin_public_branding {
           reverse_proxy gateway:3220 {
-            header_up X-Forwarded-Host {host}
             transport http {
               keepalive 60s
             }
@@ -319,7 +306,6 @@ locals {
         }
         handle @api_bearer {
           reverse_proxy gateway:3220 {
-            header_up X-Forwarded-Host {host}
             transport http {
               keepalive 60s
             }
@@ -328,10 +314,8 @@ locals {
         handle {
           forward_auth telegram-bot:8090 {
             uri /auth-check
-            header_up X-Forwarded-Host {host}
           }
           reverse_proxy gateway:3220 {
-            header_up X-Forwarded-Host {host}
             transport http {
               keepalive 60s
             }
@@ -342,10 +326,8 @@ locals {
       handle {
         forward_auth telegram-bot:8090 {
           uri /auth-check
-          header_up X-Forwarded-Host {host}
         }
         reverse_proxy gateway:3220 {
-          header_up X-Forwarded-Host {host}
           transport http {
             keepalive 60s
           }

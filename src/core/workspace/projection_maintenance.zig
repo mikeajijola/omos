@@ -3,6 +3,7 @@
 const std = @import("std");
 const io = @import("../shared/io.zig");
 const workspace = @import("fossil_workspace.zig");
+const idle_poll = @import("idle_poll.zig");
 
 pub const Worker = struct {
     manager: workspace.Manager,
@@ -13,20 +14,37 @@ pub const Worker = struct {
         defer std.heap.c_allocator.free(path);
         const pin = (@import("../shared/resource_pin.zig").tryExclusive(path) catch return) orelse return;
         defer pin.close();
+        const watch_paths = idle_poll.repositoryWatchPaths(
+            std.heap.c_allocator,
+            self.manager.repository,
+            self.manager.root,
+            &.{ "tasks", "projections" },
+        ) catch return;
+        defer idle_poll.freeWatchPaths(std.heap.c_allocator, watch_paths);
+
+        var backoff = idle_poll.Backoff.init(500, 10_000);
         while (!self.stopping.load(.acquire)) {
+            const now = io.milliTimestamp();
+            const fp = idle_poll.statFingerprint(watch_paths);
+            if (!backoff.shouldPoll(now, fp)) {
+                backoff.observeSkipped();
+                backoff.sleepCancellable(&self.stopping);
+                continue;
+            }
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             var manager = self.manager;
             manager.alloc = arena.allocator();
             manager.operation_control = .{ .cancel = &self.stopping, .deadline = .fromNow(io.getIo(), .{ .clock = .awake, .raw = .fromSeconds(15) }) };
-            _ = @import("filesystem_projection.zig").collect(manager, .trim) catch |err| {
+            if (@import("filesystem_projection.zig").collect(manager, .trim)) |report| {
+                const after_fp = idle_poll.statFingerprint(watch_paths);
+                backoff.observePoll(io.milliTimestamp(), after_fp, report.removed > 0);
+            } else |err| {
                 if (err != error.Cancelled and err != error.Timeout) @import("../shared/debug_trace.zig").logf("workspace", "projection maintenance retained views: {s}", .{@errorName(err)});
-            };
-            // Short waits let shutdown cancel collection and join promptly.
-            for (0..30) |_| {
-                if (self.stopping.load(.acquire)) return;
-                io.getIo().sleep(.fromSeconds(1), .awake) catch {};
+                backoff.observeError();
             }
+            if (self.stopping.load(.acquire)) return;
+            backoff.sleepCancellable(&self.stopping);
         }
     }
 };

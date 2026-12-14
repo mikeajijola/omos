@@ -117,6 +117,64 @@ function writeFileAtomicSync(filePath, text, mode = 0o600) {
   fs.renameSync(tmpPath, filePath);
 }
 
+function canonicalizeJsonValue(value) {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJsonValue);
+  }
+  if (value && typeof value === "object") {
+    const sorted = {};
+    for (const key of Object.keys(value).sort()) {
+      const entry = value[key];
+      if (entry !== undefined) {
+        sorted[key] = canonicalizeJsonValue(entry);
+      }
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function canonicalJsonStringify(value) {
+  return JSON.stringify(canonicalizeJsonValue(value));
+}
+
+export function shouldProposePersonalDefinition(
+  personalDefRaw,
+  nextPersonalDef,
+  companyDefRaw = null,
+) {
+  if (typeof personalDefRaw === "string") {
+    if (
+      typeof companyDefRaw === "string" &&
+      (personalDefRaw === companyDefRaw ||
+        personalDefRaw.trim() === companyDefRaw.trim())
+    ) {
+      return false;
+    }
+    const serializedNext = JSON.stringify(nextPersonalDef);
+    if (
+      personalDefRaw === serializedNext ||
+      personalDefRaw.trim() === serializedNext.trim()
+    ) {
+      return false;
+    }
+    try {
+      const parsedOriginal = JSON.parse(personalDefRaw);
+      const originalCanonical = canonicalJsonStringify(parsedOriginal);
+      if (originalCanonical === canonicalJsonStringify(nextPersonalDef)) {
+        return false;
+      }
+      if (typeof companyDefRaw === "string") {
+        const parsedCompany = JSON.parse(companyDefRaw);
+        if (originalCanonical === canonicalJsonStringify(parsedCompany)) {
+          return false;
+        }
+      }
+    } catch {}
+  }
+  return true;
+}
+
 function isAllowedSyncPath(relPath) {
   if (typeof relPath !== "string" || !relPath.trim()) return false;
   const clean = relPath.replace(/\\/g, "/");
@@ -1768,6 +1826,7 @@ export class CompanyControlPlane {
 
     return {
       trunkRev,
+      companyDefRaw,
       promotedCapIds,
       companyCaps,
       companyReals,
@@ -1833,130 +1892,154 @@ export class CompanyControlPlane {
           "trunk",
           personalRepo,
         );
-        const personalDef = JSON.parse(personalDefRaw);
-        const pSpec = (personalDef.spec = personalDef.spec || {});
-        pSpec.capabilities = Array.isArray(pSpec.capabilities)
-          ? pSpec.capabilities
-          : [];
-        pSpec.realisations = Array.isArray(pSpec.realisations)
-          ? pSpec.realisations
-          : [];
-        pSpec.resources =
-          pSpec.resources && typeof pSpec.resources === "object"
-            ? pSpec.resources
-            : {};
-        pSpec.resources.skills = Array.isArray(pSpec.resources.skills)
-          ? pSpec.resources.skills
-          : [];
+        const alreadyMatchesCompanyRaw =
+          typeof bundle.companyDefRaw === "string" &&
+          (personalDefRaw === bundle.companyDefRaw ||
+            personalDefRaw.trim() === bundle.companyDefRaw.trim());
 
-        const existingCapsById = new Map(
-          pSpec.capabilities
-            .filter((c) => c?.id)
-            .map((c) => [c.id, c]),
-        );
-        const existingCapIds = new Set(existingCapsById.keys());
-        const existingRealIds = new Set(pSpec.realisations.map((r) => r?.id));
-        const existingSkillResIds = new Set(
-          pSpec.resources.skills.map((r) => r?.id),
-        );
+        if (!alreadyMatchesCompanyRaw) {
+          const personalDef = JSON.parse(personalDefRaw);
+          const pSpec = (personalDef.spec = personalDef.spec || {});
+          pSpec.capabilities = Array.isArray(pSpec.capabilities)
+            ? pSpec.capabilities
+            : [];
+          pSpec.realisations = Array.isArray(pSpec.realisations)
+            ? pSpec.realisations
+            : [];
+          pSpec.resources =
+            pSpec.resources && typeof pSpec.resources === "object"
+              ? pSpec.resources
+              : {};
+          pSpec.resources.skills = Array.isArray(pSpec.resources.skills)
+            ? pSpec.resources.skills
+            : [];
 
-        let changed = false;
-        const addedCapIds = new Set();
-        for (const cap of bundle.companyCaps) {
-          if (!cap?.id) continue;
-          if (bundle.promotedCapIds.size > 0 && !bundle.promotedCapIds.has(cap.id))
-            continue;
-          if (!existingCapIds.has(cap.id)) {
-            pSpec.capabilities.push(cap);
-            existingCapIds.add(cap.id);
-            existingCapsById.set(cap.id, cap);
-            addedCapIds.add(cap.id);
-            changed = true;
-            continue;
+          const existingCapsById = new Map(
+            pSpec.capabilities
+              .filter((c) => c?.id)
+              .map((c) => [c.id, c]),
+          );
+          const existingCapIds = new Set(existingCapsById.keys());
+          const existingRealIds = new Set(pSpec.realisations.map((r) => r?.id));
+          const existingSkillResIds = new Set(
+            pSpec.resources.skills.map((r) => r?.id),
+          );
+
+          let changed = false;
+          const addedCapIds = new Set();
+          for (const cap of bundle.companyCaps) {
+            if (!cap?.id) continue;
+            if (bundle.promotedCapIds.size > 0 && !bundle.promotedCapIds.has(cap.id))
+              continue;
+            if (!existingCapIds.has(cap.id)) {
+              pSpec.capabilities.push(cap);
+              existingCapIds.add(cap.id);
+              existingCapsById.set(cap.id, cap);
+              addedCapIds.add(cap.id);
+              changed = true;
+              continue;
+            }
+            // Merge upgraded rubric metadata onto an already-synced company capability.
+            const existingCap = existingCapsById.get(cap.id);
+            if (existingCap) {
+              for (const field of [
+                "outcome",
+                "autonomy_tier",
+                "rubric_path",
+                "rubric_summary",
+              ]) {
+                if (cap[field] === undefined) continue;
+                if (cap[field] === null && existingCap[field] === undefined) continue;
+                if (
+                  canonicalJsonStringify(existingCap[field]) !==
+                  canonicalJsonStringify(cap[field])
+                ) {
+                  existingCap[field] = cap[field];
+                  changed = true;
+                }
+              }
+            }
           }
-          // Merge upgraded rubric metadata onto an already-synced company capability.
-          const existingCap = existingCapsById.get(cap.id);
-          if (existingCap) {
-            for (const field of [
-              "outcome",
-              "autonomy_tier",
-              "rubric_path",
-              "rubric_summary",
-            ]) {
-              if (
-                cap[field] !== undefined &&
-                JSON.stringify(existingCap[field]) !== JSON.stringify(cap[field])
-              ) {
-                existingCap[field] = cap[field];
+
+          if (addedCapIds.size > 0) {
+            const neededResourceIds = new Set();
+            for (const real of bundle.companyReals) {
+              if (!real?.id || !addedCapIds.has(real.capability)) continue;
+              if (!existingRealIds.has(real.id)) {
+                pSpec.realisations.push(real);
+                existingRealIds.add(real.id);
+                changed = true;
+              }
+              for (const part of real.participants || []) {
+                if (part?.resource) neededResourceIds.add(part.resource);
+              }
+            }
+            for (const res of bundle.companySkillResources) {
+              if (!res?.id || !neededResourceIds.has(res.id)) continue;
+              if (!existingSkillResIds.has(res.id)) {
+                pSpec.resources.skills.push(res);
+                existingSkillResIds.add(res.id);
                 changed = true;
               }
             }
-          }
-        }
-
-        if (addedCapIds.size > 0) {
-          const neededResourceIds = new Set();
-          for (const real of bundle.companyReals) {
-            if (!real?.id || !addedCapIds.has(real.capability)) continue;
-            if (!existingRealIds.has(real.id)) {
-              pSpec.realisations.push(real);
-              existingRealIds.add(real.id);
-              changed = true;
-            }
-            for (const part of real.participants || []) {
-              if (part?.resource) neededResourceIds.add(part.resource);
-            }
-          }
-          for (const res of bundle.companySkillResources) {
-            if (!res?.id || !neededResourceIds.has(res.id)) continue;
-            if (!existingSkillResIds.has(res.id)) {
-              pSpec.resources.skills.push(res);
-              existingSkillResIds.add(res.id);
-              changed = true;
-            }
-          }
-          if (bundle.companyHierarchy.length > 0) {
-            pSpec.semantic =
-              pSpec.semantic && typeof pSpec.semantic === "object"
-                ? pSpec.semantic
-                : {};
-            pSpec.semantic.capabilityHierarchy = Array.isArray(
-              pSpec.semantic.capabilityHierarchy,
-            )
-              ? pSpec.semantic.capabilityHierarchy
-              : [];
-            const existingHier = new Set(
-              pSpec.semantic.capabilityHierarchy.map((h) => h?.capability),
-            );
-            for (const entry of bundle.companyHierarchy) {
-              if (
-                entry?.capability &&
-                addedCapIds.has(entry.capability) &&
-                !existingHier.has(entry.capability)
-              ) {
-                pSpec.semantic.capabilityHierarchy.push(entry);
-                existingHier.add(entry.capability);
+            if (bundle.companyHierarchy.length > 0) {
+              pSpec.semantic =
+                pSpec.semantic && typeof pSpec.semantic === "object"
+                  ? pSpec.semantic
+                  : {};
+              pSpec.semantic.capabilityHierarchy = Array.isArray(
+                pSpec.semantic.capabilityHierarchy,
+              )
+                ? pSpec.semantic.capabilityHierarchy
+                : [];
+              const existingHier = new Set(
+                pSpec.semantic.capabilityHierarchy.map((h) => h?.capability),
+              );
+              for (const entry of bundle.companyHierarchy) {
+                if (
+                  entry?.capability &&
+                  addedCapIds.has(entry.capability) &&
+                  !existingHier.has(entry.capability)
+                ) {
+                  pSpec.semantic.capabilityHierarchy.push(entry);
+                  existingHier.add(entry.capability);
+                }
               }
             }
           }
-        }
 
-        if (changed) {
-          const defPath = path.join(
-            this.companyFxDir,
-            `sync-personal-def-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.json`,
-          );
-          writeFileAtomicSync(defPath, JSON.stringify(personalDef), 0o600);
-          try {
-            await this._runOmosJson(
-              ["fossil", "definition", "propose", defPath, "--json"],
-              { env: this._envForHome(targetHomeDir) },
+          if (
+            changed &&
+            shouldProposePersonalDefinition(
+              personalDefRaw,
+              personalDef,
+              bundle.companyDefRaw,
+            )
+          ) {
+            const defPath = path.join(
+              this.companyFxDir,
+              `sync-personal-def-${process.pid}-${Date.now()}-${randomBytes(4).toString("hex")}.json`,
             );
-            proposedDef = true;
-          } finally {
+            writeFileAtomicSync(defPath, JSON.stringify(personalDef), 0o600);
             try {
-              fs.unlinkSync(defPath);
-            } catch {}
+              await this._runOmosJson(
+                ["fossil", "definition", "propose", defPath, "--json"],
+                { env: this._envForHome(targetHomeDir) },
+              );
+              proposedDef = true;
+            } catch (proposeErr) {
+              const msg = `${proposeErr?.message || ""} ${proposeErr?.stderr || ""}`;
+              const isNoopMetadataSync =
+                addedCapIds.size === 0 &&
+                /FossilCommandFailed|nothing has changed|no changes/i.test(msg);
+              if (!isNoopMetadataSync) {
+                throw proposeErr;
+              }
+            } finally {
+              try {
+                fs.unlinkSync(defPath);
+              } catch {}
+            }
           }
         }
       } catch (err) {

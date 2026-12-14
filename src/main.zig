@@ -4972,6 +4972,10 @@ test {
     _ = @import("core/workspace/company_views.zig");
     _ = @import("core/workspace/company_service.zig");
     _ = @import("core/workspace/fossil_workspace.zig");
+    _ = @import("core/workspace/idle_poll.zig");
+    _ = @import("core/workspace/projection_maintenance.zig");
+    _ = @import("core/workspace/review_worker.zig");
+    _ = @import("core/workspace/background_worker.zig");
     _ = @import("core/workspace/schedule_worker.zig");
     _ = @import("core/workspace/profile_photo.zig");
     _ = @import("core/workspace/declaration_schema.zig");
