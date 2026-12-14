@@ -21,6 +21,7 @@ const internal_prompt_wrapper_tags = [_][]const u8{
     "branch_handoff",
     "omos_realisation_assignment",
     "vault_login_hint",
+    "browser_help_hint",
     "company_promotion_hint",
     "personal_uploads",
     "uploaded_files",

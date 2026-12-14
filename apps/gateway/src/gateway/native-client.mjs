@@ -8,6 +8,7 @@ import path from "node:path";
 import { tailUtf8 } from "./strings.mjs";
 import { normalizeTrustTier } from "./thread-repo.mjs";
 import {
+  buildActorVaultProxyUrl,
   ensureActorNativeHome,
   isScopedActorId,
   resolveActorHomePaths,
@@ -353,17 +354,25 @@ export class NativePool extends EventEmitter {
     this._buildRunnerEnv = ({
       lane = "branch",
       trustTier = "private",
+      actorId = null,
       actorHome = null,
       envOverrides = null,
     } = {}) => {
+      const tier = normalizeTrustTier(trustTier, "private");
+      const cleanActorId = this._normalizeActorKey(actorId);
       const workspaceDir = actorHome
         ? path.join(actorHome, ".fx", "workspace")
         : null;
+      const actorVaultProxyUrl =
+        tier === "private" && cleanActorId
+          ? buildActorVaultProxyUrl(cleanActorId, this.env)
+          : null;
       const merged = {
         ...this.env,
         ...(actorHome ? { HOME: actorHome } : {}),
         ...(workspaceDir ? { OMOS_WORKSPACE_DIR: workspaceDir } : {}),
-        ...(trustTier ? { OMOS_TRUST_TIER: trustTier } : {}),
+        ...(tier ? { OMOS_TRUST_TIER: tier } : {}),
+        ...(actorVaultProxyUrl ? { VAULT_BROKER_URL: actorVaultProxyUrl } : {}),
         ...(lane === "primary"
           ? {
               OMOS_CONTRACT_REVIEW: trunkContractReview,
@@ -374,6 +383,9 @@ export class NativePool extends EventEmitter {
           ? envOverrides
           : {}),
       };
+      if (tier !== "private") {
+        delete merged.VAULT_BROKER_URL;
+      }
       return buildNativeEnv(merged);
     };
 
@@ -382,12 +394,14 @@ export class NativePool extends EventEmitter {
       (({
         lane = "branch",
         trustTier = "private",
+        actorId = null,
         actorHome = null,
         envOverrides = null,
       } = {}) => {
         const sanitizedEnv = this._buildRunnerEnv({
           lane,
           trustTier,
+          actorId,
           actorHome,
           envOverrides,
         });
@@ -496,6 +510,7 @@ export class NativePool extends EventEmitter {
     const runnerEnv = this._buildRunnerEnv({
       lane: "branch",
       trustTier: tier,
+      actorId: cleanActorId,
       actorHome,
       envOverrides,
     });

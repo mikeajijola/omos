@@ -959,8 +959,8 @@ export function createVaultBroker({
       if (pathname.startsWith("/v1/")) {
         requireBearerAuth(req);
 
-        // GET /v1/handles?site=...&namespace=...
-        if (method === "GET" && pathname === "/v1/handles") {
+        // GET /v1/handles?site=...&namespace=... (and read-only metadata alias GET /v1/credentials)
+        if (method === "GET" && (pathname === "/v1/handles" || pathname === "/v1/credentials")) {
           const siteParam = url.searchParams.get("site");
           const nsParam = url.searchParams.get("namespace");
           const allParam = url.searchParams.get("all") === "1";

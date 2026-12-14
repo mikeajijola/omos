@@ -827,6 +827,16 @@ export function createGatewayHandler({
                   namespace: surfaces?.namespace,
                 })
               : null;
+          const resolvedSourceChannel =
+            typeof data.sourceChannel === "string" && data.sourceChannel.trim()
+              ? data.sourceChannel.trim().toLowerCase()
+              : typeof data.channel === "string" && data.channel.trim()
+                ? data.channel.trim().toLowerCase()
+                : typeof owner === "string" && owner.startsWith("tg:")
+                  ? "telegram"
+                  : typeof owner === "string" && owner.startsWith("wa:")
+                    ? "whatsapp"
+                    : null;
           const turn = await sessions.prompt({
             text: data.text,
             conversationId: explicitSession,
@@ -839,6 +849,9 @@ export function createGatewayHandler({
             owner,
             ...(resolvedAgentActorId ? { actorId: resolvedAgentActorId } : {}),
             ...(actorBrowserMcpUrl ? { actorBrowserMcpUrl } : {}),
+            ...(resolvedSourceChannel
+              ? { sourceChannel: resolvedSourceChannel }
+              : {}),
             sender: data.sender || null,
             chatType: data.chatType || null,
             topicThreadId: data.topicThreadId,

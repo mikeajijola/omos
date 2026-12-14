@@ -8,7 +8,10 @@ import {
   stripInternalPromptWrappers,
   tailUtf8,
 } from "./strings.mjs";
-import { resolveActorHomePaths } from "./actor-workspace.mjs";
+import {
+  buildActorVaultProxyUrl,
+  resolveActorHomePaths,
+} from "./actor-workspace.mjs";
 import {
   ThreadRepoStore,
   defaultTrustTierForChatType,
@@ -17,6 +20,10 @@ import {
   normalizeTrustTier,
 } from "./thread-repo.mjs";
 import { routeInboundTurn } from "./branch-router.mjs";
+import {
+  classifyInteractiveCardIntent,
+  deterministicCardFallback,
+} from "./card-router.mjs";
 import { resolveActorBrowserMcpUrl } from "./surface-lifecycle.mjs";
 
 export { stripInternalPromptWrappers };
@@ -242,23 +249,56 @@ export function selectResultMarkdownText({
   return rawOut || streamed || "";
 }
 
-const LOGIN_PROMPT_RE =
-  /\b(?:log\s*in|login|sign\s*in|signin|password|2fa|two-factor|otp|authenticate)\b/i;
-
 export const PROMOTION_PROMPT_RE =
   /\b(?:distill_capability|promote_capability|distill(?:ed|ing|ation)?\b.*\bcapabilit(?:y|ies)|promot(?:e|ed|ing|ion)\b.*\b(?:capabilit(?:y|ies)|contracts?|truth|company)|ascend(?:ed|ing)?\b.*\b(?:capabilit(?:y|ies)|contracts?|truth|company)|(?:publish(?:ed|ing)?|submit(?:ted|ting)?)\b.*\b(?:company\s+capabilit(?:y|ies)|company\s+contracts?|company\s+truth))\b/i;
 
-function buildVaultLoginHint(rawUserText, trustTier, env) {
-  if (normalizeTrustTier(trustTier, "private") !== "private") return "";
-  const vaultUrl = String(env?.VAULT_BROKER_URL || "").trim();
-  if (!vaultUrl) return "";
-  if (!LOGIN_PROMPT_RE.test(String(rawUserText || ""))) return "";
+export function renderVaultLoginHint({ sourceChannel = null } = {}) {
+  const cleanChannel =
+    typeof sourceChannel === "string" ? sourceChannel.trim().toLowerCase() : "";
+  const channelNote =
+    cleanChannel === "web"
+      ? "Share the returned `cardUrl` directly in chat as a clickable link (and if paired, Telegram also receives the card) and pause cleanly until the user submits credentials."
+      : "Share the returned `cardUrl` directly in chat as a clickable link so the user can seal credentials safely, then pause cleanly until they submit.";
   return [
     "<vault_login_hint>",
-    "For logins, passwords, or 2FA/OTP, use $VAULT_BROKER_URL (POST /v1/login-requests or POST /v1/cards) to pop an interactive login card in Telegram for the owner.",
-    "Never ask the owner to paste passwords or secrets directly into chat.",
+    "For logins, passwords, or 2FA/OTP, NEVER ask the user to paste passwords or secrets directly into chat.",
+    "Immediately trigger a secure single-use Vault Credential Card via shell:",
+    `curl -sS -X POST "$VAULT_BROKER_URL/v1/login-requests" -H "Content-Type: application/json" -d '{"site":"<domain>","reason":"<why>"}'`,
+    '(Include `"page":<pageId>` if BrowserOS neo already has the login page open so credentials autofill directly.)',
+    channelNote,
     "</vault_login_hint>",
   ].join("\n");
+}
+
+export function renderBrowserHelpHint() {
+  return [
+    "<browser_help_hint>",
+    "If a CAPTCHA or visual human verification blocks BrowserOS neo, clearly explain what verification is needed so the user can complete it in their browser, then pause cleanly until they confirm.",
+    "</browser_help_hint>",
+  ].join("\n");
+}
+
+export function buildVaultLoginHint(
+  rawUserText,
+  trustTier,
+  env,
+  { hasBrowserSurface = false, sourceChannel = null, card = null } = {},
+) {
+  if (normalizeTrustTier(trustTier, "private") !== "private") return "";
+  const resolvedCard =
+    typeof card === "string" && card
+      ? card
+      : deterministicCardFallback({
+          text: String(rawUserText || ""),
+          hasBrowserSurface,
+        }).card;
+  if (resolvedCard === "browser_help") {
+    return renderBrowserHelpHint();
+  }
+  if (resolvedCard !== "vault_login") return "";
+  const vaultUrl = String(env?.VAULT_BROKER_URL || "").trim();
+  if (!vaultUrl) return "";
+  return renderVaultLoginHint({ sourceChannel });
 }
 
 function formatPromptWithSpeaker(rawUserText, sender, chatType) {
@@ -792,6 +832,37 @@ export class SessionService extends EventEmitter {
     } catch {
       // Spend metering never interrupts turn completion delivery.
     }
+  }
+
+  _resolveActorEnvOverrides(actorId, trustTier) {
+    if (normalizeTrustTier(trustTier, "private") !== "private") return null;
+    const cleanActorId = normalizeActorId(actorId);
+    if (!cleanActorId) return null;
+    const actorVaultUrl = buildActorVaultProxyUrl(cleanActorId, this.env);
+    if (!actorVaultUrl) return null;
+    return { VAULT_BROKER_URL: actorVaultUrl };
+  }
+
+  async _buildInteractiveCardHint(
+    rawUserText,
+    trustTier,
+    { hasBrowserSurface = false, sourceChannel = null } = {},
+  ) {
+    const tier = normalizeTrustTier(trustTier, "private");
+    if (tier !== "private") return "";
+    const verdict = await classifyInteractiveCardIntent({
+      text: rawUserText,
+      trustTier: tier,
+      hasBrowserSurface,
+      sourceChannel,
+      env: this.env,
+      fetchImpl: this.fetchImpl,
+    });
+    return buildVaultLoginHint(rawUserText, tier, this.env, {
+      hasBrowserSurface,
+      sourceChannel,
+      card: verdict.card,
+    });
   }
 
   async _buildPersonalUploadsHint(actorId, trustTier) {
@@ -1755,6 +1826,7 @@ export class SessionService extends EventEmitter {
           ...(turn.actorBrowserMcpUrl
             ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }
             : {}),
+          ...(turn.envOverrides ? { envOverrides: turn.envOverrides } : {}),
         });
       } catch (err) {
         this.turnAliases.delete(retryId);
@@ -1805,6 +1877,7 @@ export class SessionService extends EventEmitter {
           ...(turn?.actorBrowserMcpUrl
             ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }
             : {}),
+          ...(turn?.envOverrides ? { envOverrides: turn.envOverrides } : {}),
         });
       } catch (err) {
         lastError = err;
@@ -1885,6 +1958,7 @@ export class SessionService extends EventEmitter {
             ...(turn.actorBrowserMcpUrl
               ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }
               : {}),
+            ...(turn.envOverrides ? { envOverrides: turn.envOverrides } : {}),
           });
         } catch (err) {
           this.turnAliases.delete(retryId);
@@ -2330,6 +2404,7 @@ export class SessionService extends EventEmitter {
     forceStatusPreamble,
     uploadsHint = "",
     promotionHint = "",
+    interactiveCardHint = undefined,
   ) {
     const speakerBody = formatPromptWithSpeaker(
       rawUserText,
@@ -2337,7 +2412,13 @@ export class SessionService extends EventEmitter {
       turnMeta.chatType || "private",
     );
     const tier = turnMeta.trustTier || null;
-    const vaultHint = buildVaultLoginHint(rawUserText, tier, this.env);
+    const vaultHint =
+      interactiveCardHint !== undefined
+        ? interactiveCardHint
+        : buildVaultLoginHint(rawUserText, tier, this.env, {
+            hasBrowserSurface: Boolean(turnMeta.hasBrowserSurface),
+            sourceChannel: turnMeta.sourceChannel || null,
+          });
     const groupSpeakerContext = buildGroupSpeakerContextWrapper(
       turnMeta.groupSpeaker || null,
       turnMeta.groupScope || null,
@@ -2465,6 +2546,7 @@ export class SessionService extends EventEmitter {
     owner = null,
     actorId = null,
     actorBrowserMcpUrl = null,
+    sourceChannel = null,
     sender = null,
     chatType = null,
     topicThreadId = undefined,
@@ -2572,6 +2654,10 @@ export class SessionService extends EventEmitter {
       const effectiveActorId = isIsolatedGroupLane ? null : cleanActorId;
       const effectiveBrowserMcpUrl =
         effectiveTrustTier === "private" ? resolvedBrowserMcpUrl : null;
+      const actorEnvOverrides = this._resolveActorEnvOverrides(
+        effectiveActorId,
+        effectiveTrustTier,
+      );
       const lane =
         effectiveActorId || effectiveTrustTier !== "private"
           ? "branch"
@@ -2622,6 +2708,11 @@ export class SessionService extends EventEmitter {
         actorId: effectiveActorId,
         billingActorId,
         actorBrowserMcpUrl: effectiveBrowserMcpUrl,
+        sourceChannel:
+          typeof sourceChannel === "string" && sourceChannel.trim()
+            ? sourceChannel.trim().toLowerCase()
+            : null,
+        envOverrides: actorEnvOverrides,
         tools: [],
         cancelled: false,
         queued: false,
@@ -2643,8 +2734,11 @@ export class SessionService extends EventEmitter {
           cleanGroupScope,
           effectiveTrustTier,
         );
-        const vaultHint = buildVaultLoginHint(text, effectiveTrustTier, this.env);
-        const [uploadsHint, promotionHint] = await Promise.all([
+        const [vaultHint, uploadsHint, promotionHint] = await Promise.all([
+          this._buildInteractiveCardHint(text, effectiveTrustTier, {
+            hasBrowserSurface: Boolean(effectiveBrowserMcpUrl),
+            sourceChannel: turn.sourceChannel,
+          }),
           this._buildPersonalUploadsHint(effectiveActorId, effectiveTrustTier),
           this._buildCompanyPromotionHint(text, effectiveActorId, effectiveTrustTier),
         ]);
@@ -2820,6 +2914,10 @@ export class SessionService extends EventEmitter {
     const effectiveActorId = isIsolatedGroupLane ? null : cleanActorId;
     const effectiveBrowserMcpUrl =
       effectiveTrustTier === "private" ? resolvedBrowserMcpUrl : null;
+    const actorEnvOverrides = this._resolveActorEnvOverrides(
+      effectiveActorId,
+      effectiveTrustTier,
+    );
     const lane =
       effectiveActorId ||
       begun.branch !== "main" ||
@@ -2882,6 +2980,11 @@ export class SessionService extends EventEmitter {
       actorId: effectiveActorId,
       billingActorId,
       actorBrowserMcpUrl: effectiveBrowserMcpUrl,
+      sourceChannel:
+        typeof sourceChannel === "string" && sourceChannel.trim()
+          ? sourceChannel.trim().toLowerCase()
+          : null,
+      envOverrides: actorEnvOverrides,
       tools: [],
       cancelled: false,
       queued: false,
@@ -2948,10 +3051,15 @@ export class SessionService extends EventEmitter {
           turn.session = latestSession;
         }
       }
-      const [repoUploadsHint, repoPromotionHint] = await Promise.all([
-        this._buildPersonalUploadsHint(effectiveActorId, effectiveTrustTier),
-        this._buildCompanyPromotionHint(text, effectiveActorId, effectiveTrustTier),
-      ]);
+      const [repoInteractiveCardHint, repoUploadsHint, repoPromotionHint] =
+        await Promise.all([
+          this._buildInteractiveCardHint(text, effectiveTrustTier, {
+            hasBrowserSurface: Boolean(effectiveBrowserMcpUrl),
+            sourceChannel: turn.sourceChannel,
+          }),
+          this._buildPersonalUploadsHint(effectiveActorId, effectiveTrustTier),
+          this._buildCompanyPromotionHint(text, effectiveActorId, effectiveTrustTier),
+        ]);
       const buildDispatchParams = () => {
         const effectivePrompt = this._buildRepoPromptPayload(
           repoStore,
@@ -2962,12 +3070,15 @@ export class SessionService extends EventEmitter {
             trustTier: effectiveTrustTier,
             groupSpeaker: normGroupSpeaker,
             groupScope: cleanGroupScope,
+            hasBrowserSurface: Boolean(effectiveBrowserMcpUrl),
+            sourceChannel: turn.sourceChannel,
             needsBranchHandoff: begun.branch !== "main" && !turn.session,
           },
           text,
           routed.forceStatusPreamble,
           repoUploadsHint,
           repoPromotionHint,
+          repoInteractiveCardHint,
         );
         const params = {
           text: effectivePrompt,
@@ -3023,6 +3134,7 @@ export class SessionService extends EventEmitter {
               ...(turn.actorBrowserMcpUrl
                 ? { actorBrowserMcpUrl: turn.actorBrowserMcpUrl }
                 : {}),
+              ...(turn.envOverrides ? { envOverrides: turn.envOverrides } : {}),
             },
           );
         } else {

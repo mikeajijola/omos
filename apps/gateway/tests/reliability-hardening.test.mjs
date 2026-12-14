@@ -14,6 +14,7 @@ import {
   classifyNativeEventCacheAction,
   createApplication,
   canActorEditOrganisationTimezone,
+  handleActorVaultProxy,
   isValidIanaTimezone,
   resolveHostMutationCacheInvalidation,
   shouldInvalidateReadCachesForHostMutation,
@@ -55,11 +56,25 @@ import {
   fossilFingerprint,
   scheduleStartupCachePrewarm,
 } from "../src/gateway/fossil-fingerprint.mjs";
-import { NativePool } from "../src/gateway/native-client.mjs";
 import { createRequire } from "node:module";
 import { randomUUID } from "node:crypto";
 import http from "node:http";
 import {
+  buildNativeEnv,
+  CONTROL_PLANE_SECRET_ENV_KEYS,
+  NativePool,
+} from "../src/gateway/native-client.mjs";
+import {
+  classifyInteractiveCardIntent,
+  deterministicCardFallback,
+} from "../src/gateway/card-router.mjs";
+import {
+  buildVaultLoginHint,
+  SessionService,
+} from "../src/gateway/session-service.mjs";
+import {
+  buildActorVaultProxyUrl,
+  isValidCanonicalActorId,
   pruneUiHostLogs,
   UI_HOST_LOG_MAX_BYTES,
   UI_HOST_LOG_MAX_AGE_MS,
@@ -67,6 +82,9 @@ import {
   UI_HOST_ACTIVE_GRACE_MS,
   UI_HOST_LOG_MAX_DEPTH,
 } from "../src/gateway/actor-workspace.mjs";
+import { createVaultBroker } from "../../vault-broker/src/server.mjs";
+import { createLocalEnvelopeBackend } from "../../vault-broker/src/backends/local-envelope.mjs";
+import { Readable } from "node:stream";
 
 const execFileAsync = promisify(execFile);
 
@@ -5014,3 +5032,523 @@ test("R10-2, R10-3, R10-4: telegram-bot Recreate rollout across IaC, Employee >=
     "Pulumi deploy-telegram-bot must use strategy Recreate",
   );
 });
+
+test("Per-Actor Loopback Vault Proxy enforces loopback-only, endpoint allowlist, strict actor scoping, and zero VAULT_BROKER_TOKEN exposure", async () => {
+  // 1. VAULT_BROKER_TOKEN MUST stay strictly in CONTROL_PLANE_SECRET_ENV_KEYS and NEVER leak into buildNativeEnv().
+  assert.ok(CONTROL_PLANE_SECRET_ENV_KEYS.includes("VAULT_BROKER_TOKEN"));
+  const nativeEnv = buildNativeEnv({
+    HOME: "/tmp/example-home",
+    PATH: "/usr/bin:/bin",
+    VAULT_BROKER_URL: "http://vault-broker:3230",
+    VAULT_BROKER_TOKEN: "super-secret-broker-token-never-expose",
+  });
+  assert.equal(nativeEnv.VAULT_BROKER_TOKEN, undefined);
+  assert.equal(nativeEnv.VAULT_BROKER_URL, "http://vault-broker:3230");
+
+  // 2. NativePool overrides VAULT_BROKER_URL to loopback actor proxy for private scoped actors,
+  //    never exposes VAULT_BROKER_TOKEN, and strips VAULT_BROKER_URL on shared/untrusted runners.
+  const capturedRunnerEnvs = [];
+  const pool = new NativePool({
+    binary: "/bin/true",
+    project: process.cwd(),
+    env: {
+      HOME: "/tmp/example-home",
+      PATH: "/usr/bin:/bin",
+      OMOS_GATEWAY_PORT: "3220",
+      VAULT_BROKER_URL: "http://vault-broker:3230",
+      VAULT_BROKER_TOKEN: "super-secret-broker-token-never-expose",
+    },
+    createClient: (opts) => {
+      capturedRunnerEnvs.push({
+        lane: opts.lane,
+        actorId: opts.actorId,
+        trustTier: opts.trustTier,
+        env: opts.env,
+      });
+      const fake = new EventEmitter();
+      fake.offline = false;
+      fake.request = async (method) =>
+        method === "initialize" ? { capabilities: [] } : { accepted: true };
+      fake.close = async () => {
+        fake.offline = true;
+      };
+      return fake;
+    },
+  });
+  try {
+    await pool.request(
+      "prompt",
+      { text: "hello" },
+      { actorId: "alice-chen", trustTier: "private", lane: "branch" },
+    );
+    const aliceEntry = capturedRunnerEnvs.find(
+      (e) => e.actorId === "alice-chen" && e.trustTier === "private",
+    );
+    assert.ok(aliceEntry, "Expected scoped private runner for alice-chen");
+    assert.equal(
+      aliceEntry.env.VAULT_BROKER_URL,
+      "http://127.0.0.1:3220/internal/actor-vault/alice-chen",
+    );
+    assert.equal(aliceEntry.env.VAULT_BROKER_TOKEN, undefined);
+
+    await pool.request(
+      "prompt",
+      { text: "group hello" },
+      { actorId: null, trustTier: "shared", lane: "branch" },
+    );
+    const sharedEntry = capturedRunnerEnvs.find(
+      (e) => e.trustTier === "shared",
+    );
+    assert.ok(sharedEntry, "Expected shared group runner");
+    assert.equal(sharedEntry.env.VAULT_BROKER_URL, undefined);
+    assert.equal(sharedEntry.env.VAULT_BROKER_TOKEN, undefined);
+  } finally {
+    await pool.close();
+  }
+
+  assert.equal(isValidCanonicalActorId("alice-chen"), true);
+  assert.equal(isValidCanonicalActorId("Alice-Chen"), false);
+  assert.equal(isValidCanonicalActorId("../alice"), false);
+  assert.equal(isValidCanonicalActorId("local-owner"), false);
+  assert.equal(
+    buildActorVaultProxyUrl("alice-chen", {
+      OMOS_GATEWAY_PORT: "3220",
+      VAULT_BROKER_URL: "http://vault-broker:3230",
+      VAULT_BROKER_TOKEN: "tok-123",
+    }),
+    "http://127.0.0.1:3220/internal/actor-vault/alice-chen",
+  );
+  assert.equal(
+    buildActorVaultProxyUrl("alice-chen", {
+      VAULT_BROKER_URL: "http://vault-broker:3230",
+    }),
+    null,
+    "Must not build proxy URL when VAULT_BROKER_TOKEN is unset on gateway",
+  );
+
+  // 3. Spin up a real Vault Broker + test handleActorVaultProxy security boundaries end-to-end!
+  const tmpVaultDir = fs.mkdtempSync(path.join(os.tmpdir(), "omos-actor-vault-proxy-"));
+  const brokerToken = "test-vault-broker-secret-token-64bytes-abcdef0123456789";
+  const backend = await createLocalEnvelopeBackend({
+    dataDir: tmpVaultDir,
+    masterKey: "a".repeat(64),
+  });
+  const broker = createVaultBroker({
+    backend,
+    brokerToken,
+    publicOrigin: "https://sandbox.example.test",
+  });
+  const brokerServer = http.createServer((req, res) => {
+    void broker.handle(req, res);
+  });
+  await new Promise((resolve) => brokerServer.listen(0, "127.0.0.1", resolve));
+  const brokerPort = brokerServer.address().port;
+  const proxyEnv = {
+    VAULT_BROKER_URL: `http://127.0.0.1:${brokerPort}`,
+    VAULT_BROKER_TOKEN: brokerToken,
+  };
+
+  async function invokeProxy({
+    method = "GET",
+    reqPath,
+    remoteAddress = "127.0.0.1",
+    headers = {},
+    body = null,
+  }) {
+    const rawBody = body === null ? "" : typeof body === "string" ? body : JSON.stringify(body);
+    const req = Readable.from(rawBody ? [Buffer.from(rawBody, "utf8")] : []);
+    req.method = method;
+    req.url = reqPath;
+    req.headers = headers;
+    req.socket = { remoteAddress };
+
+    let statusCode = 0;
+    let resHeaders = {};
+    const chunks = [];
+    const res = {
+      destroyed: false,
+      writableEnded: false,
+      writeHead(code, hdrs = {}) {
+        statusCode = code;
+        resHeaders = hdrs;
+      },
+      end(chunk) {
+        if (chunk !== undefined) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        }
+        this.writableEnded = true;
+      },
+    };
+    const url = new URL(reqPath, "http://127.0.0.1");
+    await handleActorVaultProxy(req, res, url, { env: proxyEnv });
+    const text = Buffer.concat(chunks).toString("utf8");
+    let json = null;
+    try {
+      json = JSON.parse(text);
+    } catch {}
+    return { status: statusCode, headers: resHeaders, text, json };
+  }
+
+  try {
+    // 3a. Non-loopback remoteAddress -> 403 Forbidden
+    const nonLoopback = await invokeProxy({
+      method: "POST",
+      reqPath: "/internal/actor-vault/alice-chen/v1/login-requests",
+      remoteAddress: "10.244.0.18",
+      body: { site: "example.com", notify: false },
+    });
+    assert.equal(nonLoopback.status, 403);
+
+    // 3b. Spoofed x-forwarded-for on loopback -> 403 Forbidden
+    const forwarded = await invokeProxy({
+      method: "POST",
+      reqPath: "/internal/actor-vault/alice-chen/v1/login-requests",
+      remoteAddress: "127.0.0.1",
+      headers: { "x-forwarded-for": "203.0.113.5" },
+      body: { site: "example.com", notify: false },
+    });
+    assert.equal(forwarded.status, 403);
+
+    // 3c. Invalid actorIds (uppercase, traversal, local-owner) -> 400
+    for (const badActor of ["Alice-Chen", "local-owner", "alice..bob", "alice%2fbob"]) {
+      const badRes = await invokeProxy({
+        method: "GET",
+        reqPath: `/internal/actor-vault/${badActor}/v1/credentials`,
+      });
+      assert.equal(badRes.status, 400, `Expected 400 for invalid actorId=${badActor}`);
+    }
+
+    // 3d. Disallowed endpoints and methods -> 403 Forbidden
+    const disallowed = [
+      { method: "DELETE", reqPath: "/internal/actor-vault/alice-chen/v1/handles/some-id" },
+      { method: "POST", reqPath: "/internal/actor-vault/alice-chen/v1/login-requests/req_0123456789abcdef01234567/approve" },
+      { method: "POST", reqPath: "/internal/actor-vault/alice-chen/v1/login-requests/req_0123456789abcdef01234567/reject" },
+      { method: "POST", reqPath: "/internal/actor-vault/alice-chen/v1/sms/webhook" },
+      { method: "GET", reqPath: "/internal/actor-vault/alice-chen/v1/secrets" },
+      { method: "GET", reqPath: "/internal/actor-vault/alice-chen/health" },
+      { method: "DELETE", reqPath: "/internal/actor-vault/alice-chen/v1/credentials" },
+    ];
+    for (const item of disallowed) {
+      const blocked = await invokeProxy(item);
+      assert.equal(
+        blocked.status,
+        403,
+        `Expected 403 for disallowed ${item.method} ${item.reqPath}, got ${blocked.status}`,
+      );
+    }
+
+    // 3e. POST /v1/login-requests auto-injects x-omos-actor-id, namespace=personal/alice-chen, neoServiceName=neo-alice-chen!
+    const created = await invokeProxy({
+      method: "POST",
+      reqPath: "/internal/actor-vault/alice-chen/v1/login-requests",
+      headers: {
+        // Spoofed headers from untrusted caller must be ignored/stripped!
+        "x-omos-actor-id": "bob-smith",
+        authorization: "Bearer wrong",
+      },
+      body: {
+        site: "portal.example.com",
+        reason: "Sign in to portal",
+        notify: false,
+      },
+    });
+    assert.equal(created.status, 201);
+    assert.equal(created.json.namespace, "personal/alice-chen");
+    assert.equal(created.json.neoServiceName, "neo-alice-chen");
+    assert.match(
+      created.json.cardUrl,
+      /^https:\/\/sandbox\.example\.test\/vault\/card\/[A-Za-z0-9_-]+$/,
+    );
+
+    // 3f. Cross-actor namespace & neoServiceName overrides rejected with 403!
+    const crossNs = await invokeProxy({
+      method: "POST",
+      reqPath: "/internal/actor-vault/alice-chen/v1/login-requests",
+      body: {
+        site: "portal.example.com",
+        namespace: "personal/bob-smith",
+        notify: false,
+      },
+    });
+    assert.equal(crossNs.status, 403);
+
+    const crossNeo = await invokeProxy({
+      method: "POST",
+      reqPath: "/internal/actor-vault/alice-chen/v1/login-requests",
+      body: {
+        site: "portal.example.com",
+        neoServiceName: "neo-bob-smith",
+        notify: false,
+      },
+    });
+    assert.equal(crossNeo.status, 403);
+
+    // 3g. Same actor polls GET /v1/login-requests/:id -> 200; Bob polling Alice's requestId -> 403!
+    const reqId = created.json.requestId;
+    const alicePoll = await invokeProxy({
+      method: "GET",
+      reqPath: `/internal/actor-vault/alice-chen/v1/login-requests/${reqId}`,
+    });
+    assert.equal(alicePoll.status, 200);
+    assert.equal(alicePoll.json.requestId, reqId);
+    assert.equal(alicePoll.json.namespace, "personal/alice-chen");
+
+    const bobPoll = await invokeProxy({
+      method: "GET",
+      reqPath: `/internal/actor-vault/bob-smith/v1/login-requests/${reqId}`,
+    });
+    assert.equal(bobPoll.status, 403);
+
+    // 3h. POST /v1/cards enforces personal/<actorId> and rejects cross-actor/company namespace
+    const aliceCard = await invokeProxy({
+      method: "POST",
+      reqPath: "/internal/actor-vault/alice-chen/v1/cards",
+      body: { site: "portal.example.com", notify: false },
+    });
+    assert.equal(aliceCard.status, 201);
+    assert.equal(aliceCard.json.namespace, "personal/alice-chen");
+    assert.match(aliceCard.json.cardUrl, /^https:\/\/sandbox\.example\.test\/vault\/card\//);
+
+    const companyCardBlocked = await invokeProxy({
+      method: "POST",
+      reqPath: "/internal/actor-vault/alice-chen/v1/cards",
+      body: { site: "portal.example.com", namespace: "company/ops", notify: false },
+    });
+    assert.equal(companyCardBlocked.status, 403);
+
+    // 3i. GET /v1/credentials returns metadata handles ONLY (zero plaintext secrets) scoped strictly to actor!
+    await backend.putSecret({
+      id: "alice-portal",
+      site: "portal.example.com",
+      username: "alice@example.com",
+      password: "UltraSecretPassword123!",
+      namespace: "personal/alice-chen",
+    });
+    await backend.putSecret({
+      id: "bob-portal",
+      site: "portal.example.com",
+      username: "bob@example.com",
+      password: "BobSecretPassword456!",
+      namespace: "personal/bob-smith",
+    });
+    const aliceCreds = await invokeProxy({
+      method: "GET",
+      reqPath: "/internal/actor-vault/alice-chen/v1/credentials?all=1",
+    });
+    assert.equal(aliceCreds.status, 200);
+    assert.equal(aliceCreds.json.handles.length, 1);
+    assert.equal(aliceCreds.json.handles[0].id, "alice-portal");
+    assert.equal(aliceCreds.text.includes("UltraSecretPassword123!"), false);
+    assert.equal(aliceCreds.text.includes("bob-portal"), false);
+  } finally {
+    await new Promise((resolve) => brokerServer.close(resolve));
+    await fsp.rm(tmpVaultDir, { recursive: true, force: true });
+  }
+});
+
+test("ollaya (winnow:e4b) classifyInteractiveCardIntent classifies vault_login, browser_help, none, handles timeouts, and fires <vault_login_hint> on private portal turns while suppressing shared/untrusted turns", async () => {
+  // 1. Mock ollaya /v1/systemone returning vault_login, browser_help, and none
+  const seenClassifierCalls = [];
+  const makeMockOllayaFetch = (choice, { delayMs = 0 } = {}) => async (url, init) => {
+    seenClassifierCalls.push({ url: String(url), body: JSON.parse(init.body) });
+    if (delayMs > 0) {
+      await new Promise((resolve, reject) => {
+        const t = setTimeout(resolve, delayMs);
+        init.signal?.addEventListener("abort", () => {
+          clearTimeout(t);
+          reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        });
+      });
+    }
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          model: "winnow:e4b",
+          state_truncated: false,
+          answers: {
+            interactive_card: {
+              type: "choice",
+              choice,
+              confidence: 0.94,
+              probabilities: {
+                vault_login: choice === "vault_login" ? 0.94 : 0.03,
+                browser_help: choice === "browser_help" ? 0.94 : 0.03,
+                none: choice === "none" ? 0.94 : 0.03,
+              },
+            },
+          },
+        };
+      },
+    };
+  };
+
+  const ollayaEnv = {
+    OMOS_CLASSIFIER_URL: "http://ollaya:11434",
+    OMOS_CLASSIFIER_MODEL: "winnow:e4b",
+    VAULT_BROKER_URL: "http://vault-broker:3230",
+    VAULT_BROKER_TOKEN: "tok-vault-secret",
+  };
+
+  const vaultVerdict = await classifyInteractiveCardIntent({
+    text: "Open JobServe and check my latest contract applications",
+    trustTier: "private",
+    hasBrowserSurface: true,
+    sourceChannel: "web",
+    env: ollayaEnv,
+    fetchImpl: makeMockOllayaFetch("vault_login"),
+  });
+  assert.equal(vaultVerdict.card, "vault_login");
+  assert.equal(vaultVerdict.source, "ollaya");
+  assert.equal(seenClassifierCalls.at(-1).url, "http://ollaya:11434/v1/systemone");
+  assert.equal(seenClassifierCalls.at(-1).body.model, "winnow:e4b");
+
+  const captchaVerdict = await classifyInteractiveCardIntent({
+    text: "There is a Cloudflare turnstile robot check blocking the page",
+    trustTier: "private",
+    hasBrowserSurface: true,
+    env: ollayaEnv,
+    fetchImpl: makeMockOllayaFetch("browser_help"),
+  });
+  assert.equal(captchaVerdict.card, "browser_help");
+  assert.equal(captchaVerdict.source, "ollaya");
+
+  const noneVerdict = await classifyInteractiveCardIntent({
+    text: "Summarize the architecture diagram in docs/overview.md",
+    trustTier: "private",
+    hasBrowserSurface: true,
+    env: ollayaEnv,
+    fetchImpl: makeMockOllayaFetch("none"),
+  });
+  assert.equal(noneVerdict.card, "none");
+  assert.equal(noneVerdict.source, "ollaya");
+
+  // 2. Timeout falls back cleanly to deterministic classifier without throwing
+  const timeoutVerdict = await classifyInteractiveCardIntent({
+    text: "Check my JobServe applications and apply to matching roles",
+    trustTier: "private",
+    hasBrowserSurface: true,
+    env: ollayaEnv,
+    timeoutMs: 60,
+    fetchImpl: makeMockOllayaFetch("none", { delayMs: 500 }),
+  });
+  assert.equal(timeoutVerdict.card, "vault_login");
+  assert.equal(timeoutVerdict.source, "fallback");
+
+  // 3. Non-private trust tiers (shared / untrusted) NEVER call ollaya and ALWAYS return none!
+  const callCountBefore = seenClassifierCalls.length;
+  const sharedVerdict = await classifyInteractiveCardIntent({
+    text: "Please log in to my bank account with my password",
+    trustTier: "shared",
+    hasBrowserSurface: true,
+    env: ollayaEnv,
+    fetchImpl: makeMockOllayaFetch("vault_login"),
+  });
+  const untrustedVerdict = await classifyInteractiveCardIntent({
+    text: "Please sign in to JobServe with 2FA",
+    trustTier: "untrusted",
+    hasBrowserSurface: true,
+    env: ollayaEnv,
+    fetchImpl: makeMockOllayaFetch("vault_login"),
+  });
+  assert.equal(sharedVerdict.card, "none");
+  assert.equal(untrustedVerdict.card, "none");
+  assert.equal(seenClassifierCalls.length, callCountBefore, "Non-private turns must make ZERO classifier calls");
+
+  // 4. Deterministic fallback fires on portal/application/browser turns even WITHOUT literal word "login"
+  assert.equal(
+    deterministicCardFallback({
+      text: "Check my JobServe applications and submit a tailored CV",
+      hasBrowserSurface: true,
+    }).card,
+    "vault_login",
+  );
+  assert.equal(
+    deterministicCardFallback({
+      text: "Open https://portal.example.com/client-dashboard in my browser and review messages",
+      hasBrowserSurface: true,
+    }).card,
+    "vault_login",
+  );
+  const directHint = buildVaultLoginHint(
+    "Check my JobServe applications",
+    "private",
+    ollayaEnv,
+    { hasBrowserSurface: true, sourceChannel: "web" },
+  );
+  assert.match(directHint, /<vault_login_hint>/);
+  assert.match(
+    directHint,
+    /curl -sS -X POST "\$VAULT_BROKER_URL\/v1\/login-requests"/,
+  );
+  assert.equal(
+    buildVaultLoginHint("Log into my account", "shared", ollayaEnv, {
+      hasBrowserSurface: true,
+    }),
+    "",
+  );
+  assert.equal(
+    buildVaultLoginHint("Log into my account", "untrusted", ollayaEnv, {
+      hasBrowserSurface: true,
+    }),
+    "",
+  );
+
+  // 5. SessionService injects <vault_login_hint> AND passes loopback VAULT_BROKER_URL envOverrides on private portal turn,
+  //    and strictly suppresses both on shared/untrusted turns!
+  const dispatched = [];
+  const fakeNative = new EventEmitter();
+  fakeNative.request = async (method, params, opts) => {
+    dispatched.push({ method, params, opts });
+    return { accepted: true };
+  };
+  const sessionSvc = new SessionService(fakeNative, {
+    env: {
+      ...ollayaEnv,
+      OMOS_GATEWAY_PORT: "3220",
+    },
+    fetchImpl: makeMockOllayaFetch("vault_login"),
+  });
+
+  await sessionSvc.prompt({
+    text: "Open JobServe and check my active contract applications",
+    actorId: "alice-chen",
+    actorBrowserMcpUrl: "http://127.0.0.1:3220/internal/actor-browser-mcp/alice-chen",
+    sourceChannel: "web",
+    trustTier: "private",
+  });
+  const privatePrompt = dispatched.find((d) => d.method === "prompt");
+  assert.ok(privatePrompt);
+  assert.match(privatePrompt.params.text, /<vault_login_hint>/);
+  assert.match(
+    privatePrompt.params.text,
+    /curl -sS -X POST "\$VAULT_BROKER_URL\/v1\/login-requests"/,
+  );
+  assert.equal(
+    privatePrompt.opts.envOverrides?.VAULT_BROKER_URL,
+    "http://127.0.0.1:3220/internal/actor-vault/alice-chen",
+  );
+
+  dispatched.length = 0;
+  await sessionSvc.prompt({
+    text: "Please sign in to JobServe with my password",
+    trustTier: "shared",
+    chatType: "group",
+    groupSpeaker: {
+      actorId: "alice-chen",
+      name: "Alice Chen",
+      role: "member",
+      fleetRole: "member",
+    },
+  });
+  const sharedPrompt = dispatched.find((d) => d.method === "prompt");
+  assert.ok(sharedPrompt);
+  assert.equal(
+    sharedPrompt.params.text.includes("<vault_login_hint>"),
+    false,
+    "Shared group turns must NEVER receive <vault_login_hint>",
+  );
+  assert.equal(sharedPrompt.opts.envOverrides, undefined);
+});
+

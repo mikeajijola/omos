@@ -179,6 +179,10 @@ fn requiresCodingOrMutatingTool(required_tools: []const []const u8) bool {
     return false;
 }
 
+pub fn hasVaultLoginHint(prompt: []const u8) bool {
+    return std.mem.find(u8, prompt, "<vault_login_hint>") != null;
+}
+
 /// Returns true when a `work` turn is a strictly read-only single-page browser
 /// URL lookup where heavy coding/mutation built-ins and non-essential browser
 /// tools (such as `name_session`, `act`, `upload`, `pdf`) can be pruned safely.
@@ -187,6 +191,7 @@ pub fn isReadOnlyBrowserUrlLookupWork(
     prompt: []const u8,
     required_tools: []const []const u8,
 ) bool {
+    if (hasVaultLoginHint(prompt)) return false;
     if (!completion_review.isReadOnlyBrowserLookupRequest(prompt)) return false;
     if (!hasExplicitHttpUrl(prompt)) return false;
     if (capability_id) |raw_id| {
@@ -255,6 +260,7 @@ pub fn shouldPruneWorkCapability(
     if (ollaya_select.isStarterCapability(id)) return false;
     if (capabilityIdHasCodingToken(id)) return false;
     if (requiresCodingOrBrowserTool(required_tools)) return false;
+    if (hasVaultLoginHint(prompt)) return false;
     if (selection.hasBrowserTaskSignal(prompt)) return false;
     return true;
 }
@@ -266,14 +272,16 @@ pub fn isToolAllowedForRoute(
     required_tools: []const []const u8,
     tool_name: []const u8,
 ) bool {
+    const vault_shell = hasVaultLoginHint(prompt) and std.mem.eql(u8, tool_name, "shell");
     return switch (route) {
-        .conversation => false,
-        .retrieval => routing.readTool(tool_name) or
+        .conversation => vault_shell,
+        .retrieval => vault_shell or
+            routing.readTool(tool_name) or
             (selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name)),
         .work => if (isReadOnlyBrowserUrlLookupWork(capability_id, prompt, required_tools))
-            isReadOnlyBrowserBuiltinTool(tool_name) or isRequiredTool(required_tools, tool_name) or (isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name))
+            vault_shell or isReadOnlyBrowserBuiltinTool(tool_name) or isRequiredTool(required_tools, tool_name) or (isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name))
         else if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
-            isCoreAdvisoryTool(tool_name) or isRequiredTool(required_tools, tool_name)
+            vault_shell or isCoreAdvisoryTool(tool_name) or isRequiredTool(required_tools, tool_name)
         else
             true,
         .unresolved => true,
@@ -324,7 +332,7 @@ pub fn pruneForRoute(
     advertised_names: []const []const u8,
     advertised_functions: []const schemas.FunctionSchema,
 ) !PrunedTools {
-    if (route == .conversation) {
+    if (route == .conversation and !hasVaultLoginHint(prompt)) {
         return .{
             .advertised_names = &.{},
             .advertised_functions = &.{},
@@ -654,4 +662,33 @@ test "tool_select prunes name_session and heavy tools on read-only browser URL l
     try std.testing.expect(!form_res.pruned);
     try std.testing.expect(shouldKeepDynamicToolWithRunHint(.work, "general_task", form_prompt, &.{}, "mcp_browseros-neo_act", true));
     try std.testing.expect(shouldKeepDynamicToolWithRunHint(.work, "general_task", form_prompt, &.{}, "mcp_browseros-neo_name_session", true));
+}
+
+test "tool_select keeps shell advertised when vault_login_hint is present" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const all_names = [_][]const u8{
+        "read_file",
+        "shell",
+        "write_file",
+    };
+    var all_funcs: [all_names.len]schemas.FunctionSchema = undefined;
+    for (all_names, 0..) |name, i| {
+        all_funcs[i] = .{ .name = name, .description = name, .input_schema = .{} };
+    }
+
+    const hinted = "<vault_login_hint>\nUse $VAULT_BROKER_URL\n</vault_login_hint>\n\nCheck my portal at https://example.com/account";
+    try std.testing.expect(hasVaultLoginHint(hinted));
+
+    const conv_res = try pruneForRoute(alloc, .conversation, null, hinted, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(containsName(conv_res.advertised_names, "shell"));
+    try std.testing.expect(!containsName(conv_res.advertised_names, "write_file"));
+
+    const ret_res = try pruneForRoute(alloc, .retrieval, null, hinted, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(containsName(ret_res.advertised_names, "shell"));
+
+    const work_res = try pruneForRoute(alloc, .work, "general_task", hinted, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(containsName(work_res.advertised_names, "shell"));
 }

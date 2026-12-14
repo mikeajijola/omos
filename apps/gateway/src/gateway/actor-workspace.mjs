@@ -30,11 +30,45 @@ export function resolveGatewayPort(env = process.env) {
     : 3220;
 }
 
+export const CANONICAL_ACTOR_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+
+export function isValidCanonicalActorId(actorId) {
+  if (typeof actorId !== "string" || actorId.length === 0 || actorId.length > 64) {
+    return false;
+  }
+  if (
+    actorId === "local-owner" ||
+    actorId === "__owner__" ||
+    actorId.includes("..") ||
+    actorId.includes("/") ||
+    actorId.includes("\\") ||
+    actorId.includes("%") ||
+    /[\s\x00-\x1f\x7f]/.test(actorId)
+  ) {
+    return false;
+  }
+  return CANONICAL_ACTOR_ID_RE.test(actorId);
+}
+
 export function buildActorBrowserMcpProxyUrl(actorId, env = process.env) {
   const cleanActorId = typeof actorId === "string" ? actorId.trim() : "";
   if (!isScopedActorId(cleanActorId)) return null;
   const port = resolveGatewayPort(env);
   return `http://127.0.0.1:${port}/internal/actor-browser-mcp/${encodeURIComponent(cleanActorId)}`;
+}
+
+export function buildActorVaultProxyUrl(actorId, env = process.env) {
+  const cleanActorId = typeof actorId === "string" ? actorId.trim() : "";
+  if (!isValidCanonicalActorId(cleanActorId)) return null;
+  const vaultUrl =
+    typeof env?.VAULT_BROKER_URL === "string" ? env.VAULT_BROKER_URL.trim() : "";
+  const vaultToken =
+    typeof env?.VAULT_BROKER_TOKEN === "string"
+      ? env.VAULT_BROKER_TOKEN.trim()
+      : "";
+  if (!vaultUrl || !vaultToken) return null;
+  const port = resolveGatewayPort(env);
+  return `http://127.0.0.1:${port}/internal/actor-vault/${encodeURIComponent(cleanActorId)}`;
 }
 
 function readJsonObjectSync(filePath) {

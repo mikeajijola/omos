@@ -295,6 +295,7 @@ function clearFleetActorCacheForTests(userId) {
   } else {
     fleetActorCache.clear();
   }
+  actorTelegramDirectoryCache = { at: 0, byActorId: new Map() };
 }
 
 async function resolveFleetActorForTelegramUser(userId, { forceRefresh = false } = {}) {
@@ -1497,6 +1498,7 @@ async function ocFetch(pathname, options = {}) {
         ...(body.untrustedMode ? { untrustedMode: body.untrustedMode } : {}),
         ...(body.groupSpeaker ? { groupSpeaker: body.groupSpeaker } : {}),
         ...(body.groupScope ? { groupScope: body.groupScope } : {}),
+        sourceChannel: "telegram",
         ...(images.length ? { images } : {}),
       }),
     });
@@ -3718,10 +3720,53 @@ async function handleInternalVaultEvent(req, res) {
       return;
     }
 
-    const ownerChatId = Array.isArray(state.allowedUserIds) ? state.allowedUserIds[0] : null;
-    if (!ownerChatId) {
-      sendJsonResponse(res, 503, { ok: false, error: "No owner chat configured" });
-      return;
+    const rawNamespace =
+      typeof event.namespace === "string" ? event.namespace.trim() : "";
+    let targetActorId =
+      typeof event.ownerActorId === "string" && event.ownerActorId.trim()
+        ? event.ownerActorId.trim()
+        : null;
+    if (!targetActorId && rawNamespace.startsWith("personal/")) {
+      const extracted = rawNamespace.slice("personal/".length).trim();
+      if (extracted) targetActorId = extracted;
+    }
+    const isScopedPersonalActor = Boolean(
+      targetActorId &&
+        targetActorId !== "owner" &&
+        targetActorId !== "local-owner",
+    );
+
+    const surface = resolveVaultEventSurface(event);
+    let targetChatId = null;
+    if (isScopedPersonalActor) {
+      targetChatId = await resolveTelegramChatIdForActor(targetActorId);
+      if (!targetChatId) {
+        targetChatId = await resolveTelegramChatIdForActor(targetActorId, {
+          forceRefresh: true,
+        });
+      }
+      if (!targetChatId) {
+        sendJsonResponse(res, 200, {
+          ok: true,
+          notified: false,
+          reason: "actor_telegram_not_paired",
+          targetActorId,
+          surface,
+          hasAndroidViewer: false,
+        });
+        return;
+      }
+    } else {
+      targetChatId = Array.isArray(state.allowedUserIds)
+        ? state.allowedUserIds[0]
+        : null;
+      if (!targetChatId) {
+        sendJsonResponse(res, 503, {
+          ok: false,
+          error: "No owner chat configured",
+        });
+        return;
+      }
     }
 
     const site = String(event.site || "").trim().slice(0, 128) || "site";
@@ -3734,7 +3779,6 @@ async function handleInternalVaultEvent(req, res) {
     const hasSavedCredential = Boolean(event.hasSavedCredential);
     const hasTotp = Boolean(event.hasTotp);
     const cardUrl = sanitizeHttpUrl(event.cardUrl);
-    const surface = resolveVaultEventSurface(event);
 
     const lines = [`🔐 <b>Login Required:</b> <code>${escapeHtml(site)}</code>`];
     if (reason) {
@@ -3798,7 +3842,7 @@ async function handleInternalVaultEvent(req, res) {
     }
 
     await tgSendHtmlSafe({
-      chat_id: ownerChatId,
+      chat_id: targetChatId,
       text: lines.join("\n"),
       ...(inline_keyboard.length > 0 ? { reply_markup: { inline_keyboard } } : {}),
     });
@@ -3808,6 +3852,8 @@ async function handleInternalVaultEvent(req, res) {
       notified: true,
       surface,
       hasAndroidViewer: Boolean(viewerUrl),
+      targetChatId,
+      ...(targetActorId ? { targetActorId } : {}),
     });
   } catch (err) {
     const status = Number.isInteger(err?.status) ? err.status : 500;
@@ -8355,8 +8401,11 @@ function buildCheckinDeliveryMessage(delivery) {
 
 let checkinPollInFlight = false;
 let actorTelegramDirectoryCache = { at: 0, byActorId: new Map() };
-async function resolveTelegramChatIdForActor(actorId) {
-  if (!actorId || actorId === "local-owner") {
+async function resolveTelegramChatIdForActor(
+  actorId,
+  { forceRefresh = false } = {},
+) {
+  if (!actorId || actorId === "local-owner" || actorId === "owner") {
     return Array.isArray(state.allowedUserIds) && state.allowedUserIds.length > 0
       ? state.allowedUserIds[0]
       : null;
@@ -8365,7 +8414,7 @@ async function resolveTelegramChatIdForActor(actorId) {
     return Number(actorId.slice(3));
   }
   const now = Date.now();
-  if (now - actorTelegramDirectoryCache.at > 30_000) {
+  if (forceRefresh || now - actorTelegramDirectoryCache.at > 30_000) {
     try {
       const list = await gwFetch("/api/host/actors");
       const next = new Map();
@@ -9169,7 +9218,15 @@ async function handleUpdate(update) {
       data === "phone:open" ||
       data.startsWith("phone:") ||
       (cqIsGroup && data.startsWith("ans:"));
-    if (isDirectApprovalCallback && !state.allowedUserIds.includes(userId)) {
+    const isScopedActorVaultDecision =
+      !cqIsGroup &&
+      Boolean(cqFleetActor?.actorId) &&
+      (data.startsWith("vault:approve:") || data.startsWith("vault:reject:"));
+    if (
+      isDirectApprovalCallback &&
+      !state.allowedUserIds.includes(userId) &&
+      !isScopedActorVaultDecision
+    ) {
       await tgCall("answerCallbackQuery", {
         callback_query_id: cq.id,
         text: "⛔ Only the workspace owner can approve this action.",
@@ -9625,7 +9682,12 @@ async function handleUpdate(update) {
     }
 
     if (data.startsWith("vault:approve:") || data.startsWith("vault:reject:")) {
-      if (!state.allowedUserIds.includes(userId)) {
+      const isOwnerVaultDecision = state.allowedUserIds.includes(userId);
+      const scopedActorId =
+        !isOwnerVaultDecision && !cqIsGroup && cqFleetActor?.actorId
+          ? cqFleetActor.actorId
+          : null;
+      if (!isOwnerVaultDecision && !scopedActorId) {
         await tgCall("answerCallbackQuery", {
           callback_query_id: cq.id,
           text: "⛔ Only the workspace owner can approve this action.",
@@ -9647,6 +9709,7 @@ async function handleUpdate(update) {
         const action = isApprove ? "approve" : "reject";
         const result = await vaultFetch(`/v1/login-requests/${encodeURIComponent(reqId)}/${action}`, {
           method: "POST",
+          ...(scopedActorId ? { headers: { "x-omos-actor-id": scopedActorId } } : {}),
           body: JSON.stringify({}),
         });
         const statusLabel = result?.status || (isApprove ? "filled" : "rejected");

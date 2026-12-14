@@ -61,6 +61,7 @@ import {
   invalidateCompanyContractsCache,
 } from "./gateway/contracts-catalog.mjs";
 import {
+  isValidCanonicalActorId,
   pruneUiHostLogs,
   refreshProvisionedActorMcpConfigs,
   resolveActorHomePaths,
@@ -70,6 +71,11 @@ const root = path.resolve(import.meta.dirname, "..");
 const TRUSTED_ACTOR_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const ACTOR_BROWSER_MCP_ROUTE_RE =
   /^\/internal\/actor-browser-mcp\/([^/]+)(\/.*)?$/;
+const ACTOR_VAULT_ROUTE_RE = /^\/internal\/actor-vault\/([^/]+)(\/.*)?$/;
+const VAULT_LOGIN_REQUEST_ID_RE = /^\/v1\/login-requests\/(req_[a-f0-9]{24})$/;
+const VAULT_COMPANY_NAMESPACE_RE = /^company\/[a-z0-9][a-z0-9._-]{0,63}$/;
+const VAULT_NEO_SERVICE_NAME_RE = /^neo(?:-[a-z0-9][a-z0-9-]{0,40})?$/;
+const ACTOR_VAULT_MAX_BODY_BYTES = 128 * 1024;
 const LOOPBACK_REMOTE_ADDRESSES = new Set([
   "127.0.0.1",
   "::1",
@@ -275,6 +281,311 @@ export async function handleActorBrowserMcpProxy(
 
     req.pipe(upstreamReq);
   });
+}
+
+function resolveActorAuthorizedCompanyVaultScopes(actorId, actors) {
+  const scopes = new Set();
+  const actor =
+    actors && typeof actors.getActor === "function"
+      ? actors.getActor(actorId)
+      : null;
+  if (actor && String(actor.status || "").toLowerCase() === "revoked") {
+    return { revoked: true, scopes };
+  }
+  const rawScopes =
+    actor?.companyVaultScopes ||
+    actor?.vaultScopes ||
+    actor?.grant?.companyVaultScopes ||
+    [];
+  if (Array.isArray(rawScopes)) {
+    for (const item of rawScopes) {
+      if (typeof item !== "string") continue;
+      const clean = item.trim();
+      if (
+        clean &&
+        !clean.includes("..") &&
+        VAULT_COMPANY_NAMESPACE_RE.test(clean)
+      ) {
+        scopes.add(clean);
+      }
+    }
+  }
+  return { revoked: false, scopes };
+}
+
+async function readBoundedJsonBody(req, maxBytes = ACTOR_VAULT_MAX_BODY_BYTES) {
+  let total = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      const err = new Error("Request body too large");
+      err.status = 413;
+      throw err;
+    }
+    chunks.push(buf);
+  }
+  const text = Buffer.concat(chunks).toString("utf8").trim();
+  if (!text) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    const err = new Error("Malformed JSON request body");
+    err.status = 400;
+    throw err;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const err = new Error("JSON body must be an object");
+    err.status = 400;
+    throw err;
+  }
+  return parsed;
+}
+
+export async function handleActorVaultProxy(
+  req,
+  res,
+  url,
+  { env = process.env, actors = null, fetchImpl = globalThis.fetch } = {},
+) {
+  const remoteAddress =
+    req?.socket?.remoteAddress || req?.connection?.remoteAddress || "";
+  const hasForwardedHeader = Boolean(
+    req?.headers?.["x-forwarded-for"] || req?.headers?.forwarded,
+  );
+  if (!isLoopbackRemoteAddress(remoteAddress) || hasForwardedHeader) {
+    return send(res, 403, {
+      error: "Actor vault proxy is restricted to loopback requests",
+    });
+  }
+
+  const match = ACTOR_VAULT_ROUTE_RE.exec(url.pathname);
+  if (!match) {
+    return send(res, 404, { error: "Unknown actor vault route" });
+  }
+
+  const rawActorSegment = match[1];
+  if (rawActorSegment.includes("%") || !isValidCanonicalActorId(rawActorSegment)) {
+    return send(res, 400, { error: "Invalid actorId" });
+  }
+  const actorId = rawActorSegment;
+
+  const subpath = match[2] || "";
+  if (
+    !subpath ||
+    subpath.includes("..") ||
+    subpath.includes("\\") ||
+    subpath.includes("//") ||
+    /%2[ef]/i.test(subpath)
+  ) {
+    return send(res, 403, {
+      error: "Vault proxy endpoint or method is forbidden",
+    });
+  }
+
+  const method = String(req.method || "GET").toUpperCase();
+  const isCreateLoginRequest =
+    method === "POST" && subpath === "/v1/login-requests";
+  const isGetLoginRequest =
+    method === "GET" && VAULT_LOGIN_REQUEST_ID_RE.test(subpath);
+  const isCreateCard = method === "POST" && subpath === "/v1/cards";
+  const isListCredentials =
+    method === "GET" &&
+    (subpath === "/v1/credentials" || subpath === "/v1/handles");
+
+  if (
+    !isCreateLoginRequest &&
+    !isGetLoginRequest &&
+    !isCreateCard &&
+    !isListCredentials
+  ) {
+    return send(res, 403, {
+      error: "Vault proxy endpoint or method is forbidden",
+    });
+  }
+
+  const vaultBaseUrl = String(env?.VAULT_BROKER_URL || "").trim();
+  const vaultToken = String(env?.VAULT_BROKER_TOKEN || "").trim();
+  if (!vaultBaseUrl || !vaultToken) {
+    return send(res, 503, { error: "Vault broker is not configured" });
+  }
+
+  let upstreamBase;
+  try {
+    upstreamBase = new URL(vaultBaseUrl);
+    if (
+      upstreamBase.protocol !== "http:" &&
+      upstreamBase.protocol !== "https:"
+    ) {
+      throw Error("Unsupported vault broker protocol");
+    }
+  } catch {
+    return send(res, 502, { error: "Invalid vault broker upstream URL" });
+  }
+
+  const { revoked, scopes: authorizedCompanyScopes } =
+    resolveActorAuthorizedCompanyVaultScopes(actorId, actors);
+  if (revoked) {
+    return send(res, 403, { error: "Actor is revoked" });
+  }
+
+  const personalNamespace = `personal/${actorId}`;
+  const actorNeoSlug = actorId.replace(/[._]/g, "-").slice(0, 40);
+  const actorNeoServiceName = `neo-${actorNeoSlug}`;
+
+  const upstreamHeaders = {
+    authorization: `Bearer ${vaultToken}`,
+    "x-omos-actor-id": actorId,
+    accept: "application/json",
+  };
+
+  let upstreamPath = subpath;
+  let upstreamBody;
+
+  if (isCreateLoginRequest) {
+    let payload;
+    try {
+      payload = await readBoundedJsonBody(req);
+    } catch (err) {
+      return send(res, err?.status || 400, {
+        error: err?.message || "Invalid JSON body",
+      });
+    }
+    if (payload.neoMcpUrl !== undefined) {
+      return send(res, 400, {
+        error:
+          "Arbitrary neoMcpUrl is forbidden; specify validated neoServiceName instead",
+      });
+    }
+    const requestedNs =
+      typeof payload.namespace === "string" && payload.namespace.trim()
+        ? payload.namespace.trim()
+        : personalNamespace;
+    if (requestedNs !== personalNamespace) {
+      if (!authorizedCompanyScopes.has(requestedNs)) {
+        return send(res, 403, {
+          error: `NamespaceForbidden: actor "${actorId}" cannot access namespace "${requestedNs}"`,
+        });
+      }
+      upstreamHeaders["x-omos-company-scopes"] = requestedNs;
+    }
+    payload.namespace = requestedNs;
+    if (requestedNs === personalNamespace) {
+      const providedNeo =
+        typeof payload.neoServiceName === "string"
+          ? payload.neoServiceName.trim()
+          : "";
+      if (!providedNeo) {
+        if (VAULT_NEO_SERVICE_NAME_RE.test(actorNeoServiceName)) {
+          payload.neoServiceName = actorNeoServiceName;
+        }
+      } else if (providedNeo !== actorNeoServiceName) {
+        return send(res, 403, {
+          error: `NamespaceForbidden: neoServiceName "${providedNeo}" is not permitted for actor "${actorId}"`,
+        });
+      }
+    }
+    upstreamPath = "/v1/login-requests";
+    upstreamBody = JSON.stringify(payload);
+    upstreamHeaders["content-type"] = "application/json";
+  } else if (isCreateCard) {
+    let payload;
+    try {
+      payload = await readBoundedJsonBody(req);
+    } catch (err) {
+      return send(res, err?.status || 400, {
+        error: err?.message || "Invalid JSON body",
+      });
+    }
+    const requestedNs =
+      typeof payload.namespace === "string" && payload.namespace.trim()
+        ? payload.namespace.trim()
+        : personalNamespace;
+    if (requestedNs !== personalNamespace) {
+      return send(res, 403, {
+        error: `NamespaceForbidden: actor "${actorId}" can only mint cards in "${personalNamespace}"`,
+      });
+    }
+    payload.namespace = personalNamespace;
+    upstreamPath = "/v1/cards";
+    upstreamBody = JSON.stringify(payload);
+    upstreamHeaders["content-type"] = "application/json";
+  } else if (isGetLoginRequest) {
+    const qNs = url.searchParams.get("namespace");
+    const cleanParams = new URLSearchParams();
+    if (qNs && qNs.trim()) {
+      const targetNs = qNs.trim();
+      if (targetNs !== personalNamespace) {
+        if (!authorizedCompanyScopes.has(targetNs)) {
+          return send(res, 403, {
+            error: `NamespaceForbidden: actor "${actorId}" cannot access namespace "${targetNs}"`,
+          });
+        }
+        upstreamHeaders["x-omos-company-scopes"] = targetNs;
+      }
+      cleanParams.set("namespace", targetNs);
+    }
+    const qs = cleanParams.toString();
+    upstreamPath = qs ? `${subpath}?${qs}` : subpath;
+  } else if (isListCredentials) {
+    const qNs = url.searchParams.get("namespace");
+    const targetNs = qNs && qNs.trim() ? qNs.trim() : personalNamespace;
+    if (targetNs !== personalNamespace) {
+      if (!authorizedCompanyScopes.has(targetNs)) {
+        return send(res, 403, {
+          error: `NamespaceForbidden: actor "${actorId}" cannot access namespace "${targetNs}"`,
+        });
+      }
+      upstreamHeaders["x-omos-company-scopes"] = targetNs;
+    }
+    const cleanParams = new URLSearchParams();
+    cleanParams.set("namespace", targetNs);
+    const siteParam = url.searchParams.get("site");
+    if (siteParam && siteParam.trim()) {
+      cleanParams.set("site", siteParam.trim());
+    }
+    upstreamPath = `/v1/handles?${cleanParams.toString()}`;
+  }
+
+  const targetUrl = new URL(
+    upstreamPath,
+    upstreamBase.toString().endsWith("/")
+      ? upstreamBase.toString()
+      : `${upstreamBase.toString()}/`,
+  );
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  timer.unref?.();
+
+  try {
+    const upstreamRes = await fetchImpl(targetUrl, {
+      method,
+      headers: upstreamHeaders,
+      ...(upstreamBody !== undefined ? { body: upstreamBody } : {}),
+      signal: controller.signal,
+    });
+    const text = await upstreamRes.text();
+    const contentType =
+      upstreamRes.headers?.get?.("content-type") ||
+      "application/json; charset=utf-8";
+    if (!res.destroyed && !res.writableEnded) {
+      res.writeHead(upstreamRes.status || 502, {
+        "content-type": contentType,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      });
+      res.end(text);
+    }
+  } catch (err) {
+    return send(res, 502, {
+      error: `Actor vault proxy error: ${err?.message || "Upstream unavailable"}`,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 export function computeUiInventoryHash(files) {
@@ -2221,6 +2532,13 @@ export async function createApplication({
               : (actorId) => workspaceBrowser.resolveActorBrowserMcpUrl(actorId),
         });
       }
+      // Strictly loopback-only per-actor Vault Broker proxy (endpoint allowlist, server-side Bearer injection).
+      if (url.pathname.startsWith("/internal/actor-vault/")) {
+        return await handleActorVaultProxy(req, res, url, {
+          env,
+          actors: gateway?.actors || null,
+        });
+      }
       // Kubernetes liveness/readiness probe: fast, zero native IPC, works from
       // kubelet pod IP or loopback without browser host/cookie/CSRF checks.
       if (req.method === "GET" && url.pathname === "/api/host/health") {
@@ -3684,6 +4002,7 @@ async function routeBridge({
         requestId: preflight.id,
         owner: client,
         actorId: requestActor.actorId,
+        sourceChannel: "web",
         ...(actorBrowserMcpUrl ? { actorBrowserMcpUrl } : {}),
       });
     } catch (err) {

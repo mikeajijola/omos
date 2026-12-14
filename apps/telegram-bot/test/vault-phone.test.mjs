@@ -1016,3 +1016,182 @@ test("/web enforces owner-only auth and mints signed /?t=<token> Web UI link val
     globalThis.fetch = origFetch;
   }
 });
+
+test("POST /internal/vault-event routes scoped actor cards strictly to that actor's paired Telegram chat (never leaking to owner) and allows private-DM scoped actor approval", async () => {
+  const http = await import("node:http");
+  bot.setBotIdentity({ id: 555000, username: "omos_one_bot" });
+  bot.clearFleetActorCacheForTests();
+
+  const origFetch = globalThis.fetch;
+  const tgCalls = [];
+  const vaultCalls = [];
+  let nextMsgId = 9000;
+
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url);
+    if (u.includes("api.telegram.org")) {
+      const method = u.split("/").pop();
+      const body = opts.body ? JSON.parse(opts.body) : {};
+      const message_id = ++nextMsgId;
+      tgCalls.push({ method, body, message_id });
+      return new Response(JSON.stringify({ ok: true, result: { message_id } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (u.endsWith("/api/host/actors")) {
+      return new Response(
+        JSON.stringify({
+          actors: [
+            {
+              actorId: "alice-chen",
+              name: "Alice Chen",
+              role: "member",
+              fleetRole: "member",
+              status: "active",
+              channels: { telegramId: "777001" },
+            },
+            {
+              actorId: "bob-unpaired",
+              name: "Bob Unpaired",
+              role: "member",
+              fleetRole: "member",
+              status: "active",
+              channels: { telegramId: null },
+            },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.includes("/api/host/actors/by-channel/telegram/777001")) {
+      return new Response(
+        JSON.stringify({
+          actor: {
+            actorId: "alice-chen",
+            name: "Alice Chen",
+            role: "member",
+            fleetRole: "member",
+            status: "active",
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.startsWith("http://vault-broker.local:3230")) {
+      vaultCalls.push({
+        url: u,
+        method: opts.method || "GET",
+        headers: opts.headers || {},
+        body: opts.body ? JSON.parse(opts.body) : null,
+      });
+      return new Response(
+        JSON.stringify({ requestId: "req_1234567890abcdef12345678", status: "filled" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return origFetch(url, opts);
+  };
+
+  const server = http.createServer(bot.handleNeoAuthRequest);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. Scoped actor with paired Telegram ID -> card goes STRICTLY to 777001 (NOT owner 900001!)
+    const aliceCardUrl = "https://sandbox.example.sslip.io/vault/card/tok_alice_1234567890";
+    const aliceRes = await origFetch(`${baseUrl}/internal/vault-event`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${process.env.VAULT_BROKER_TOKEN}`,
+      },
+      body: JSON.stringify({
+        type: "login_request",
+        requestId: "req_1234567890abcdef12345678",
+        site: "jobserve.com",
+        hasSavedCredential: false,
+        cardUrl: aliceCardUrl,
+        reason: "Sign in to JobServe",
+        surface: "web",
+        namespace: "personal/alice-chen",
+        ownerActorId: "alice-chen",
+      }),
+    });
+    assert.equal(aliceRes.status, 200);
+    const aliceJson = await aliceRes.json();
+    assert.equal(aliceJson.notified, true);
+    assert.equal(aliceJson.targetChatId, 777001);
+    assert.equal(aliceJson.targetActorId, "alice-chen");
+    assert.equal(tgCalls.length, 1);
+    assert.equal(tgCalls[0].body.chat_id, 777001);
+    assert.equal(tgCalls[0].body.reply_markup.inline_keyboard[0][0].url, aliceCardUrl);
+
+    // 2. Unpaired scoped actor -> NOT sent to owner 900001! Zero cross-tenant card leakage!
+    const bobRes = await origFetch(`${baseUrl}/internal/vault-event`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${process.env.VAULT_BROKER_TOKEN}`,
+      },
+      body: JSON.stringify({
+        type: "login_request",
+        requestId: "req_abcdef1234567890abcdef12",
+        site: "portal.example.com",
+        hasSavedCredential: false,
+        cardUrl: "https://sandbox.example.sslip.io/vault/card/tok_bob_1234567890",
+        reason: "Sign in to portal",
+        surface: "web",
+        namespace: "personal/bob-unpaired",
+        ownerActorId: "bob-unpaired",
+      }),
+    });
+    assert.equal(bobRes.status, 200);
+    const bobJson = await bobRes.json();
+    assert.equal(bobJson.notified, false);
+    assert.equal(bobJson.reason, "actor_telegram_not_paired");
+    assert.equal(tgCalls.length, 1, "Unpaired employee Vault Card must NEVER leak to owner chat!");
+
+    // 3. Company scope (ownerActorId: null) -> routes cleanly to workspace owner (900001)
+    const companyRes = await origFetch(`${baseUrl}/internal/vault-event`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${process.env.VAULT_BROKER_TOKEN}`,
+      },
+      body: JSON.stringify({
+        type: "login_request",
+        requestId: "req_fedcba9876543210fedcba98",
+        site: "ops.example.com",
+        hasSavedCredential: true,
+        reason: "Company ops login",
+        surface: "web",
+        namespace: "company/ops",
+        ownerActorId: null,
+      }),
+    });
+    assert.equal(companyRes.status, 200);
+    assert.equal(tgCalls.at(-1).body.chat_id, 900001);
+
+    // 4. Paired scoped actor tapping Approve in private DM passes x-omos-actor-id strictly to vault-broker!
+    await bot.handleUpdate({
+      update_id: 950,
+      callback_query: {
+        id: "cq-alice-approve",
+        from: { id: 777001, first_name: "Alice" },
+        data: "vault:approve:req_1234567890abcdef12345678",
+        message: {
+          message_id: 9001,
+          chat: { id: 777001, type: "private" },
+          text: "Login Required: jobserve.com",
+        },
+      },
+    });
+    assert.equal(vaultCalls.length, 1);
+    assert.equal(vaultCalls[0].headers["x-omos-actor-id"], "alice-chen");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    globalThis.fetch = origFetch;
+    bot.clearFleetActorCacheForTests();
+  }
+});
