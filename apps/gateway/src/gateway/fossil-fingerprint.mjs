@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 
 export const DEFAULT_FINGERPRINT_CACHE_TTL_MS = 5 * 60 * 1000;
+export const DEFAULT_FINGERPRINT_MAX_STALE_AGE_MS = 60 * 1000;
+export const DEFAULT_STARTUP_PREWARM_DELAY_MS = 1500;
+export const DEFAULT_STARTUP_PREWARM_MAX_ACTORS = 32;
 
 function statSignature(filePath) {
   if (typeof filePath !== "string" || !filePath.trim()) return "0:0:0";
@@ -53,18 +56,28 @@ export function fossilFingerprint(
 }
 
 /**
- * Fingerprint-keyed in-memory read cache with a long safety TTL ceiling and
- * single-flight in-flight promise deduping per (scopeKey, fingerprint).
+ * Fingerprint-keyed in-memory read cache with a long safety TTL ceiling,
+ * stale-while-revalidate (SWR) on Fossil fingerprint changes within a bounded
+ * stale window, and single-flight in-flight promise deduping per
+ * (scopeKey, fingerprint).
  */
 export function createFingerprintReadCache({
   ttlMs = DEFAULT_FINGERPRINT_CACHE_TTL_MS,
+  maxStaleAgeMs = DEFAULT_FINGERPRINT_MAX_STALE_AGE_MS,
+  staleWhileRevalidate = true,
   maxScopes = 10000,
   now = () => Date.now(),
+  onBackgroundError = null,
 } = {}) {
   const normalizedTtl =
     Number.isFinite(Number(ttlMs)) && Number(ttlMs) >= 0
       ? Number(ttlMs)
       : DEFAULT_FINGERPRINT_CACHE_TTL_MS;
+  const normalizedMaxStaleAge =
+    Number.isFinite(Number(maxStaleAgeMs)) && Number(maxStaleAgeMs) >= 0
+      ? Number(maxStaleAgeMs)
+      : DEFAULT_FINGERPRINT_MAX_STALE_AGE_MS;
+  const defaultAllowStale = Boolean(staleWhileRevalidate);
   const normalizedMaxScopes =
     Number.isFinite(Number(maxScopes)) && Number(maxScopes) > 0
       ? Math.floor(Number(maxScopes))
@@ -74,6 +87,8 @@ export function createFingerprintReadCache({
   return {
     scopes: new Map(),
     ttlMs: normalizedTtl,
+    maxStaleAgeMs: normalizedMaxStaleAge,
+    staleWhileRevalidate: defaultAllowStale,
     getScope(scopeKey) {
       let bucket = this.scopes.get(scopeKey);
       if (bucket) {
@@ -104,11 +119,30 @@ export function createFingerprintReadCache({
         bucket.inFlight = null;
       }
     },
+    async waitForInFlight(scopeKey = null) {
+      if (scopeKey !== null && scopeKey !== undefined) {
+        const bucket = this.scopes.get(scopeKey);
+        if (bucket?.inFlight?.promise) {
+          await bucket.inFlight.promise.catch(() => undefined);
+        }
+        return;
+      }
+      const pending = [];
+      for (const bucket of this.scopes.values()) {
+        if (bucket?.inFlight?.promise) {
+          pending.push(bucket.inFlight.promise.catch(() => undefined));
+        }
+      }
+      if (pending.length > 0) {
+        await Promise.all(pending);
+      }
+    },
     async getOrCompute({
       scopeKey,
       fingerprint,
       fresh = false,
       cacheable = true,
+      allowStale = defaultAllowStale,
       compute,
     }) {
       const bucket = this.getScope(scopeKey);
@@ -121,9 +155,12 @@ export function createFingerprintReadCache({
         bucket.entry.fingerprint === fingerprint &&
         bucket.entry.expiresAt > currentTime
       ) {
+        bucket.entry.lastVerifiedAt = currentTime;
         return {
           value: bucket.entry.value,
           hit: true,
+          stale: false,
+          revalidating: false,
           deduped: false,
           fingerprintChanged: false,
         };
@@ -132,6 +169,72 @@ export function createFingerprintReadCache({
       const fingerprintChanged = Boolean(
         bucket.entry && bucket.entry.fingerprint !== fingerprint,
       );
+
+      const staleEligible =
+        canUseCache &&
+        Boolean(allowStale) &&
+        this.maxStaleAgeMs > 0 &&
+        Boolean(bucket.entry) &&
+        (fingerprintChanged
+          ? currentTime - bucket.entry.lastVerifiedAt < this.maxStaleAgeMs
+          : currentTime - bucket.entry.expiresAt < this.maxStaleAgeMs);
+
+      if (staleEligible) {
+        const staleValue = bucket.entry.value;
+        if (bucket.inFlight && bucket.inFlight.fingerprint === fingerprint) {
+          return {
+            value: staleValue,
+            hit: true,
+            stale: true,
+            revalidating: true,
+            deduped: true,
+            fingerprintChanged,
+          };
+        }
+
+        const version = bucket.version;
+        const run = Promise.resolve().then(() =>
+          compute({ fingerprintChanged }),
+        );
+        let inFlightRecord = null;
+        const tracked = run
+          .then((value) => {
+            const doneAt = clock();
+            if (cacheable && this.ttlMs > 0 && bucket.version === version) {
+              bucket.entry = {
+                value,
+                fingerprint,
+                createdAt: doneAt,
+                lastVerifiedAt: doneAt,
+                expiresAt: doneAt + this.ttlMs,
+              };
+            }
+            return value;
+          })
+          .finally(() => {
+            if (inFlightRecord && bucket.inFlight === inFlightRecord) {
+              bucket.inFlight = null;
+            }
+          });
+        tracked.catch((err) => {
+          if (typeof onBackgroundError === "function") {
+            try {
+              onBackgroundError(err, { scopeKey, fingerprint });
+            } catch {}
+          }
+        });
+        inFlightRecord = { fingerprint, promise: tracked };
+        bucket.inFlight = inFlightRecord;
+
+        return {
+          value: staleValue,
+          hit: true,
+          stale: true,
+          revalidating: true,
+          deduped: false,
+          fingerprintChanged,
+        };
+      }
 
       if (
         canUseCache &&
@@ -142,6 +245,8 @@ export function createFingerprintReadCache({
         return {
           value,
           hit: false,
+          stale: false,
+          revalidating: false,
           deduped: true,
           fingerprintChanged,
         };
@@ -155,11 +260,14 @@ export function createFingerprintReadCache({
       let inFlightRecord = null;
       const tracked = run
         .then((value) => {
+          const doneAt = clock();
           if (cacheable && this.ttlMs > 0 && bucket.version === version) {
             bucket.entry = {
               value,
               fingerprint,
-              expiresAt: clock() + this.ttlMs,
+              createdAt: doneAt,
+              lastVerifiedAt: doneAt,
+              expiresAt: doneAt + this.ttlMs,
             };
           }
           return value;
@@ -179,9 +287,94 @@ export function createFingerprintReadCache({
       return {
         value,
         hit: false,
+        stale: false,
+        revalidating: false,
         deduped: false,
         fingerprintChanged,
       };
     },
+  };
+}
+
+/**
+ * Schedule a non-blocking, bounded, error-isolated sequential cache pre-warm
+ * shortly after gateway boot so startup readiness probes are never delayed and
+ * the very first user click on /work or /contracts hits warm memory.
+ */
+export function scheduleStartupCachePrewarm({
+  listTargets,
+  warmTarget,
+  delayMs = DEFAULT_STARTUP_PREWARM_DELAY_MS,
+  maxTargets = DEFAULT_STARTUP_PREWARM_MAX_ACTORS,
+  isClosed = () => false,
+  onError = null,
+} = {}) {
+  const normalizedDelay =
+    Number.isFinite(Number(delayMs)) && Number(delayMs) >= 0
+      ? Number(delayMs)
+      : DEFAULT_STARTUP_PREWARM_DELAY_MS;
+  const normalizedMax =
+    Number.isFinite(Number(maxTargets)) && Number(maxTargets) > 0
+      ? Math.floor(Number(maxTargets))
+      : DEFAULT_STARTUP_PREWARM_MAX_ACTORS;
+
+  let cancelled = false;
+  let timer = null;
+  let activeRun = null;
+
+  const runNow = async () => {
+    if (cancelled || isClosed()) {
+      return { warmed: 0, failed: 0, skipped: true };
+    }
+    if (activeRun) return activeRun;
+    activeRun = (async () => {
+      let targets = [];
+      try {
+        const raw = typeof listTargets === "function" ? listTargets() : [];
+        targets = Array.isArray(raw) ? raw.slice(0, normalizedMax) : [];
+      } catch (err) {
+        try {
+          onError?.(err, null);
+        } catch {}
+        return { warmed: 0, failed: 1, skipped: false };
+      }
+      let warmed = 0;
+      let failed = 0;
+      for (const target of targets) {
+        if (cancelled || isClosed()) break;
+        try {
+          await warmTarget(target);
+          warmed += 1;
+        } catch (err) {
+          failed += 1;
+          try {
+            onError?.(err, target);
+          } catch {}
+        }
+      }
+      return { warmed, failed, skipped: false };
+    })();
+    try {
+      return await activeRun;
+    } finally {
+      activeRun = null;
+    }
+  };
+
+  timer = setTimeout(() => {
+    timer = null;
+    void runNow();
+  }, normalizedDelay);
+  timer.unref?.();
+
+  return {
+    cancel() {
+      cancelled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+    runNow,
   };
 }

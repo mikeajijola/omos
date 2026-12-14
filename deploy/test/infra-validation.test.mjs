@@ -997,4 +997,50 @@ describe("Caddyfile v2.8+ Clean Proxy Directives", () => {
       "deploy/pulumi/src/k8s.ts (with CIDRs)",
     );
   });
+
+  it("configures SSE flush_interval -1 and quiets benign reverse_proxy client-disconnect warns without hiding ERROR logs across all 4 Caddyfiles", async () => {
+    function assertSseAndLogHygiene(text, label) {
+      assert.ok(
+        text.includes("exclude http.handlers.reverse_proxy"),
+        `${label}: default logger must exclude http.handlers.reverse_proxy so benign client-abort warns are routed to the ERROR-level logger`,
+      );
+      assert.ok(
+        text.includes("include http.handlers.reverse_proxy") && text.includes("level ERROR"),
+        `${label}: reverse_proxy logger must include http.handlers.reverse_proxy at level ERROR (keeping 5xx/upstream errors visible)`,
+      );
+      assert.ok(
+        text.includes("path /api/host/events /api/chat"),
+        `${label}: must explicitly match SSE paths /api/host/events and /api/chat`,
+      );
+      assert.ok(
+        text.includes("flush_interval -1"),
+        `${label}: SSE proxy routes must set flush_interval -1 for zero-buffer streaming`,
+      );
+    }
+
+    assertSseAndLogHygiene(
+      fs.readFileSync(path.join(DEPLOY_DIR, "docker", "Caddyfile"), "utf8"),
+      "deploy/docker/Caddyfile",
+    );
+
+    const cpDocs = parseYamlDocuments(
+      fs.readFileSync(path.join(DEPLOY_DIR, "k8s", "base", "control-plane.yaml"), "utf8"),
+      "deploy/k8s/base/control-plane.yaml",
+    );
+    const caddyCm = cpDocs.find((d) => d.kind === "ConfigMap" && d.metadata?.name === "caddy-config");
+    assertSseAndLogHygiene(caddyCm.data.Caddyfile, "deploy/k8s/base/control-plane.yaml");
+
+    const tfMain = fs.readFileSync(
+      path.join(TF_DIR, "modules", "omniseed-fleet-k8s", "main.tf"),
+      "utf8",
+    );
+    const tfMatch = /caddyfile = <<-CADDY\n([\s\S]*?)\n  CADDY/.exec(tfMain);
+    assertSseAndLogHygiene(tfMatch[1], "deploy/terraform/modules/omniseed-fleet-k8s/main.tf");
+
+    const { renderCaddyfile, resolveFleetConfig } = await import(path.join(PULUMI_DIR, "src", "k8s.ts"));
+    assertSseAndLogHygiene(
+      renderCaddyfile(resolveFleetConfig("sse-check", { cloud: "kubernetes", publicHost: "app.example.com" })),
+      "deploy/pulumi/src/k8s.ts",
+    );
+  });
 });

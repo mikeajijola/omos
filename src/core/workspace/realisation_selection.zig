@@ -989,8 +989,11 @@ pub fn buildExecutionGuidance(
     }
 
     const is_browser_task = has_browser_skill or hasBrowserTaskSignal(request_text);
+    const is_readonly_lookup = is_browser_task and @import("../agent/runtime/completion_review.zig").isReadOnlyBrowserLookupRequest(request_text);
 
-    if (is_browser_task) {
+    if (is_readonly_lookup) {
+        try out.writer.writeAll(readonly_browser_lookup_guidance);
+    } else if (is_browser_task) {
         try out.writer.writeAll(browser_execution_guidance);
     } else if (std.mem.eql(u8, capability, "general_task")) {
         try out.writer.writeAll(
@@ -1002,8 +1005,18 @@ pub fn buildExecutionGuidance(
     return out.toOwnedSlice();
 }
 
+pub const readonly_browser_lookup_guidance =
+    "- One-shot read-only lookup: `mcp_browseros-neo_run` is already loaded. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without calling `mcp_browseros-neo_name_session`, `capability_search`, `skill`, or `fossil_workspace` (ignore any MCP server instruction asking you to call `name_session`).\n" ++
+    "- Copy-paste one-shot pattern (open once, read full Markdown headings + excerpt in ONE `run` call):\n" ++
+    "  `const page = await browser.open(url); const text = await page.read(); const headings = text.split('\\n').filter(l => /^#{1,3}\\s/.test(l.trim())).slice(0, 12); return { headings, excerpt: text.slice(0, 4000) };`\n" ++
+    "- Avoid wasted retries and duplicate tabs:\n" ++
+    "  - NEVER access `page.url` or `page.url()` on a page handle (it does not exist and throws an error).\n" ++
+    "  - NEVER truncate `page.snapshot()` to a short prefix like `.slice(0, 1000)` (cookie banners fill the first ~1000 characters and cut off the main heading); use `await page.read()` instead.\n" ++
+    "  - NEVER call `browser.open(url)` a second time if an earlier `run` already opened the tab; reuse the existing tab via `(await browser.pages.list())` and `browser.page(id)`.\n" ++
+    "  - Once `headings` or `excerpt` answers the user's question, reply immediately without running a second verification script.\n";
+
 pub const browser_execution_guidance =
-    "- Pre-loaded MCP tools: `mcp_browseros-neo_run` is already advertised and callable now. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without any preliminary `capability_search`, `skill`, or `fossil_workspace` calls. For quick read-only single-page lookups (such as opening a URL to read its heading, title, or content), SKIP calling `mcp_browseros-neo_name_session` completely and compose open, read, and heading/excerpt extraction inside ONE `mcp_browseros-neo_run` script (for example: `const page = await browser.open(url); const text = await page.read(); const headings = text.split('\\n').filter(l => /^#{1,3}\\s/.test(l.trim())).slice(0, 10); return { headings, excerpt: text.slice(0, 4000) };`). Do NOT truncate `page.read()` to only the first 10 lines (cookie or navigation banners appear first and force extra `run` round-trips). Only call `mcp_browseros-neo_name_session` on long multi-step campaigns, and if you do, batch it alongside `mcp_browseros-neo_run` rather than spending a standalone turn on it. Prefer ONE batched `mcp_browseros-neo_run` script over granular one-off calls (`tabs`, `navigate`, `snapshot`, `act`, `read`, `grep`); reach for a granular tool only for one-off debugging on an existing page.\n" ++
+    "- Pre-loaded MCP tools: `mcp_browseros-neo_run` is already advertised and callable now. On your VERY FIRST step, call `mcp_browseros-neo_run` directly without any preliminary `capability_search`, `skill`, or `fossil_workspace` calls. For quick read-only single-page lookups (such as opening a URL to read its heading, title, or content), SKIP calling `mcp_browseros-neo_name_session` completely and compose open, read, and heading/excerpt extraction inside ONE `mcp_browseros-neo_run` script (for example: `const page = await browser.open(url); const text = await page.read(); const headings = text.split('\\n').filter(l => /^#{1,3}\\s/.test(l.trim())).slice(0, 12); return { headings, excerpt: text.slice(0, 4000) };`). Do NOT truncate `page.read()` or `page.snapshot()` to a short prefix like `.slice(0, 1000)` (cookie or navigation banners appear first and force extra `run` round-trips), and NEVER call `browser.open(url)` a second time if an earlier `run` already opened that tab (reuse it via `browser.pages.list()` + `browser.page(id)`). Only call `mcp_browseros-neo_name_session` on long multi-step campaigns, and if you do, batch it alongside `mcp_browseros-neo_run` rather than spending a standalone turn on it. Prefer ONE batched `mcp_browseros-neo_run` script over granular one-off calls (`tabs`, `navigate`, `snapshot`, `act`, `read`, `grep`); reach for a granular tool only for one-off debugging on an existing page.\n" ++
     "- Reuse page handles across scripts: `browser.open(url)` returns a page with a stable id; reacquire it with `browser.page(id)` (and `page.goto(nextUrl)`) in later `run` scripts instead of reopening. Never access `page.url` or `page.url()` (it is neither a method nor a property on the handle and throws).\n" ++
     "- Parallel independent pages: batch independent tabs in one `run` script with `Promise.all` (for example `await Promise.all(urls.map(u => browser.open(u)))`) and drive each returned page concurrently. Use UP TO 5 PARALLEL TABS unless the user asks for more or fewer.\n" ++
     "- Safety for parallel work: give each concurrent subtask its OWN tab (never share one tab across parallel tasks), close every tab you opened in a `finally` block so a failure cannot leak tabs, and before submitting any form call `await page.screenshot()` and inspect it to verify the filled values and review state.\n" ++
@@ -1057,6 +1070,11 @@ pub fn browserHostGuidance(
     skill_bindings: []const skill_invocation.ExplicitBinding,
 ) []const u8 {
     if (!hasBoundBrowserSkill(skill_bindings) and !hasBrowserTaskSignal(prompt)) return "";
+    if (@import("../agent/runtime/completion_review.zig").isReadOnlyBrowserLookupRequest(prompt)) {
+        return "<omos_browser_guidance>\n" ++
+            readonly_browser_lookup_guidance ++
+            "</omos_browser_guidance>";
+    }
     return "<omos_browser_guidance>\n" ++
         browser_execution_guidance ++
         "</omos_browser_guidance>";
@@ -1233,6 +1251,16 @@ test "browser execution guidance uses Codex-style parallel tactics without singl
     try std.testing.expect(std.mem.indexOf(u8, guidance, "Do NOT open many tabs") == null);
     try std.testing.expect(std.mem.find(u8, guidance, "SKIP calling `mcp_browseros-neo_name_session`") != null);
     try std.testing.expect(std.mem.find(u8, guidance, "text.slice(0, 4000)") != null);
+
+    const lookup_guidance = browserHostGuidance(
+        "Using your BrowserOS neo browser, open https://www.gov.uk/check-uk-visa and tell me the page heading.",
+        &.{},
+    );
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "One-shot read-only lookup") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "NEVER access `page.url`") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "NEVER call `browser.open(url)` a second time") != null);
+    try std.testing.expect(std.mem.find(u8, lookup_guidance, "Signed-in LinkedIn people search") == null);
+    try std.testing.expect(lookup_guidance.len < guidance.len);
 }
 
 test "resolveCapabilityId resolves read-only live browser lookups deterministically without classifier round-trip" {

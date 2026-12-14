@@ -10,6 +10,7 @@ const io = @import("../shared/io.zig");
 const routing = @import("request_routing.zig");
 const ollaya_select = @import("ollaya_contract_select.zig");
 const selection = @import("realisation_selection.zig");
+const completion_review = @import("../agent/runtime/completion_review.zig");
 const schemas = @import("../tooling/model_tool_schema.zig");
 
 pub const flag = "OMOS_TOOL_SELECT";
@@ -23,6 +24,17 @@ const core_advisory_tools = [_][]const u8{
     "grep_files",
     "capability_search",
     "skill",
+    "read_tool_result",
+    "classify",
+    "ask_user_question",
+};
+
+const readonly_browser_builtin_tools = [_][]const u8{
+    "workspace_content",
+    "read_file",
+    "glob_files",
+    "grep_files",
+    "capability_search",
     "read_tool_result",
     "classify",
     "ask_user_question",
@@ -109,6 +121,111 @@ pub fn isBrowserToolName(name: []const u8) bool {
         asciiStartsWithIgnoreCase(name, "browseros_neo");
 }
 
+pub fn browserToolAction(name: []const u8) ?[]const u8 {
+    if (!isBrowserToolName(name)) return null;
+    for ([_][]const u8{ "browseros-neo__", "browseros-neo_", "browseros_neo__", "browseros_neo_" }) |marker| {
+        if (std.mem.find(u8, name, marker)) |idx| {
+            const action = name[idx + marker.len ..];
+            if (action.len > 0) return action;
+        }
+    }
+    if (std.mem.findScalarLast(u8, name, '_')) |idx| {
+        if (idx + 1 < name.len) return name[idx + 1 ..];
+    }
+    return null;
+}
+
+pub fn isBrowserNameSessionTool(name: []const u8) bool {
+    const action = browserToolAction(name) orelse return false;
+    return std.ascii.eqlIgnoreCase(action, "name_session");
+}
+
+pub fn isBrowserRunTool(name: []const u8) bool {
+    const action = browserToolAction(name) orelse return false;
+    return std.ascii.eqlIgnoreCase(action, "run");
+}
+
+fn hasExplicitHttpUrl(prompt: []const u8) bool {
+    const clean = routing.userRequestText(prompt);
+    const effective = if (clean.len > 0) clean else prompt;
+    var it = std.mem.tokenizeAny(u8, effective, " \t\r\n");
+    while (it.next()) |raw| {
+        const trimmed = std.mem.trim(u8, raw, "()[]{}<>\"'`,.;:!?");
+        if (trimmed.len >= 7 and std.ascii.eqlIgnoreCase(trimmed[0..7], "http://")) return true;
+        if (trimmed.len >= 8 and std.ascii.eqlIgnoreCase(trimmed[0..8], "https://")) return true;
+        if (trimmed.len >= 4 and std.ascii.eqlIgnoreCase(trimmed[0..4], "www.")) return true;
+    }
+    return false;
+}
+
+fn isReadOnlyBrowserBuiltinTool(name: []const u8) bool {
+    for (readonly_browser_builtin_tools) |allowed| {
+        if (std.mem.eql(u8, name, allowed)) return true;
+    }
+    return false;
+}
+
+fn requiresCodingOrMutatingTool(required_tools: []const []const u8) bool {
+    for (required_tools) |raw| {
+        const canonical = selection.canonicalToolName(raw);
+        if (std.mem.eql(u8, canonical, "shell") or
+            std.mem.eql(u8, canonical, "edit_file") or
+            std.mem.eql(u8, canonical, "write_file") or
+            std.mem.eql(u8, canonical, "subagent"))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Returns true when a `work` turn is a strictly read-only single-page browser
+/// URL lookup where heavy coding/mutation built-ins and non-essential browser
+/// tools (such as `name_session`, `act`, `upload`, `pdf`) can be pruned safely.
+pub fn isReadOnlyBrowserUrlLookupWork(
+    capability_id: ?[]const u8,
+    prompt: []const u8,
+    required_tools: []const []const u8,
+) bool {
+    if (!completion_review.isReadOnlyBrowserLookupRequest(prompt)) return false;
+    if (!hasExplicitHttpUrl(prompt)) return false;
+    if (capability_id) |raw_id| {
+        const id = std.mem.trim(u8, raw_id, " \t\r\n");
+        if (id.len > 0 and capabilityIdHasCodingToken(id)) return false;
+    }
+    if (requiresCodingOrMutatingTool(required_tools)) return false;
+    return true;
+}
+
+/// Returns true when a dynamic browser tool should stay advertised on a
+/// strictly read-only browser URL lookup turn. When `has_run_tool` is true,
+/// keeps only `run`, `read_output`, `request_human_help`, and `await_human_help`
+/// (plus any explicitly required tools) so the model executes in one batched
+/// `run` script and never wastes a round-trip on `name_session`.
+pub fn isReadOnlyBrowserLookupDynamicTool(
+    tool_name: []const u8,
+    required_tools: []const []const u8,
+    has_run_tool: bool,
+) bool {
+    if (isRequiredTool(required_tools, tool_name)) return true;
+    const action = browserToolAction(tool_name) orelse return false;
+    if (std.ascii.eqlIgnoreCase(action, "name_session")) return false;
+    if (std.ascii.eqlIgnoreCase(action, "run") or
+        std.ascii.eqlIgnoreCase(action, "read_output") or
+        std.ascii.eqlIgnoreCase(action, "request_human_help") or
+        std.ascii.eqlIgnoreCase(action, "await_human_help"))
+    {
+        return true;
+    }
+    if (has_run_tool) return false;
+    return std.ascii.eqlIgnoreCase(action, "tabs") or
+        std.ascii.eqlIgnoreCase(action, "navigate") or
+        std.ascii.eqlIgnoreCase(action, "read") or
+        std.ascii.eqlIgnoreCase(action, "snapshot") or
+        std.ascii.eqlIgnoreCase(action, "grep") or
+        std.ascii.eqlIgnoreCase(action, "wait");
+}
+
 fn requiresCodingOrBrowserTool(required_tools: []const []const u8) bool {
     for (required_tools) |raw| {
         const canonical = selection.canonicalToolName(raw);
@@ -152,8 +269,10 @@ pub fn isToolAllowedForRoute(
     return switch (route) {
         .conversation => false,
         .retrieval => routing.readTool(tool_name) or
-            (selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name)),
-        .work => if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
+            (selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name)),
+        .work => if (isReadOnlyBrowserUrlLookupWork(capability_id, prompt, required_tools))
+            isReadOnlyBrowserBuiltinTool(tool_name) or isRequiredTool(required_tools, tool_name) or (isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name))
+        else if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
             isCoreAdvisoryTool(tool_name) or isRequiredTool(required_tools, tool_name)
         else
             true,
@@ -168,13 +287,26 @@ pub fn shouldKeepDynamicTool(
     required_tools: []const []const u8,
     tool_name: []const u8,
 ) bool {
+    return shouldKeepDynamicToolWithRunHint(route, capability_id, prompt, required_tools, tool_name, false);
+}
+
+pub fn shouldKeepDynamicToolWithRunHint(
+    route: routing.Route,
+    capability_id: ?[]const u8,
+    prompt: []const u8,
+    required_tools: []const []const u8,
+    tool_name: []const u8,
+    has_run_tool: bool,
+) bool {
     return switch (route) {
         .conversation => false,
-        .retrieval => selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name),
-        .work => if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
+        .retrieval => selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name),
+        .work => if (isReadOnlyBrowserUrlLookupWork(capability_id, prompt, required_tools))
+            isReadOnlyBrowserLookupDynamicTool(tool_name, required_tools, has_run_tool)
+        else if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
             isRequiredTool(required_tools, tool_name)
         else
-            true,
+            !(completion_review.isReadOnlyBrowserLookupRequest(prompt) and isBrowserNameSessionTool(tool_name) and !isRequiredTool(required_tools, tool_name)),
         .unresolved => true,
     };
 }
@@ -200,7 +332,8 @@ pub fn pruneForRoute(
         };
     }
 
-    if (route == .unresolved or (route == .work and !shouldPruneWorkCapability(capability_id, prompt, required_tools))) {
+    const prune_work = route == .work and (shouldPruneWorkCapability(capability_id, prompt, required_tools) or isReadOnlyBrowserUrlLookupWork(capability_id, prompt, required_tools));
+    if (route == .unresolved or (route == .work and !prune_work)) {
         return .{
             .advertised_names = advertised_names,
             .advertised_functions = advertised_functions,
@@ -459,4 +592,66 @@ test "tool_select preserves browseros-neo MCP tools on work and retrieval browse
         try std.testing.expect(shouldKeepDynamicTool(.retrieval, null, ret_prompt, &.{}, tool));
     }
     try std.testing.expect(!shouldKeepDynamicTool(.retrieval, null, ret_prompt, &.{}, "mcp_unrelated_tool"));
+}
+
+test "tool_select prunes name_session and heavy tools on read-only browser URL lookup work" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const all_names = [_][]const u8{
+        "classify",
+        "workspace_content",
+        "read_tool_result",
+        "capability_search",
+        "skill",
+        "fossil_workspace",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "glob_files",
+        "grep_files",
+        "shell",
+        "subagent",
+        "web_fetch",
+        "web_search",
+        "install_skill",
+        "vision",
+        "ask_user_question",
+    };
+    var all_funcs: [all_names.len]schemas.FunctionSchema = undefined;
+    for (all_names, 0..) |name, i| {
+        all_funcs[i] = .{ .name = name, .description = name, .input_schema = .{} };
+    }
+
+    const lookup_prompt = "Using your BrowserOS neo browser, open https://www.gov.uk/check-uk-visa and tell me the page heading.";
+    const res = try pruneForRoute(alloc, .work, "general_task", lookup_prompt, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(res.pruned);
+    inline for (.{ "read_tool_result", "capability_search", "ask_user_question" }) |kept| {
+        try std.testing.expect(containsName(res.advertised_names, kept));
+    }
+    inline for (.{ "shell", "write_file", "edit_file", "subagent", "fossil_workspace", "web_fetch", "web_search", "install_skill", "vision", "skill" }) |dropped| {
+        try std.testing.expect(!containsName(res.advertised_names, dropped));
+    }
+
+    // With `run` present, dynamic browser tools narrow to `run`, `read_output`, and human-help only.
+    try std.testing.expect(shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_run", true));
+    try std.testing.expect(shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_read_output", true));
+    try std.testing.expect(!shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_name_session", true));
+    try std.testing.expect(!shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_act", true));
+    try std.testing.expect(!shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_tabs", true));
+    try std.testing.expect(!shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_snapshot", true));
+
+    // Without `run`, granular read-only tools remain available, while `name_session` and `act` stay dropped.
+    try std.testing.expect(shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_read", false));
+    try std.testing.expect(shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_tabs", false));
+    try std.testing.expect(!shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_name_session", false));
+    try std.testing.expect(!shouldKeepDynamicToolWithRunHint(.work, "general_task", lookup_prompt, &.{}, "mcp_browseros-neo_act", false));
+
+    // Mutating/deliverable browser prompts keep the full browser toolset.
+    const form_prompt = "Using BrowserOS neo, open https://example.com/apply and submit the application form.";
+    const form_res = try pruneForRoute(alloc, .work, "general_task", form_prompt, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(!form_res.pruned);
+    try std.testing.expect(shouldKeepDynamicToolWithRunHint(.work, "general_task", form_prompt, &.{}, "mcp_browseros-neo_act", true));
+    try std.testing.expect(shouldKeepDynamicToolWithRunHint(.work, "general_task", form_prompt, &.{}, "mcp_browseros-neo_name_session", true));
 }

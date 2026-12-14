@@ -25,7 +25,7 @@ import {
   type LocalRecognition,
   type VoiceBrowser,
 } from "@/lib/voice/local";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   ArrowUp,
@@ -52,6 +52,11 @@ import {
   Zap,
 } from "lucide-react";
 import { streamTextBatcher } from "@/lib/chat/stream-text";
+import {
+  COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+  createOptimisticTurnGuard,
+  resizeComposerTextarea,
+} from "@/lib/chat/composer-helpers";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { EveOrb, useSessionIdentity } from "@/components/layout/app-shell";
 import { GenerativeUI } from "@/components/generative-ui/registry";
@@ -380,9 +385,32 @@ export function ChatExperience({
   }
   const end = useRef<HTMLDivElement>(null);
   const transcript = useRef<HTMLDivElement>(null);
+  const composerTextarea = useRef<HTMLTextAreaElement>(null);
   const following = useRef(true);
-  const abort = useRef<AbortController | null>(null);
+  const turnGuard = useRef(createOptimisticTurnGuard());
   const recognition = useRef<LocalRecognition | null>(null);
+  const syncComposerHeight = () => {
+    const el = composerTextarea.current;
+    if (!el) return;
+    let minHeight =
+      typeof window !== "undefined" && window.innerWidth <= 700 ? 65 : 76;
+    try {
+      const parsed = Number.parseFloat(window.getComputedStyle(el).minHeight);
+      if (Number.isFinite(parsed) && parsed > 0) minHeight = parsed;
+    } catch {}
+    resizeComposerTextarea(el, {
+      minHeight,
+      maxHeight: COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+    });
+  };
+  useLayoutEffect(() => {
+    syncComposerHeight();
+  }, [input]);
+  useEffect(() => {
+    const handleResize = () => syncComposerHeight();
+    window.addEventListener("resize", handleResize);
+    return () => window.removeEventListener("resize", handleResize);
+  }, []);
   const [copied, setCopied] = useState("");
   const lastPromptRef = useRef("");
   const [turnStartedAt, setTurnStartedAt] = useState<number | null>(null);
@@ -591,7 +619,7 @@ export function ChatExperience({
       for (const controller of uploadRequests.current.values())
         controller.abort();
       uploadRequests.current.clear();
-      abort.current?.abort();
+      turnGuard.current.reset();
       voiceRequest.current += 1;
       recognition.current?.stop();
       if ("speechSynthesis" in window) window.speechSynthesis.cancel();
@@ -680,7 +708,7 @@ export function ChatExperience({
         createdAt: new Date().toISOString(),
       },
     ]);
-    abort.current = new AbortController();
+    const turn = turnGuard.current.beginTurn(user.id);
     try {
       const response = await companyFetch("/api/chat", {
         method: "POST",
@@ -692,18 +720,23 @@ export function ChatExperience({
           modelId,
           attachmentIds: sentAttachments.map((item) => item.id),
         }),
-        signal: abort.current.signal,
+        signal: turn.controller.signal,
       });
-      await consume(response, assistantId);
+      await consume(response, assistantId, turn.epoch);
     } catch (e) {
-      if (epoch !== routeEpoch.current) return;
+      if (epoch !== routeEpoch.current || !turnGuard.current.isCurrent(turn.epoch))
+        return;
       if (e instanceof Error && e.name === "AbortError") setStatus("Stopped");
       else
         setError(
           e instanceof Error ? e.message : `Unable to reach ${assistantName}`,
         );
     } finally {
-      if (epoch === routeEpoch.current) {
+      turnGuard.current.finishTurn(turn.epoch, turn.controller);
+      if (
+        epoch === routeEpoch.current &&
+        turnGuard.current.isCurrent(turn.epoch)
+      ) {
         setBusy(false);
         notifyConversationsUpdated({
           conversationId: currentId.current,
@@ -724,8 +757,16 @@ export function ChatExperience({
     window.addEventListener("omos:send-message", requested);
     return () => window.removeEventListener("omos:send-message", requested);
   }, [busy, modelId, modelReady, loading]);
-  async function consume(response: Response, assistantId: string) {
+  async function consume(
+    response: Response,
+    assistantId: string,
+    turnEpoch: number,
+  ) {
     const epoch = routeEpoch.current;
+    const isStale = (eventTurnId?: string | null) =>
+      epoch !== routeEpoch.current ||
+      !turnGuard.current.isCurrent(turnEpoch, eventTurnId);
+    if (isStale()) return;
     if (!response.ok) {
       const d = await response.json();
       throw new Error(
@@ -741,7 +782,7 @@ export function ChatExperience({
     let waiting = false;
     let activityConversationId = currentId.current;
     const text = streamTextBatcher((id, value) => {
-      if (epoch !== routeEpoch.current) return;
+      if (isStale()) return;
       setMessages((messages) =>
         messages.map((message) =>
           message.id === id
@@ -751,13 +792,25 @@ export function ChatExperience({
       );
     });
     const handle = (line: string) => {
-      if (epoch !== routeEpoch.current) return;
+      if (isStale()) return;
       if (!line.startsWith("data:")) return;
       const raw = line.slice(5).trim();
       if (!raw || raw === "[DONE]") return;
       const event = JSON.parse(raw);
-      if (event.type !== "text") text.flush();
       const d = event.data;
+      const eventTurnId =
+        typeof d?.turnId === "string" ? d.turnId : null;
+      if (isStale(eventTurnId)) return;
+      if (event.type === "turn_accepted") {
+        if (eventTurnId) turnGuard.current.bindTurnId(turnEpoch, eventTurnId);
+        if (d?.conversationId && !currentId.current) {
+          activityConversationId = d.conversationId;
+          currentId.current = d.conversationId;
+          setClassifiedConversation(d.conversationId);
+        }
+        return;
+      }
+      if (event.type !== "text") text.flush();
       if (event.type === "ui.activity") {
         activityConversationId ??= d?.conversationId;
         window.dispatchEvent(
@@ -765,6 +818,7 @@ export function ChatExperience({
         );
       }
       if (event.type === "session" && d?.conversationId) {
+        if (eventTurnId) turnGuard.current.bindTurnId(turnEpoch, eventTurnId);
         activityConversationId = d.conversationId;
         currentId.current = d.conversationId;
         setClassifiedConversation(d.conversationId);
@@ -909,18 +963,30 @@ export function ChatExperience({
     };
     try {
       while (true) {
+        if (isStale()) {
+          await reader.cancel().catch(() => {});
+          return;
+        }
         const { done, value } = await reader.read();
-        if (epoch !== routeEpoch.current) {
-          await reader.cancel();
+        if (isStale()) {
+          await reader.cancel().catch(() => {});
           return;
         }
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
-        for (const line of lines) handle(line);
+        for (const line of lines) {
+          if (isStale()) {
+            await reader.cancel().catch(() => {});
+            return;
+          }
+          handle(line);
+        }
       }
+      if (isStale()) return;
       if (buffer) handle(buffer);
+      if (isStale()) return;
       if (!complete && !waiting)
         setError(
           "The connection ended early. Your saved work is available in Work.",
@@ -928,39 +994,49 @@ export function ChatExperience({
       if (complete)
         setStatus(waiting ? "Waiting for your decision" : "Completed");
     } finally {
-      if (activityConversationId)
-        window.dispatchEvent(
-          new CustomEvent("omniseed:ui-activity-disconnected", {
-            detail: { conversationId: activityConversationId },
-          }),
-        );
-      if (epoch === routeEpoch.current) text.flush();
-      else text.cancel();
+      if (!isStale()) {
+        if (activityConversationId)
+          window.dispatchEvent(
+            new CustomEvent("omniseed:ui-activity-disconnected", {
+              detail: { conversationId: activityConversationId },
+            }),
+          );
+        text.flush();
+      } else {
+        text.cancel();
+      }
       reader.releaseLock();
     }
   }
   async function resume(id: string) {
     const epoch = routeEpoch.current;
-    abort.current = new AbortController();
+    const turn = turnGuard.current.beginTurn(null);
     setBusy(true);
     try {
       await consume(
         await companyFetch(
           `/api/chat?conversationId=${encodeURIComponent(id)}`,
           {
-            signal: abort.current.signal,
+            signal: turn.controller.signal,
           },
         ),
         "",
+        turn.epoch,
       );
     } catch (e) {
       if (
         epoch === routeEpoch.current &&
+        turnGuard.current.isCurrent(turn.epoch) &&
         !(e instanceof Error && e.name === "AbortError")
       )
         setError(e instanceof Error ? e.message : "Could not reconnect");
     } finally {
-      if (epoch === routeEpoch.current) setBusy(false);
+      turnGuard.current.finishTurn(turn.epoch, turn.controller);
+      if (
+        epoch === routeEpoch.current &&
+        turnGuard.current.isCurrent(turn.epoch)
+      )
+        setBusy(false);
     }
   }
   useEffect(() => {
@@ -987,6 +1063,8 @@ export function ChatExperience({
     };
   }, [pendingRequests.length, busy]);
   async function respond(requestId: string, optionId?: string) {
+    const epoch = routeEpoch.current;
+    const turn = turnGuard.current.beginTurn(null);
     setBusy(true);
     setError("");
     const assistantId = crypto.randomUUID();
@@ -1001,6 +1079,7 @@ export function ChatExperience({
             controlOperation: "resume",
             objectiveId: request.browserControl.objectiveId,
           }),
+          signal: turn.controller.signal,
         });
         if (!response.ok)
           throw new Error(
@@ -1018,6 +1097,7 @@ export function ChatExperience({
           optionId,
           text: optionId ? undefined : answer,
         }),
+        signal: turn.controller.signal,
       });
       if (response.status === 404 || response.status === 409) {
         // Another tab or the browser toolbar may already have resolved it.
@@ -1038,11 +1118,17 @@ export function ChatExperience({
           createdAt: new Date().toISOString(),
         },
       ]);
-      await consume(response, assistantId);
-      setAnswer("");
+      await consume(response, assistantId, turn.epoch);
+      if (turnGuard.current.isCurrent(turn.epoch)) setAnswer("");
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not send decision");
+      if (
+        epoch === routeEpoch.current &&
+        turnGuard.current.isCurrent(turn.epoch) &&
+        !(e instanceof Error && e.name === "AbortError")
+      )
+        setError(e instanceof Error ? e.message : "Could not send decision");
     } finally {
+      turnGuard.current.finishTurn(turn.epoch, turn.controller);
       setMessages((m) =>
         m.filter(
           (message) =>
@@ -1051,24 +1137,62 @@ export function ChatExperience({
             message.components.length,
         ),
       );
-      setBusy(false);
+      if (
+        epoch === routeEpoch.current &&
+        turnGuard.current.isCurrent(turn.epoch)
+      )
+        setBusy(false);
     }
   }
-  async function cancel() {
-    try {
-      const response = await companyFetch("/api/chat/cancel", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversationId: currentId.current }),
-      });
-      if (!response.ok) throw new Error((await response.json()).error);
-      setStatus("Stopping the native agent");
-      setStatus("Stopped");
-    } catch (e) {
-      setError(
-        e instanceof Error ? e.message : `Could not stop ${assistantName}`,
+  function cancel() {
+    const conversationToCancel = currentId.current;
+    const { abortedTurnId, nextEpoch } =
+      turnGuard.current.abortOptimistically();
+
+    // Optimistically re-enable the composer and clear busy state immediately
+    // while server-side cancellation runs in the background.
+    setBusy(false);
+    setPendingRequests([]);
+    setStatus("Stopped");
+    setError("");
+    if (conversationToCancel) {
+      window.dispatchEvent(
+        new CustomEvent("omniseed:ui-activity-disconnected", {
+          detail: { conversationId: conversationToCancel },
+        }),
       );
     }
+    notifyConversationsUpdated({
+      conversationId: conversationToCancel,
+      active: false,
+    });
+
+    const cancelPayload: Record<string, string> = {};
+    if (conversationToCancel) {
+      cancelPayload.conversationId = conversationToCancel;
+    }
+    if (abortedTurnId) {
+      cancelPayload.turnId = abortedTurnId;
+    }
+    void companyFetch("/api/chat/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cancelPayload),
+    })
+      .then(async (response) => {
+        if (response.ok || response.status === 404 || response.status === 409) {
+          return;
+        }
+        const data = await response.json().catch(() => ({}));
+        const message = String(data?.error || "");
+        if (/no active turn/i.test(message)) return;
+        if (turnGuard.current.getEpoch() === nextEpoch && message) {
+          setError(message);
+        }
+      })
+      .catch(() => {
+        // Keep the composer usable even if the background cancel request drops.
+      });
   }
   async function voice() {
     if (listening) {
@@ -2372,6 +2496,7 @@ export function ChatExperience({
                               count={0}
                               element={
                                 <textarea
+                                  ref={composerTextarea}
                                   aria-label={`Message ${assistantName}`}
                                   placeholder={
                                     listening

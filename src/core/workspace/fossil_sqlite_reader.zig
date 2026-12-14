@@ -162,6 +162,32 @@ pub const Db = struct {
         return resolved.uuid;
     }
 
+    /// Return the active Fossil branch name for a check-in UUID (e.g. `"trunk"`
+    /// or `"task/<id>"`), or null if no active branch tag is recorded.
+    pub fn branchForCheckin(self: *Db, alloc: Allocator, uuid: []const u8) !?[]u8 {
+        const rid = (try self.findRidByExactUuid(uuid)) orelse return null;
+        const sql =
+            "SELECT tx.value FROM tagxref tx " ++
+            "JOIN tag t ON t.tagid = tx.tagid " ++
+            "WHERE tx.rid = ?1 AND t.tagname = 'branch' AND tx.tagtype > 0 " ++
+            "ORDER BY tx.mtime DESC LIMIT 1;";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.handle, sql.ptr, @intCast(sql.len), &stmt, null) != c.SQLITE_OK) {
+            return error.SqlitePrepareFailed;
+        }
+        const prepared = stmt orelse return error.SqlitePrepareFailed;
+        defer _ = c.sqlite3_finalize(prepared);
+        if (c.sqlite3_bind_int64(prepared, 1, rid) != c.SQLITE_OK) return error.SqliteBindFailed;
+        const rc = c.sqlite3_step(prepared);
+        if (rc == c.SQLITE_DONE) return null;
+        if (rc != c.SQLITE_ROW) return error.SqliteStepFailed;
+        if (c.sqlite3_column_type(prepared, 0) != c.SQLITE_TEXT) return null;
+        const ptr = c.sqlite3_column_text(prepared, 0) orelse return null;
+        const len: usize = @intCast(@max(c.sqlite3_column_bytes(prepared, 0), 0));
+        if (len == 0) return null;
+        return try alloc.dupe(u8, ptr[0..len]);
+    }
+
     pub fn readResolvedManifest(self: *Db, alloc: Allocator, rev_or_branch: []const u8) ![]const fossil_manifest.File {
         var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena_state.deinit();
@@ -240,6 +266,69 @@ pub const Db = struct {
         return .{ .db = self, .artifacts = artifacts };
     }
 
+    const RawManifestFileLookup = union(enum) {
+        found: []const u8,
+        deleted,
+        not_present,
+    };
+
+    fn rawManifestCards(raw: []const u8) ?[]const u8 {
+        if (!std.mem.startsWith(u8, raw, "-----BEGIN PGP SIGNED MESSAGE-----\n")) return raw;
+        const header_end = std.mem.find(u8, raw, "\n\n") orelse return null;
+        const payload = raw[header_end + 2 ..];
+        const sig_end = std.mem.find(u8, payload, "-----BEGIN PGP SIGNATURE-----") orelse return null;
+        return payload[0..sig_end];
+    }
+
+    fn rawManifestBaseline(raw: []const u8) ?[]const u8 {
+        const body = rawManifestCards(raw) orelse return null;
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            if (line.len >= 3 and line[0] == 'B' and line[1] == ' ') {
+                const candidate = line[2..];
+                if (fossil_manifest.validHash(candidate)) return candidate;
+            }
+            // B-cards always precede all other cards in Fossil manifests.
+            return null;
+        }
+        return null;
+    }
+
+    fn scanRawManifestForPath(raw: []const u8, file_path: []const u8) ?RawManifestFileLookup {
+        const body = rawManifestCards(raw) orelse return null;
+        var lines = std.mem.splitScalar(u8, body, '\n');
+        while (lines.next()) |line| {
+            if (line.len < 3 or line[0] != 'F' or line[1] != ' ') continue;
+            var words = std.mem.tokenizeScalar(u8, line[2..], ' ');
+            const raw_name = words.next() orelse return null;
+            var decoded_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const entry_path = if (std.mem.findScalar(u8, raw_name, '\\') == null)
+                raw_name
+            else blk: {
+                var len: usize = 0;
+                var idx: usize = 0;
+                while (idx < raw_name.len) : (idx += 1) {
+                    if (len >= decoded_buf.len) return null;
+                    if (raw_name[idx] == '\\') {
+                        idx += 1;
+                        if (idx >= raw_name.len or raw_name[idx] != 's') return null;
+                        decoded_buf[len] = ' ';
+                    } else {
+                        decoded_buf[len] = raw_name[idx];
+                    }
+                    len += 1;
+                }
+                break :blk decoded_buf[0..len];
+            };
+            if (!std.mem.eql(u8, entry_path, file_path)) continue;
+            const art_hash = words.next() orelse return .deleted;
+            if (!fossil_manifest.validHash(art_hash)) return null;
+            return .{ .found = art_hash };
+        }
+        return .not_present;
+    }
+
     /// Reconstruct and return the raw bytes of `file_path` at `rev_or_branch`.
     /// Equivalent to `fossil cat -r <rev_or_branch> <file_path>`.
     pub fn readFileAtRevision(
@@ -250,7 +339,35 @@ pub const Db = struct {
     ) ![]u8 {
         var arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena_state.deinit();
-        const rev_index = try self.indexRevision(arena_state.allocator(), rev_or_branch);
+        const arena = arena_state.allocator();
+
+        const checkin_ref = try self.resolveCheckin(arena, rev_or_branch);
+        const manifest_bytes = try self.reconstructRid(arena, checkin_ref.rid);
+        if (scanRawManifestForPath(manifest_bytes, file_path)) |lookup| {
+            const artifact_uuid: []const u8 = switch (lookup) {
+                .found => |uuid| uuid,
+                .deleted => return error.FileNotFoundInRevision,
+                .not_present => blk: {
+                    const baseline_uuid = rawManifestBaseline(manifest_bytes) orelse return error.FileNotFoundInRevision;
+                    const baseline_rid = (try self.findRidByExactUuid(baseline_uuid)) orelse return error.MissingBaselineManifest;
+                    const baseline_bytes = try self.reconstructRid(arena, baseline_rid);
+                    const base_lookup = scanRawManifestForPath(baseline_bytes, file_path) orelse {
+                        const rev_index = try self.indexRevision(arena, rev_or_branch);
+                        return rev_index.readFile(alloc, file_path);
+                    };
+                    break :blk switch (base_lookup) {
+                        .found => |uuid| uuid,
+                        .deleted, .not_present => return error.FileNotFoundInRevision,
+                    };
+                },
+            };
+            const artifact_rid = (try self.findRidByExactUuid(artifact_uuid)) orelse return error.MissingArtifact;
+            const content = try self.reconstructRid(alloc, artifact_rid);
+            errdefer alloc.free(content);
+            try fossil_manifest.verifyObject(artifact_uuid, content);
+            return content;
+        }
+        const rev_index = try self.indexRevision(arena, rev_or_branch);
         return rev_index.readFile(alloc, file_path);
     }
 

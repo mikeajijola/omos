@@ -113,8 +113,25 @@ pub const AlwaysLoaded = struct {
         std.mem.sort(PendingTool, b.pending.items, {}, lessPending);
         var selected: std.ArrayList(tool_mcp_runtime.SelectedTool) = .empty;
         errdefer selected.deinit(alloc);
+        var emitted_instructions: std.ArrayList([]const u8) = .empty;
+        defer emitted_instructions.deinit(alloc);
         for (b.pending.items) |item| {
-            var projection = try project(alloc, item.tool, item.server_instructions, item.limits);
+            const raw_instructions = item.server_instructions;
+            const instruction_limit = item.limits.mcp_server_instructions_bytes;
+            const observed_instructions = if (raw_instructions) |value| value.len else 0;
+            if (observed_instructions > instruction_limit.effectiveBytes()) {
+                b.omitted += 1;
+                continue;
+            }
+            const already_emitted = if (raw_instructions) |text| blk: {
+                if (text.len == 0) break :blk false;
+                for (emitted_instructions.items) |prev| {
+                    if (std.mem.eql(u8, prev, text)) break :blk true;
+                }
+                break :blk false;
+            } else false;
+            const effective_instructions: ?[]const u8 = if (already_emitted) null else raw_instructions;
+            var projection = try project(alloc, item.tool, effective_instructions, item.limits);
             const payload = switch (projection) {
                 .selected, .rejected => |value| value,
             };
@@ -132,6 +149,9 @@ pub const AlwaysLoaded = struct {
                 .schema_json = payload.model_output,
                 .mcp_binding = item.binding,
             });
+            if (effective_instructions) |text| {
+                if (text.len > 0) try emitted_instructions.append(alloc, text);
+            }
             b.remaining -|= payload.model_output.len;
         }
         const notice = if (b.omitted > 0) try alloc.print(
@@ -324,4 +344,52 @@ test "discovery description cap exempts pinned tools only" {
     };
     try std.testing.expect(discoveryDescriptionLimit(run_tool, limits).effectiveBytes() > 11 * 1024);
     try std.testing.expectEqual(limits.mcp_description_bytes.effectiveBytes(), discoveryDescriptionLimit(other, limits).effectiveBytes());
+}
+
+test "AlwaysLoaded emits shared server instructions once per batch instead of repeating on every tool" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const limits: context_limits.Values = .{};
+    const shared_instructions = "Shared browser server manual with long operational notes.";
+
+    const run_tool: McpTool = .{
+        .original_name = "run",
+        .prefixed_name = try alloc.dupe(u8, "mcp_browseros-neo_run"),
+        .description = try alloc.dupe(u8, "Run a browser script."),
+        .input_schema_json = try alloc.dupe(u8, "{}"),
+        .tags = &.{},
+    };
+    const tabs_tool: McpTool = .{
+        .original_name = "tabs",
+        .prefixed_name = try alloc.dupe(u8, "mcp_browseros-neo_tabs"),
+        .description = try alloc.dupe(u8, "List or open tabs."),
+        .input_schema_json = try alloc.dupe(u8, "{}"),
+        .tags = &.{},
+    };
+    const snapshot_tool: McpTool = .{
+        .original_name = "snapshot",
+        .prefixed_name = try alloc.dupe(u8, "mcp_browseros-neo_snapshot"),
+        .description = try alloc.dupe(u8, "Inspect page accessibility tree."),
+        .input_schema_json = try alloc.dupe(u8, "{}"),
+        .tags = &.{},
+    };
+
+    var loaded = AlwaysLoaded.init(limits);
+    defer loaded.deinit(alloc);
+    try loaded.addWithExplicit(alloc, tabs_tool, shared_instructions, undefined, limits, true);
+    try loaded.addWithExplicit(alloc, run_tool, shared_instructions, undefined, limits, true);
+    try loaded.addWithExplicit(alloc, snapshot_tool, shared_instructions, undefined, limits, true);
+
+    var result = try loaded.finish(alloc);
+    defer result.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 3), result.tools.len);
+    // Pinned `run` sorts first and carries the single copy of server instructions.
+    try std.testing.expectEqualStrings("mcp_browseros-neo_run", result.tools[0].name);
+    try std.testing.expect(std.mem.find(u8, result.tools[0].schema_json, shared_instructions) != null);
+    try std.testing.expect(std.mem.find(u8, result.tools[1].schema_json, shared_instructions) == null);
+    try std.testing.expect(std.mem.find(u8, result.tools[2].schema_json, shared_instructions) == null);
+    try std.testing.expect(std.mem.find(u8, result.tools[1].schema_json, "Inspect page accessibility tree.") != null);
+    try std.testing.expect(std.mem.find(u8, result.tools[2].schema_json, "List or open tabs.") != null);
 }

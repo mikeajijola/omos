@@ -1015,6 +1015,7 @@ fn isDeliverableOrMutationWord(word: []const u8) bool {
         "send",
         "post",
         "fill",
+        "click",
         "upload",
         "download",
         "export",
@@ -1117,7 +1118,8 @@ pub fn isReadOnlyBrowserLookupRequest(prompt: []const u8) bool {
 /// - no user steering/amendment occurred in the turn,
 /// - every tool call in the turn was strictly read-only (zero workspace or
 ///   external mutations), and
-/// - at least one browser tool call succeeded with non-empty output.
+/// - at least one browser tool call succeeded with non-empty output after any
+///   recovered transient read-only browser error (zero unrecovered failures).
 pub fn canFastVerifyReadOnlyBrowserLookup(
     prompt: []const u8,
     candidate: []const u8,
@@ -1130,7 +1132,8 @@ pub fn canFastVerifyReadOnlyBrowserLookup(
     const tool_select = @import("../../workspace/tool_select.zig");
 
     var saw_browser_call = false;
-    var saw_browser_success = false;
+    var last_browser_success_index: ?usize = null;
+    var last_failure_index: ?usize = null;
     for (messages, 0..) |message, index| {
         if (message.role == .user and (message.context_origin == .user_turn or message.restored_steering)) {
             return false;
@@ -1148,7 +1151,6 @@ pub fn canFastVerifyReadOnlyBrowserLookup(
         }
         if (message.role == .tool) {
             if (message.permission_feedback) return false;
-            if (message.tool_result_status != .success) return false;
             var tool_name = message.tool_name;
             if (message.tool_call_id) |call_id| {
                 for (messages[0..index]) |prev| {
@@ -1159,15 +1161,25 @@ pub fn canFastVerifyReadOnlyBrowserLookup(
                     }
                 }
             }
-            if (tool_name) |name| {
-                if (tool_select.isBrowserToolName(name)) {
-                    const body = std.mem.trim(u8, message.content orelse "", " \t\r\n");
-                    if (body.len > 0) saw_browser_success = true;
-                }
+            const is_browser_tool = if (tool_name) |name| tool_select.isBrowserToolName(name) else false;
+            if (message.tool_result_status != .success) {
+                // Only transient read-only browser errors that are superseded
+                // by a later successful read-only browser call may fast-verify.
+                if (!is_browser_tool) return false;
+                last_failure_index = index;
+                continue;
+            }
+            if (is_browser_tool) {
+                const body = std.mem.trim(u8, message.content orelse "", " \t\r\n");
+                if (body.len > 0) last_browser_success_index = index;
             }
         }
     }
-    return saw_browser_call and saw_browser_success;
+    const success_index = last_browser_success_index orelse return false;
+    if (last_failure_index) |fail_index| {
+        if (success_index <= fail_index) return false;
+    }
+    return saw_browser_call;
 }
 
 test "read-only browser lookup predicate allows pure lookups and rejects deliverable or mutating requests" {
@@ -1255,4 +1267,68 @@ test "canFastVerifyReadOnlyBrowserLookup requires read-only browser success and 
     // Empty candidate or zero browser evidence disqualifies fast verify.
     try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(prompt, "   ", &readonly_run_messages));
     try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(prompt, candidate, &.{}));
+
+    // A transient read-only browser script error recovered by a subsequent
+    // successful read-only browser run qualifies for fast verify.
+    const recovered_browser_messages = [_]types.ChatMessage{
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "c1", .name = "mcp_browseros-neo_run", .arguments_json = "{\"code\":\"const page = await browser.open('https://www.gov.uk/check-uk-visa'); const snap = await page.snapshot(); return { url: page.url, snapshot: snap.text };\"}" },
+            },
+        },
+        .{
+            .role = .tool,
+            .tool_call_id = "c1",
+            .tool_name = "mcp_browseros-neo_run",
+            .tool_result_status = .failure,
+            .content = "error: page.url is not a method of the page handle.",
+        },
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "c2", .name = "mcp_browseros-neo_run", .arguments_json = "{\"code\":\"const page = await browser.open('https://www.gov.uk/check-uk-visa'); const text = await page.read(); return { text };\"}" },
+            },
+        },
+        .{
+            .role = .tool,
+            .tool_call_id = "c2",
+            .tool_name = "mcp_browseros-neo_run",
+            .tool_result_status = .success,
+            .content = "# Check if you need a UK visa",
+        },
+    };
+    const turn2_prompt = "Using your BrowserOS neo browser, open https://www.gov.uk/check-uk-visa and tell me the page heading.";
+    try std.testing.expect(canFastVerifyReadOnlyBrowserLookup(turn2_prompt, "Check if you need a UK visa", &recovered_browser_messages));
+
+    // A trailing failure after an earlier browser success still disqualifies fast verify.
+    const trailing_failure_messages = [_]types.ChatMessage{
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "c1", .name = "mcp_browseros-neo_run", .arguments_json = "{\"code\":\"const page = await browser.open('https://www.gov.uk/check-uk-visa'); return await page.read();\"}" },
+            },
+        },
+        .{
+            .role = .tool,
+            .tool_call_id = "c1",
+            .tool_name = "mcp_browseros-neo_run",
+            .tool_result_status = .success,
+            .content = "# Check if you need a UK visa",
+        },
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "c2", .name = "mcp_browseros-neo_read", .arguments_json = "{\"page\":1}" },
+            },
+        },
+        .{
+            .role = .tool,
+            .tool_call_id = "c2",
+            .tool_name = "mcp_browseros-neo_read",
+            .tool_result_status = .failure,
+            .content = "timeout",
+        },
+    };
+    try std.testing.expect(!canFastVerifyReadOnlyBrowserLookup(turn2_prompt, "Check if you need a UK visa", &trailing_failure_messages));
 }

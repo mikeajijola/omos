@@ -165,6 +165,17 @@ locals {
   admin_cidr_block = length(var.admin_allowed_cidrs) > 0 ? "\n\n\t@blocked not remote_ip ${join(" ", var.admin_allowed_cidrs)}\n\trespond @blocked \"Forbidden\" 403" : ""
 
   caddyfile = <<-CADDY
+    {
+    	log default {
+    		exclude http.handlers.reverse_proxy
+    	}
+    	log reverse_proxy {
+    		output stderr
+    		include http.handlers.reverse_proxy
+    		level ERROR
+    	}
+    }
+
     {$PUBLIC_HOST} {
     	encode zstd gzip
     	redir /neo /neo/ permanent
@@ -212,11 +223,38 @@ locals {
     				}
     			}
     		}
+    		@api_sse_bearer {
+    			header_regexp Authorization (?i)^Bearer\s+\S+
+    			path /api/host/events /api/chat
+    		}
+    		handle @api_sse_bearer {
+    			reverse_proxy gateway:3220 {
+    				flush_interval -1
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
     		@api_bearer {
     			header_regexp Authorization (?i)^Bearer\s+\S+
     		}
     		handle @api_bearer {
     			reverse_proxy gateway:3220 {
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
+    		@api_sse {
+    			path /api/host/events /api/chat
+    		}
+    		handle @api_sse {
+    			forward_auth telegram-bot:8090 {
+    				uri /auth-check
+    				copy_headers X-Omos-Actor-Id X-Omos-Actor-Name X-Omos-Actor-Role
+    			}
+    			reverse_proxy gateway:3220 {
+    				flush_interval -1
     				transport http {
     					keepalive 60s
     				}
@@ -296,11 +334,37 @@ locals {
     				}
     			}
     		}
+    		@admin_api_sse_bearer {
+    			header_regexp Authorization (?i)^Bearer\s+\S+
+    			path /api/host/events /api/chat
+    		}
+    		handle @admin_api_sse_bearer {
+    			reverse_proxy gateway:3220 {
+    				flush_interval -1
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
     		@api_bearer {
     			header_regexp Authorization (?i)^Bearer\s+\S+
     		}
     		handle @api_bearer {
     			reverse_proxy gateway:3220 {
+    				transport http {
+    					keepalive 60s
+    				}
+    			}
+    		}
+    		@admin_api_sse {
+    			path /api/host/events /api/chat
+    		}
+    		handle @admin_api_sse {
+    			forward_auth telegram-bot:8090 {
+    				uri /auth-check
+    			}
+    			reverse_proxy gateway:3220 {
+    				flush_interval -1
     				transport http {
     					keepalive 60s
     				}

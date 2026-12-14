@@ -2063,14 +2063,20 @@ export class SessionService extends EventEmitter {
     }));
   }
 
-  async list({ actorId = null, fresh = false } = {}) {
+  async list({
+    actorId = null,
+    fresh = false,
+    skipBackgroundRefresh = false,
+  } = {}) {
     const cleanActorId = normalizeActorId(actorId);
     const useActorIsolation = Boolean(
       cleanActorId && this.native?.hasIsolatedActorRuntime?.(cleanActorId),
     );
     const [result] = await Promise.all([
       this._getSessionsSnapshot({ fresh, actorId: cleanActorId }),
-      this._refreshBackgroundCoalesced({ fresh }),
+      skipBackgroundRefresh
+        ? Promise.resolve()
+        : this._refreshBackgroundCoalesced({ fresh }),
     ]);
     const rawSessions = (result?.sessions || []).filter((s) => {
       if (!s?.id || this.background?.sessions.has(s.id)) return false;
@@ -3327,15 +3333,26 @@ export class SessionService extends EventEmitter {
   }
 
   async cancel(session, owner, turnId = null) {
-    const turn =
-      (turnId && this.turns.get(turnId)) ||
-      (session && (this.bySession.get(session) || this.turns.get(session))) ||
-      [...this.turns.values()].findLast(
-        (turn) =>
-          turn.owner === owner &&
-          ["running", "waiting"].includes(turn.status),
-      );
-    if (!turn) throw Error("No active turn");
+    const explicitTurnId =
+      typeof turnId === "string" && turnId.trim() ? turnId.trim() : null;
+    const turn = explicitTurnId
+      ? this.turns.get(explicitTurnId) || null
+      : (session && (this.bySession.get(session) || this.turns.get(session))) ||
+        [...this.turns.values()].findLast(
+          (t) =>
+            t.owner === owner && ["running", "waiting"].includes(t.status),
+        );
+    if (!turn) {
+      if (explicitTurnId) return;
+      throw Error("No active turn");
+    }
+    if (
+      explicitTurnId &&
+      !turn.queued &&
+      !["running", "waiting"].includes(turn.status)
+    ) {
+      return;
+    }
     if (turn.queued) {
       turn.cancelled = true;
       turn.queued = false;

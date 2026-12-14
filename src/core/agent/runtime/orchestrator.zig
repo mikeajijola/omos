@@ -7914,6 +7914,7 @@ fn processQueuedPromptLoop(
             effective_required_tools,
         );
     }
+    const readonly_browser_lookup = !retrieval_turn and completion_review.isReadOnlyBrowserLookupRequest(job.prompt);
     if (!retrieval_turn and !config.coordinator_mode and resolved_route == .work) {
         const tool_select = @import("../../workspace/tool_select.zig");
         if (tool_select.enabled()) {
@@ -7933,13 +7934,32 @@ fn processQueuedPromptLoop(
                 config.advertised_tool_names,
                 config.advertised_functions,
             );
-            if (pruned.pruned) {
+            const is_readonly_browser_url_lookup = tool_select.isReadOnlyBrowserUrlLookupWork(
+                matched_capability_id,
+                job.prompt,
+                effective_required_tools,
+            );
+            if (pruned.pruned or is_readonly_browser_url_lookup) {
                 config.advertised_tool_names = pruned.advertised_names;
                 config.advertised_functions = pruned.advertised_functions;
                 if (config.initial_dynamic_tools.len > 0) {
+                    var has_run_tool = false;
+                    for (config.initial_dynamic_tools) |tool| {
+                        if (tool_select.isBrowserRunTool(tool.name)) {
+                            has_run_tool = true;
+                            break;
+                        }
+                    }
                     var kept_dynamic: std.ArrayList(agent_stream_provider.DynamicFunctionTool) = .empty;
                     for (config.initial_dynamic_tools) |tool| {
-                        if (tool_select.shouldKeepDynamicTool(.work, matched_capability_id, job.prompt, effective_required_tools, tool.name)) {
+                        if (tool_select.shouldKeepDynamicToolWithRunHint(
+                            .work,
+                            matched_capability_id,
+                            job.prompt,
+                            effective_required_tools,
+                            tool.name,
+                            has_run_tool,
+                        )) {
                             try kept_dynamic.append(arena, tool);
                         }
                     }
@@ -7949,10 +7969,18 @@ fn processQueuedPromptLoop(
                     "tooling",
                     "tool_select_pruned",
                     .{ .turn_id = turn_id },
-                    "route=work capability={s} tools={d}",
-                    .{ matched_capability_id orelse "", config.advertised_tool_names.len },
+                    "route=work capability={s} tools={d} dynamic={d}",
+                    .{ matched_capability_id orelse "", config.advertised_tool_names.len, config.initial_dynamic_tools.len },
                 );
             }
+        } else if (readonly_browser_lookup and config.initial_dynamic_tools.len > 0) {
+            var kept_dynamic: std.ArrayList(agent_stream_provider.DynamicFunctionTool) = .empty;
+            for (config.initial_dynamic_tools) |tool| {
+                if (!tool_select.isBrowserNameSessionTool(tool.name)) {
+                    try kept_dynamic.append(arena, tool);
+                }
+            }
+            config.initial_dynamic_tools = kept_dynamic.items;
         }
     }
 
@@ -8650,6 +8678,9 @@ fn processQueuedPromptLoop(
             }
             last_gateway_message_count = gateway_instructions.items.len + request_messages.len;
             var provider_opts = try model_capabilities.resolveUltrafastProviderOptions(request_capabilities, job.provider, gateway_model, config.effort, route_fast_mode, config.ultrafast_mode);
+            if (readonly_browser_lookup and config.effort.isDefault() and provider_opts.reasoning == null) {
+                provider_opts.reasoning = lowestAuxiliaryReasoningEffort(request_capabilities);
+            }
             provider_opts.prompt_caching = config.provider_capabilities.gateway_prompt_caching;
             provider_opts.provider_order = config.provider_order;
             provider_opts.provider_strict = config.provider_strict;

@@ -42,8 +42,11 @@ import {
 } from "../src/gateway/work-status.mjs";
 import {
   DEFAULT_FINGERPRINT_CACHE_TTL_MS,
+  DEFAULT_FINGERPRINT_MAX_STALE_AGE_MS,
+  DEFAULT_STARTUP_PREWARM_DELAY_MS,
   createFingerprintReadCache,
   fossilFingerprint,
+  scheduleStartupCachePrewarm,
 } from "../src/gateway/fossil-fingerprint.mjs";
 import { NativePool } from "../src/gateway/native-client.mjs";
 import { createRequire } from "node:module";
@@ -2305,11 +2308,19 @@ test("R5-2: fossilFingerprint cache hits across >10s when unchanged, invalidates
     assert.equal(workCalls, workBaseline + 1, "Unchanged .fossil must stay cached across >10s (45s)");
     assert.equal(workHitAfter45s.json.nodes[0].id, `task-v${workCalls}`);
 
-    // Mutate personal.fossil-wal size + mtime -> IMMEDIATE cache invalidation on next read!
+    // Mutate personal.fossil-wal size + mtime -> SWR serves warm snapshot immediately and refreshes in background!
     fs.writeFileSync(personalWal, "wal-frame-2-longer-content-to-change-size");
-    const workAfterWal = await bridgeGet("/api/work");
-    assert.equal(workCalls, workBaseline + 2, "Changing personal.fossil-wal must invalidate /api/work immediately");
-    assert.equal(workAfterWal.json.nodes[0].id, `task-v${workCalls}`);
+    const workAfterWalStale = await bridgeGet("/api/work");
+    assert.equal(workAfterWalStale.status, 200);
+    await app.workCache.waitForInFlight();
+    assert.equal(
+      workCalls,
+      workBaseline + 2,
+      "Changing personal.fossil-wal must trigger background refresh of /api/work",
+    );
+    const workAfterWalRefreshed = await bridgeGet("/api/work");
+    assert.equal(workCalls, workBaseline + 2, "Refreshed /api/work must now serve from warm cache");
+    assert.equal(workAfterWalRefreshed.json.nodes[0].id, `task-v${workCalls}`);
 
     // Single-flight deduping for /api/contracts: 4 concurrent calls -> 1 catalog build!
     const contractsBaseline = contractsCalls;
@@ -2350,16 +2361,24 @@ test("R5-2: fossilFingerprint cache hits across >10s when unchanged, invalidates
       `contract-v${contractsCalls}`,
     );
 
-    // Mutate company.fossil-wal -> IMMEDIATE cache invalidation!
+    // Mutate company.fossil-wal -> SWR returns warm snapshot immediately and refreshes in background!
     fs.writeFileSync(companyWal, "company-wal-frame-2-updated-payload");
-    const contractsAfterWal = await bridgeGet("/api/contracts");
+    const contractsAfterWalStale = await bridgeGet("/api/contracts");
+    assert.equal(contractsAfterWalStale.status, 200);
+    await app.contractsCache.waitForInFlight();
     assert.equal(
       contractsCalls,
       contractsBaseline + 2,
-      "Changing company.fossil-wal must invalidate /api/contracts immediately",
+      "Changing company.fossil-wal must trigger background refresh of /api/contracts",
+    );
+    const contractsAfterWalRefreshed = await bridgeGet("/api/contracts");
+    assert.equal(
+      contractsCalls,
+      contractsBaseline + 2,
+      "Refreshed /api/contracts must now serve from warm cache",
     );
     assert.equal(
-      contractsAfterWal.json.companyContracts[0].id,
+      contractsAfterWalRefreshed.json.companyContracts[0].id,
       `contract-v${contractsCalls}`,
     );
 
@@ -2718,4 +2737,365 @@ test("R5-3 & R5-4: Mobile 390x844 polish (Calendar pills, >=36px banner/chat tar
     browserHostJs.includes('frame.setAttribute("sandbox", "")'),
     "Static unavailable-browser srcdoc iframe must use empty sandbox",
   );
+});
+
+test("R6-2A: createFingerprintReadCache stale-while-revalidate returns stale immediately (<10ms), single-flight dedupes background refresh, respects 60s max stale cap, and bypasses on fresh/invalidate", async () => {
+  assert.equal(DEFAULT_FINGERPRINT_MAX_STALE_AGE_MS, 60_000);
+  let virtualNow = 1_700_000_000_000;
+  let computeCount = 0;
+  let gate = null;
+  let bgErrors = 0;
+  const cache = createFingerprintReadCache({
+    ttlMs: 5 * 60 * 1000,
+    maxStaleAgeMs: 60_000,
+    staleWhileRevalidate: true,
+    now: () => virtualNow,
+    onBackgroundError: () => {
+      bgErrors += 1;
+    },
+  });
+
+  // 1. Cold miss computes synchronously.
+  const cold = await cache.getOrCompute({
+    scopeKey: "actor-a",
+    fingerprint: "fp-1",
+    compute: async () => {
+      computeCount += 1;
+      return { version: computeCount };
+    },
+  });
+  assert.equal(cold.hit, false);
+  assert.equal(cold.stale, false);
+  assert.deepEqual(cold.value, { version: 1 });
+  assert.equal(computeCount, 1);
+
+  // 2. Fingerprint changes within 60s -> returns stale immediately while kicking off ONE single-flight background refresh!
+  virtualNow += 15_000;
+  let releaseRefresh;
+  gate = new Promise((resolve) => {
+    releaseRefresh = resolve;
+  });
+  const t0 = Date.now();
+  const swr1 = await cache.getOrCompute({
+    scopeKey: "actor-a",
+    fingerprint: "fp-2",
+    compute: async ({ fingerprintChanged }) => {
+      assert.equal(fingerprintChanged, true);
+      computeCount += 1;
+      await gate;
+      return { version: computeCount };
+    },
+  });
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 50, `SWR must return immediately without awaiting refresh, took ${elapsedMs}ms`);
+  assert.equal(swr1.hit, true);
+  assert.equal(swr1.stale, true);
+  assert.equal(swr1.revalidating, true);
+  assert.equal(swr1.deduped, false);
+  assert.deepEqual(swr1.value, { version: 1 });
+
+  // Concurrent second read during in-flight refresh ALSO gets stale immediately and dedupes background compute.
+  const swr2 = await cache.getOrCompute({
+    scopeKey: "actor-a",
+    fingerprint: "fp-2",
+    compute: async () => {
+      computeCount += 1;
+      return { version: 999 };
+    },
+  });
+  assert.equal(swr2.stale, true);
+  assert.equal(swr2.deduped, true);
+  assert.deepEqual(swr2.value, { version: 1 });
+
+  // Finish background refresh -> next read gets fresh version 2 with 0 extra computes!
+  releaseRefresh();
+  await cache.waitForInFlight("actor-a");
+  assert.equal(computeCount, 2);
+
+  const warm2 = await cache.getOrCompute({
+    scopeKey: "actor-a",
+    fingerprint: "fp-2",
+    compute: async () => {
+      computeCount += 1;
+      return { version: 999 };
+    },
+  });
+  assert.equal(warm2.hit, true);
+  assert.equal(warm2.stale, false);
+  assert.deepEqual(warm2.value, { version: 2 });
+  assert.equal(computeCount, 2);
+
+  // 3. Explicit fresh=true bypasses SWR and computes synchronously!
+  const explicitFresh = await cache.getOrCompute({
+    scopeKey: "actor-a",
+    fingerprint: "fp-3",
+    fresh: true,
+    compute: async () => {
+      computeCount += 1;
+      return { version: computeCount };
+    },
+  });
+  assert.equal(explicitFresh.hit, false);
+  assert.equal(explicitFresh.stale, false);
+  assert.deepEqual(explicitFresh.value, { version: 3 });
+
+  // 4. Advance clock past 60s maxStaleAgeMs ceiling -> fingerprint change must NOT serve arbitrarily stale data!
+  virtualNow += 65_000;
+  const expiredStale = await cache.getOrCompute({
+    scopeKey: "actor-a",
+    fingerprint: "fp-4",
+    compute: async () => {
+      computeCount += 1;
+      return { version: computeCount };
+    },
+  });
+  assert.equal(expiredStale.hit, false);
+  assert.equal(expiredStale.stale, false);
+  assert.deepEqual(expiredStale.value, { version: 4 });
+
+  // 5. Explicit invalidation clears warm entry so post-mutation read is strictly fresh.
+  cache.invalidate("actor-a");
+  const afterInvalidate = await cache.getOrCompute({
+    scopeKey: "actor-a",
+    fingerprint: "fp-4",
+    compute: async () => {
+      computeCount += 1;
+      return { version: computeCount };
+    },
+  });
+  assert.equal(afterInvalidate.hit, false);
+  assert.equal(afterInvalidate.stale, false);
+  assert.deepEqual(afterInvalidate.value, { version: 5 });
+
+  // 6. Background refresh error is isolated (no unhandled rejection) and retains warm snapshot.
+  const bgFailRes = await cache.getOrCompute({
+    scopeKey: "actor-a",
+    fingerprint: "fp-5",
+    compute: async () => {
+      throw new Error("transient fossil lock");
+    },
+  });
+  assert.equal(bgFailRes.stale, true);
+  await cache.waitForInFlight("actor-a");
+  assert.equal(bgErrors, 1);
+});
+
+test("R6-2B: scheduleStartupCachePrewarm and createApplication pre-warm /api/work and /api/contracts sequentially without blocking startup", async () => {
+  assert.equal(DEFAULT_STARTUP_PREWARM_DELAY_MS, 1500);
+
+  // 1. Unit test helper: bounded maxTargets, sequential order, and per-target error isolation.
+  const visited = [];
+  let inFlight = 0;
+  let maxConcurrent = 0;
+  const errors = [];
+  const prewarmer = scheduleStartupCachePrewarm({
+    delayMs: 60_000,
+    maxTargets: 3,
+    listTargets: () => ["a", "b-fail", "c", "d-capped"],
+    warmTarget: async (target) => {
+      inFlight += 1;
+      maxConcurrent = Math.max(maxConcurrent, inFlight);
+      visited.push(target);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+      if (target === "b-fail") throw new Error("isolated failure");
+    },
+    onError: (err, target) => errors.push({ target, message: err.message }),
+  });
+  const summary = await prewarmer.runNow();
+  prewarmer.cancel();
+  assert.deepEqual(visited, ["a", "b-fail", "c"]);
+  assert.equal(maxConcurrent, 1, "Pre-warm must run sequentially to avoid startup fork storms");
+  assert.equal(summary.warmed, 2);
+  assert.equal(summary.failed, 1);
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].target, "b-fail");
+
+  // 2. End-to-end createApplication pre-warm: first HTTP /api/work and /api/contracts requests hit warm cache (0 extra computes).
+  const tmpDir = makeTempDir("omos-r6-prewarm-");
+  let workComputeCalls = 0;
+  let contractComputeCalls = 0;
+  class PrewarmNativeClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "snapshot" && params?.action === "fossil.status") {
+        workComputeCalls += 1;
+        return { tasks: [], files: [] };
+      }
+      return super.request(method, params);
+    }
+  }
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+      OMOS_CACHE_PREWARM_DELAY_MS: "25",
+    },
+    token: "r6-prewarm-token",
+    createClient: () => new PrewarmNativeClient(),
+    buildContractsPayload: async () => {
+      contractComputeCalls += 1;
+      return {
+        actorId: "local-owner",
+        companyContracts: [{ id: "c-1", title: "Contract 1" }],
+        localDrafts: [],
+        personalMemory: [],
+      };
+    },
+  });
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    // Wait for non-blocking startup pre-warm to finish.
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(workComputeCalls >= 1, "Startup pre-warm must warm /api/work cache");
+    assert.ok(contractComputeCalls >= 1, "Startup pre-warm must warm /api/contracts cache");
+
+    const workCallsAfterPrewarm = workComputeCalls;
+    const contractCallsAfterPrewarm = contractComputeCalls;
+    const port = app.server.address().port;
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1]).csrf;
+    const clientId = randomUUID();
+
+    const firstWork = await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie,
+        origin: `http://127.0.0.1:${port}`,
+        "x-omos-client": clientId,
+        "x-omos-csrf": csrf,
+      },
+      body: JSON.stringify({ method: "GET", url: "/api/work" }),
+    });
+    assert.equal(firstWork.status, 200);
+    assert.equal(
+      workComputeCalls,
+      workCallsAfterPrewarm,
+      "Very first user GET /api/work after boot must hit pre-warmed cache",
+    );
+
+    const firstContracts = await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie,
+        origin: `http://127.0.0.1:${port}`,
+        "x-omos-client": clientId,
+        "x-omos-csrf": csrf,
+      },
+      body: JSON.stringify({ method: "GET", url: "/api/contracts" }),
+    });
+    assert.equal(firstContracts.status, 200);
+    assert.equal(
+      contractComputeCalls,
+      contractCallsAfterPrewarm,
+      "Very first user GET /api/contracts after boot must hit pre-warmed cache",
+    );
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R6-3 & R6-4: Composer textarea auto-grow (<=160px cap, reset on empty) and optimistic instant Stop/Cancel guard", async () => {
+  const tmpDir = makeTempDir("omos-r6-composer-");
+  try {
+    const out = await esbuild({
+      entryPoints: [
+        path.join(GATEWAY_ROOT, "template/src/lib/chat/composer-helpers.ts"),
+      ],
+      bundle: true,
+      write: false,
+      platform: "node",
+      format: "esm",
+      tsconfig: path.join(GATEWAY_ROOT, "tsconfig.json"),
+    });
+    const modPath = path.join(tmpDir, "composer-helpers.mjs");
+    fs.writeFileSync(modPath, out.outputFiles[0].text);
+    const {
+      COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+      resizeComposerTextarea,
+      createOptimisticTurnGuard,
+    } = await import(pathToFileURL(modPath));
+
+    // 1. R6-3: Composer textarea auto-grow logic.
+    assert.equal(COMPOSER_TEXTAREA_MAX_HEIGHT_PX, 160);
+    const fakeEl = {
+      value: "Line 1\nLine 2\nLine 3\nLine 4",
+      scrollHeight: 96,
+      style: { height: "", overflowY: "" },
+    };
+    const grown4Lines = resizeComposerTextarea(fakeEl, { minHeight: 65 });
+    assert.equal(grown4Lines.heightPx, 96);
+    assert.equal(fakeEl.style.height, "96px");
+    assert.equal(fakeEl.style.overflowY, "hidden");
+    assert.equal(grown4Lines.reset, false);
+
+    // Beyond 160px caps height at 160px and enables vertical scrolling.
+    fakeEl.scrollHeight = 240;
+    const capped = resizeComposerTextarea(fakeEl, { minHeight: 65 });
+    assert.equal(capped.heightPx, 160);
+    assert.equal(fakeEl.style.height, "160px");
+    assert.equal(fakeEl.style.overflowY, "auto");
+
+    // Empty input resets smoothly back to CSS default height.
+    fakeEl.value = "";
+    fakeEl.scrollHeight = 65;
+    const reset = resizeComposerTextarea(fakeEl, { minHeight: 65 });
+    assert.equal(reset.reset, true);
+    assert.equal(fakeEl.style.height, "");
+    assert.equal(fakeEl.style.overflowY, "hidden");
+
+    // 2. R6-4: Optimistic Stop/Cancel guard aborts synchronously and drops late events from aborted turnId.
+    const guard = createOptimisticTurnGuard();
+    const turn1 = guard.beginTurn("turn-1");
+    assert.equal(guard.isCurrent(turn1.epoch, "turn-1"), true);
+    assert.equal(turn1.controller.signal.aborted, false);
+
+    const abortOutcome = guard.abortOptimistically();
+    assert.equal(abortOutcome.wasAborted, true);
+    assert.equal(abortOutcome.abortedTurnId, "turn-1");
+    assert.equal(turn1.controller.signal.aborted, true);
+    assert.equal(guard.isCurrent(turn1.epoch, "turn-1"), false);
+    assert.equal(guard.isAbortedTurn("turn-1"), true);
+
+    // Immediate follow-up turn starts cleanly while late events carrying aborted turn-1 are dropped!
+    const turn2 = guard.beginTurn("turn-2");
+    assert.equal(guard.isCurrent(turn2.epoch, "turn-2"), true);
+    assert.equal(guard.isCurrent(turn2.epoch, "turn-1"), false);
+    assert.equal(guard.isCurrent(turn1.epoch, "turn-2"), false);
+
+    // 3. Static invariants on chat-experience.tsx and globals.css.
+    const chatSrc = fs.readFileSync(
+      path.join(GATEWAY_ROOT, "template/src/components/chat/chat-experience.tsx"),
+      "utf8",
+    );
+    assert.ok(
+      chatSrc.includes("resizeComposerTextarea("),
+      "chat-experience.tsx must wire resizeComposerTextarea for auto-grow",
+    );
+    assert.ok(
+      chatSrc.includes("turnGuard.current.abortOptimistically()"),
+      "chat-experience.tsx Stop button must abort optimistically without awaiting /api/chat/cancel",
+    );
+    assert.ok(
+      chatSrc.includes("cancelPayload.turnId = abortedTurnId"),
+      "chat-experience.tsx background cancel must pass explicit turnId so fast follow-up turns are never cancelled",
+    );
+    const globalsCss = fs.readFileSync(
+      path.join(GATEWAY_ROOT, "template/src/app/globals.css"),
+      "utf8",
+    );
+    assert.match(globalsCss, /\.composer textarea[\s\S]*max-height:\s*160px/);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
 });
