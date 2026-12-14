@@ -194,7 +194,10 @@
 .markdown-response [data-streamdown="table-wrapper"] {
   display: block;
   max-width: 100%;
-  overflow: auto;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
   margin: 1em 0;
   padding: 0;
   border: 1px solid var(--border);
@@ -203,10 +206,12 @@
 }
 .markdown-response [data-streamdown="table-wrapper"] > div {
   max-width: 100%;
-  overflow: auto;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 .markdown-response table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   font: inherit;
   line-height: 1.5;
   border-collapse: collapse;
@@ -214,13 +219,40 @@
 .markdown-response :is(th, td) {
   padding: 9px 12px;
   font-size: 0.9em;
-  min-width: 5em;
+  min-width: 96px;
+  max-width: 320px;
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: break-word;
+  word-break: normal;
   border-bottom: 1px solid var(--border);
 }
 .markdown-response th {
   background: var(--muted);
   color: var(--foreground);
   font-weight: 600;
+  white-space: nowrap;
+}
+@media (max-width: 700px) {
+  .markdown-response [data-streamdown="table-wrapper"],
+  .markdown-response [data-streamdown="table-wrapper"] > div {
+    max-width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+  .markdown-response table {
+    width: max-content;
+    min-width: 100%;
+  }
+  .markdown-response :is(th, td) {
+    min-width: 96px;
+    max-width: 240px;
+    padding: 8px 10px;
+  }
+  .markdown-response th {
+    white-space: nowrap;
+  }
 }
 .markdown-response dl {
   margin: 0.8em 0;

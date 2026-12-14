@@ -140,6 +140,14 @@ export function createFingerprintReadCache({
         }
       }
     },
+    hasChangedFingerprint(scopeKey, fingerprint) {
+      const bucket = this.scopes.get(scopeKey);
+      if (!bucket?.entry) return false;
+      return Boolean(
+        bucket.entry.forceRevalidate ||
+          bucket.entry.fingerprint !== fingerprint,
+      );
+    },
     async revalidate({
       scopeKey,
       fingerprint,
@@ -289,6 +297,7 @@ export function createFingerprintReadCache({
                 createdAt: doneAt,
                 lastVerifiedAt: doneAt,
                 expiresAt: doneAt + this.ttlMs,
+                forceRevalidate: false,
               };
             }
             return value;
@@ -350,6 +359,7 @@ export function createFingerprintReadCache({
               createdAt: doneAt,
               lastVerifiedAt: doneAt,
               expiresAt: doneAt + this.ttlMs,
+              forceRevalidate: false,
             };
           }
           return value;

@@ -1,4 +1,50 @@
 // The desktop transport lives independently of workspace React and agent turns.
+function installCanvasReadbackHint() {
+  for (const Ctor of [
+    globalThis.HTMLCanvasElement,
+    globalThis.OffscreenCanvas,
+  ]) {
+    const proto = typeof Ctor === "function" ? Ctor.prototype : null;
+    if (
+      !proto ||
+      typeof proto.getContext !== "function" ||
+      proto.getContext.__omosWillReadFrequently
+    ) {
+      continue;
+    }
+    const origGetContext = proto.getContext;
+    const wrappedGetContext = function getContextWithReadbackHint(
+      contextId,
+      options,
+    ) {
+      if (contextId === "2d") {
+        if (options && typeof options === "object") {
+          if (
+            !Object.prototype.hasOwnProperty.call(
+              options,
+              "willReadFrequently",
+            )
+          ) {
+            return origGetContext.call(this, contextId, {
+              willReadFrequently: true,
+              ...options,
+            });
+          }
+          return origGetContext.call(this, contextId, options);
+        }
+        return origGetContext.call(this, contextId, {
+          willReadFrequently: true,
+        });
+      }
+      return origGetContext.apply(this, arguments);
+    };
+    wrappedGetContext.__omosWillReadFrequently = true;
+    try {
+      proto.getContext = wrappedGetContext;
+    } catch {}
+  }
+}
+installCanvasReadbackHint();
 const desktop = document.getElementById("desktop"),
   retained = document.getElementById("retained"),
   status = document.getElementById("connection"),
@@ -352,7 +398,7 @@ function retain(attempt) {
   if (!canvas?.width || !canvas.height) return;
   retained.width = canvas.width;
   retained.height = canvas.height;
-  retained.getContext("2d").drawImage(canvas, 0, 0);
+  retained.getContext("2d", { willReadFrequently: true }).drawImage(canvas, 0, 0);
   retained.hidden = false;
   lastFrameAt = Date.now();
 }

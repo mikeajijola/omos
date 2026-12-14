@@ -188,3 +188,47 @@ export function executeOptimisticStop({
   }
   return outcome;
 }
+
+export const STREAMING_COMPOSER_HINT =
+  "Response streaming. Click Stop to interrupt or wait a moment to send.";
+
+export interface ComposerSubmitDecision {
+  action: "send" | "defer_streaming" | "noop";
+  hint: string | null;
+  preserveDraft: boolean;
+}
+
+/**
+ * Decide how the chat composer should handle Enter or form submit.
+ * While a response is actively streaming, preserve the user's draft intact
+ * and show a non-intrusive inline cue instead of firing a colliding request.
+ */
+export function resolveComposerSubmitAction({
+  busy,
+  draftText,
+  hasAttachments = false,
+}: {
+  busy: boolean;
+  draftText: string;
+  hasAttachments?: boolean;
+}): ComposerSubmitDecision {
+  if (busy) {
+    return {
+      action: "defer_streaming",
+      hint: STREAMING_COMPOSER_HINT,
+      preserveDraft: true,
+    };
+  }
+  if (!String(draftText || "").trim() && !hasAttachments) {
+    return {
+      action: "noop",
+      hint: null,
+      preserveDraft: true,
+    };
+  }
+  return {
+    action: "send",
+    hint: null,
+    preserveDraft: false,
+  };
+}

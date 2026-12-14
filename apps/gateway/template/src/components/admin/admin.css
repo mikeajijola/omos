@@ -2414,4 +2414,20 @@
   .personal-docs-row-actions {
     margin-left: auto;
   }
+  .branding-swatch {
+    width: 36px;
+    height: 36px;
+    min-width: 36px;
+    min-height: 36px;
+  }
+  .branding-color-input-row input[type="color"] {
+    min-width: 38px;
+    min-height: 36px;
+  }
+  .branding-field input[type="text"],
+  .branding-field input[type="email"],
+  .branding-logo-controls button,
+  .branding-form-actions button {
+    min-height: 36px;
+  }
 }

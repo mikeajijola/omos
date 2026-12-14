@@ -55,9 +55,11 @@ import {
 import { streamTextBatcher } from "@/lib/chat/stream-text";
 import {
   COMPOSER_TEXTAREA_MAX_HEIGHT_PX,
+  STREAMING_COMPOSER_HINT,
   createOptimisticTurnGuard,
   executeOptimisticStop,
   resizeComposerTextarea,
+  resolveComposerSubmitAction,
 } from "@/lib/chat/composer-helpers";
 import { MessageResponse } from "@/components/ai-elements/message";
 import { EveOrb, useSessionIdentity } from "@/components/layout/app-shell";
@@ -269,10 +271,12 @@ export function ChatExperience({
     shown: string;
   } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [streamingHint, setStreamingHint] = useState(false);
   const busyRef = useRef(false);
   const updateBusy = (next: boolean) => {
     busyRef.current = next;
     setBusy(next);
+    if (!next) setStreamingHint(false);
   };
   const safeFlushSync = (fn: () => void) => {
     try {
@@ -2308,7 +2312,18 @@ export function ChatExperience({
                             }}
                             onSubmit={(e) => {
                               e.preventDefault();
-                              send();
+                              const decision = resolveComposerSubmitAction({
+                                busy: busy || busyRef.current,
+                                draftText: input,
+                                hasAttachments: readyAttachments.length > 0,
+                              });
+                              if (decision.action === "defer_streaming") {
+                                setStreamingHint(true);
+                                return;
+                              }
+                              if (decision.action === "send") {
+                                send();
+                              }
                             }}
                           >
                             {draggingDocuments && (
@@ -2624,7 +2639,22 @@ export function ChatExperience({
                                       !e.nativeEvent.isComposing
                                     ) {
                                       e.preventDefault();
-                                      send();
+                                      const decision =
+                                        resolveComposerSubmitAction({
+                                          busy: busy || busyRef.current,
+                                          draftText: input,
+                                          hasAttachments:
+                                            readyAttachments.length > 0,
+                                        });
+                                      if (
+                                        decision.action === "defer_streaming"
+                                      ) {
+                                        setStreamingHint(true);
+                                        return;
+                                      }
+                                      if (decision.action === "send") {
+                                        send();
+                                      }
                                     }
                                   }}
                                   rows={2}
@@ -2894,6 +2924,15 @@ export function ChatExperience({
                           </form>
                         }
                       />
+                      {busy && (streamingHint || Boolean(input.trim())) && (
+                        <div
+                          className="composer-streaming-hint"
+                          role="status"
+                          aria-live="polite"
+                        >
+                          <span>{STREAMING_COMPOSER_HINT}</span>
+                        </div>
+                      )}
                       {busy && currentId.current && (
                         <div className="workspace-steer">
                           <span>

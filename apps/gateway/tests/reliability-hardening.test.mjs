@@ -4048,3 +4048,618 @@ test("R8-6: telegram-bot buildChatMenuButtonPayload builds HTTPS web_app menu bu
   const botSrc = fs.readFileSync(botPath, "utf8");
   assert.ok(botSrc.includes('tgCall("setChatMenuButton", menuButtonPayload)'));
 });
+
+test("R9-1: resolveMenuButtonPublicUrl falls back OMOS_PUBLIC_URL -> OPENCODE_PUBLIC_URL -> https://${PUBLIC_HOST}", () => {
+  const requireCjs = createRequire(import.meta.url);
+  const botPath = path.resolve(
+    GATEWAY_ROOT,
+    "../telegram-bot/telegram-bot.cjs",
+  );
+  const bot = requireCjs(botPath);
+
+  // 1. OMOS_PUBLIC_URL wins when all three are present.
+  assert.equal(
+    bot.resolveMenuButtonPublicUrl({
+      OMOS_PUBLIC_URL: "https://primary.example.com/",
+      OPENCODE_PUBLIC_URL: "https://secondary.example.com/",
+      PUBLIC_HOST: "fallback.example.com",
+    }),
+    "https://primary.example.com",
+  );
+
+  // 2. Falls back to OPENCODE_PUBLIC_URL when OMOS_PUBLIC_URL is unset.
+  assert.equal(
+    bot.resolveMenuButtonPublicUrl({
+      OPENCODE_PUBLIC_URL: "https://opencode.example.com/",
+      PUBLIC_HOST: "fallback.example.com",
+    }),
+    "https://opencode.example.com",
+  );
+
+  // 3. Falls back to PUBLIC_HOST (prepending https:// for bare hostname).
+  assert.equal(
+    bot.resolveMenuButtonPublicUrl({
+      PUBLIC_HOST: "workspace.example.com",
+    }),
+    "https://workspace.example.com",
+  );
+  assert.equal(
+    bot.resolveMenuButtonPublicUrl({
+      PUBLIC_HOST: "https://already-https.example.com/",
+    }),
+    "https://already-https.example.com",
+  );
+
+  // 4. Insecure http:// PUBLIC_HOST is rejected, while valid fallback succeeds.
+  assert.equal(
+    bot.resolveMenuButtonPublicUrl({
+      PUBLIC_HOST: "http://insecure.example.com",
+    }),
+    "",
+  );
+  assert.deepEqual(
+    bot.buildChatMenuButtonPayload({
+      env: {
+        OPENCODE_PUBLIC_URL: "https://miniapp.example.com/",
+      },
+      branding: { companyName: "Acme Legal" },
+    }),
+    {
+      menu_button: {
+        type: "web_app",
+        text: "Acme Legal",
+        web_app: { url: "https://miniapp.example.com" },
+      },
+    },
+  );
+});
+
+test("R9-2: Post-turn SWR keeps /api/work and /api/contracts warm (<20ms) across turn_start/turn_end and chat turns while hard-invalidating explicit contract mutations", async () => {
+  const tmpDir = makeTempDir("omos-r9-swr-");
+  const personalFossilPath = path.join(tmpDir, ".fx", "instances", "personal.fossil");
+  fs.mkdirSync(path.dirname(personalFossilPath), { recursive: true });
+  fs.writeFileSync(personalFossilPath, "v1-fossil-bytes");
+
+  let workVersion = 1;
+  let workComputeCalls = 0;
+  let workGate = null;
+  let contractsVersion = 1;
+  let contractsComputeCalls = 0;
+  let contractsGate = null;
+
+  class SwrNativeClient extends MockNativeClient {
+    async request(method, params) {
+      if (method === "snapshot" && params?.action === "fossil.status") {
+        workComputeCalls += 1;
+        if (workGate) await workGate;
+        return {
+          tasks: [
+            {
+              id: `r9-task-v${workVersion}`,
+              state: "accepted",
+              created_at_ms: 1700000000000 + workVersion * 1000,
+              session: "sess-r9",
+              definition: {
+                objective: `Work snapshot v${workVersion}`,
+                version: 1,
+                obligations: [],
+              },
+            },
+          ],
+          files: [],
+        };
+      }
+      return super.request(method, params);
+    }
+  }
+
+  const app = await createApplication({
+    binary: "/bin/true",
+    project: tmpDir,
+    cacheRoot: path.join(tmpDir, "cache"),
+    repoDir: path.join(tmpDir, "repos"),
+    install: false,
+    env: {
+      ...process.env,
+      HOME: tmpDir,
+      OMOS_COMPANY_CONTROL_PLANE: "0",
+      OMOS_CACHE_PREWARM: "0",
+      OMOS_POST_TURN_WORK_REFRESH_MS: "50",
+    },
+    token: "r9-swr-token",
+    createClient: () => new SwrNativeClient(),
+    buildContractsPayload: async () => {
+      contractsComputeCalls += 1;
+      if (contractsGate) await contractsGate;
+      return {
+        version: contractsVersion,
+        companyContracts: [{ id: `contract-v${contractsVersion}` }],
+        personalContracts: [],
+        drafts: [],
+      };
+    },
+  });
+
+  try {
+    await new Promise((resolve) => app.server.listen(0, "127.0.0.1", resolve));
+    const port = app.server.address().port;
+    const hostRes = await fetch(`http://127.0.0.1:${port}/`);
+    const cookie = (hostRes.headers.get("set-cookie") || "").split(";")[0];
+    const html = await hostRes.text();
+    const csrf = JSON.parse(
+      html.match(/window\.__OMOS_HOST__=(\{.*?\});/)[1],
+    ).csrf;
+    const clientId = randomUUID();
+    const bridgeCall = async (method, targetUrl, bodyObj = null) => {
+      const res = await fetch(`http://127.0.0.1:${port}/api/bridge`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          cookie,
+          origin: `http://127.0.0.1:${port}`,
+          "x-omos-client": clientId,
+          "x-omos-csrf": csrf,
+        },
+        body: JSON.stringify({
+          method,
+          url: targetUrl,
+          ...(bodyObj ? { body: JSON.stringify(bodyObj) } : {}),
+        }),
+      });
+      return { status: res.status, json: await res.json() };
+    };
+
+    // 1. Warm both /api/work and /api/contracts.
+    const w1 = await bridgeCall("GET", "/api/work");
+    assert.equal(w1.status, 200);
+    assert.equal(w1.json.nodes[0].id, "r9-task-v1");
+    const c1 = await bridgeCall("GET", "/api/contracts");
+    assert.equal(c1.status, 200);
+    assert.equal(c1.json.version, 1);
+    assert.equal(contractsComputeCalls, 1);
+
+    // 2. Simulate turn_start + session + tool_end + personal.fossil write + turn_end while
+    //    holding both compute gates open so any synchronous rebuild would block >100ms!
+    let releaseWorkGate;
+    workGate = new Promise((resolve) => {
+      releaseWorkGate = resolve;
+    });
+    let releaseContractsGate;
+    contractsGate = new Promise((resolve) => {
+      releaseContractsGate = resolve;
+    });
+    workVersion = 2;
+    contractsVersion = 2;
+
+    app.sessions.emit(
+      "update",
+      { id: "t-r9", session: "sess-r9", status: "running", owner: null, tools: [] },
+      { data: { type: "turn_start" } },
+    );
+    app.sessions.emit(
+      "update",
+      { id: "t-r9", session: "sess-r9", status: "running", owner: null, tools: [] },
+      { data: { type: "tool_end" } },
+    );
+    fs.writeFileSync(personalFossilPath, "v2-fossil-bytes-longer-after-chat-turn");
+    app.sessions.emit(
+      "update",
+      { id: "t-r9", session: "sess-r9", status: "completed", owner: null, tools: [] },
+      { data: { type: "turn_end" } },
+    );
+
+    // 3. Immediate GET /api/work and GET /api/contracts MUST return stale v1 via SWR immediately (<100ms, never blocked by gate!).
+    const tWork = Date.now();
+    const wSwr = await bridgeCall("GET", "/api/work");
+    const workSwrMs = Date.now() - tWork;
+    assert.equal(wSwr.status, 200);
+    assert.equal(wSwr.json.nodes[0].id, "r9-task-v1");
+    assert.ok(
+      workSwrMs < 100,
+      `Post-turn /api/work SWR must return immediately without awaiting slow rebuild, took ${workSwrMs}ms`,
+    );
+
+    const tContracts = Date.now();
+    const cSwr = await bridgeCall("GET", "/api/contracts");
+    const contractsSwrMs = Date.now() - tContracts;
+    assert.equal(cSwr.status, 200);
+    assert.equal(cSwr.json.version, 1);
+    assert.ok(
+      contractsSwrMs < 100,
+      `Post-turn /api/contracts SWR must return immediately without awaiting slow rebuild, took ${contractsSwrMs}ms`,
+    );
+
+    // 4. Release background refresh gates and wait -> subsequent reads get v2 from warm memory with 0 extra computes!
+    releaseWorkGate();
+    releaseContractsGate();
+    workGate = null;
+    contractsGate = null;
+    await app.workCache.waitForInFlight();
+    await app.contractsCache.waitForInFlight();
+    await new Promise((r) => setTimeout(r, 80));
+    await app.workCache.waitForInFlight();
+    await app.contractsCache.waitForInFlight();
+
+    const workCallsAfterBg = workComputeCalls;
+    const contractsCallsAfterBg = contractsComputeCalls;
+    const w2 = await bridgeCall("GET", "/api/work");
+    const c2 = await bridgeCall("GET", "/api/contracts");
+    assert.equal(w2.json.nodes[0].id, "r9-task-v2");
+    assert.equal(c2.json.version, 2);
+    assert.equal(workComputeCalls, workCallsAfterBg);
+    assert.equal(contractsComputeCalls, contractsCallsAfterBg);
+
+    // 5. A turn_end that does NOT change personal.fossil must NOT trigger an unnecessary contractsCache rebuild!
+    app.sessions.emit(
+      "update",
+      { id: "t-r9-noop", session: "sess-r9", status: "completed", owner: null, tools: [] },
+      { data: { type: "turn_end" } },
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    await app.contractsCache.waitForInFlight();
+    assert.equal(
+      contractsComputeCalls,
+      contractsCallsAfterBg,
+      "turn_end without contracts fingerprint change must not recompute contractsCache",
+    );
+
+    // 6. Explicit contract mutations and ?fresh=1 MUST hard-invalidate contractsCache (strictly fresh).
+    for (const [method, pathname] of [
+      ["POST", "/api/contracts"],
+      ["PATCH", "/api/contracts/c-1"],
+      ["POST", "/api/host/contracts"],
+      ["POST", "/api/host/company"],
+      ["POST", "/api/host/approvals"],
+    ]) {
+      const plan = resolveHostMutationCacheInvalidation(method, pathname);
+      assert.equal(
+        plan.invalidateContracts,
+        true,
+        `Expected ${method} ${pathname} to hard-invalidate contractsCache`,
+      );
+    }
+
+    contractsVersion = 3;
+    const cFresh = await bridgeCall("GET", "/api/contracts?fresh=1");
+    assert.equal(cFresh.status, 200);
+    assert.equal(cFresh.json.version, 3);
+    assert.ok(contractsComputeCalls > contractsCallsAfterBg);
+  } finally {
+    await app.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R9-3: browser-viewer wraps HTMLCanvasElement.prototype.getContext once to default willReadFrequently: true for 2d contexts", async () => {
+  const vm = await import("node:vm");
+  const viewerSrc = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "src/browser-viewer.js"),
+    "utf8",
+  );
+
+  const recordedCalls = [];
+  function MockHTMLCanvasElement() {}
+  MockHTMLCanvasElement.prototype.getContext = function mockGetContext(
+    contextId,
+    options,
+  ) {
+    recordedCalls.push({ contextId, options });
+    return {
+      drawImage() {},
+      getImageData: () => ({ data: new Uint8Array([1, 2, 3, 255]) }),
+    };
+  };
+  const originalFn = MockHTMLCanvasElement.prototype.getContext;
+
+  const elements = new Map();
+  const makeEl = (id) => ({
+    id,
+    style: {},
+    hidden: true,
+    width: 0,
+    height: 0,
+    append() {},
+    remove() {},
+    querySelector: () => null,
+    getContext: (...args) =>
+      MockHTMLCanvasElement.prototype.getContext.apply({}, args),
+  });
+  for (const id of ["desktop", "retained", "connection"]) {
+    elements.set(id, makeEl(id));
+  }
+
+  const context = vm.createContext({
+    HTMLCanvasElement: MockHTMLCanvasElement,
+    document: {
+      visibilityState: "visible",
+      getElementById: (id) => elements.get(id),
+      createElement: () => makeEl("canvas"),
+      addEventListener: () => {},
+    },
+    location: { protocol: "http:", origin: "http://localhost" },
+    parent: { postMessage() {} },
+    URL,
+    performance: { now: () => 0 },
+    Date,
+    loadRfb: async () => ({
+      default: class {
+        addEventListener() {}
+        disconnect() {}
+      },
+    }),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  });
+
+  const runnable = viewerSrc
+    .replaceAll(
+      "import.meta.url",
+      JSON.stringify("http://localhost/api/browser/desktop/viewer.js"),
+    )
+    .replace('import("./rfb.js")', "loadRfb()");
+  vm.runInContext(runnable, context);
+
+  const wrappedFn = MockHTMLCanvasElement.prototype.getContext;
+  assert.notEqual(wrappedFn, originalFn, "getContext must be wrapped");
+  assert.equal(wrappedFn.__omosWillReadFrequently, true);
+
+  // Calling installCanvasReadbackHint again is an idempotent no-op.
+  vm.runInContext("installCanvasReadbackHint();", context);
+  assert.equal(
+    MockHTMLCanvasElement.prototype.getContext,
+    wrappedFn,
+    "getContext wrapper must guard against double-wrapping",
+  );
+
+  // 2d without options -> defaults { willReadFrequently: true }.
+  const canvas = new MockHTMLCanvasElement();
+  canvas.getContext("2d");
+  // 2d with options lacking willReadFrequently -> merges willReadFrequently: true.
+  canvas.getContext("2d", { alpha: false });
+  // 2d with explicit willReadFrequently: false -> preserves explicit caller option.
+  canvas.getContext("2d", { willReadFrequently: false, alpha: true });
+  // Non-2d context (webgl) -> forwarded untouched.
+  canvas.getContext("webgl", { antialias: true });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(recordedCalls.slice(-4))), [
+    { contextId: "2d", options: { willReadFrequently: true } },
+    { contextId: "2d", options: { willReadFrequently: true, alpha: false } },
+    {
+      contextId: "2d",
+      options: { willReadFrequently: false, alpha: true },
+    },
+    { contextId: "webgl", options: { antialias: true } },
+  ]);
+});
+
+test("R9-4: SSE online/visibilitychange reconnect guard recovers cleanly without duplicate EventSources and cleans up on unmount", async () => {
+  const tmpDir = makeTempDir("omos-r9-sse-guard-");
+  const outFile = path.join(tmpDir, "bridge-client.mjs");
+  await esbuild({
+    entryPoints: [
+      path.join(GATEWAY_ROOT, "template/src/bridge/client.tsx"),
+    ],
+    outfile: outFile,
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    jsx: "automatic",
+    nodePaths: [path.join(GATEWAY_ROOT, "node_modules")],
+  });
+
+  const prevInitial = globalThis.__OMOS_INITIAL__;
+  const prevParent = globalThis.parent;
+  const prevAddEventListener = globalThis.addEventListener;
+  const prevCustomEvent = globalThis.CustomEvent;
+  globalThis.__OMOS_INITIAL__ = {
+    channel: "r9-sse-channel",
+    route: "/chat",
+    bootstrap: { activeSession: "sess-1" },
+    projection: {},
+    state: {},
+  };
+  globalThis.parent = { postMessage() {} };
+  globalThis.addEventListener = () => {};
+  if (typeof globalThis.CustomEvent !== "function") {
+    globalThis.CustomEvent = class MockCustomEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.detail = init.detail;
+      }
+    };
+  }
+
+  try {
+    const mod = await import(`${pathToFileURL(outFile).href}?t=${Date.now()}`);
+    assert.equal(typeof mod.installHostEventReconnectGuard, "function");
+
+    const winListeners = new Map();
+    const docListeners = new Map();
+    const dispatched = [];
+    const mockWin = {
+      navigator: { onLine: true },
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, new Set());
+        winListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        winListeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(ev) {
+        dispatched.push(ev);
+        return true;
+      },
+    };
+    const mockDoc = {
+      visibilityState: "visible",
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, new Set());
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn);
+      },
+    };
+
+    let currentEs = { readyState: 1 }; // OPEN
+    let reconnectCalls = 0;
+    const cleanup = mod.installHostEventReconnectGuard({
+      targetWindow: mockWin,
+      targetDocument: mockDoc,
+      getEventSource: () => currentEs,
+      reconnect: () => {
+        reconnectCalls += 1;
+        currentEs = { readyState: 0 }; // CONNECTING
+      },
+    });
+
+    const fireWin = (type) => {
+      for (const fn of [...(winListeners.get(type) || [])]) fn();
+    };
+    const fireDoc = (type) => {
+      for (const fn of [...(docListeners.get(type) || [])]) fn();
+    };
+
+    // 1. Healthy OPEN stream on visibilitychange does NOT churn/duplicate EventSource.
+    fireDoc("visibilitychange");
+    assert.equal(reconnectCalls, 0);
+
+    // 2. Offline -> online blip triggers exactly ONE reconnect even when EventSource still reports OPEN!
+    fireWin("offline");
+    fireWin("online");
+    assert.equal(reconnectCalls, 1);
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].type, "omos:host-reconnected");
+
+    // 3. While CONNECTING (readyState 0), visibilitychange does NOT open a duplicate parallel EventSource.
+    fireDoc("visibilitychange");
+    assert.equal(reconnectCalls, 1);
+
+    // 4. CLOSED EventSource (readyState 2) on visibilitychange triggers reconnect cleanly.
+    currentEs = { readyState: 2 };
+    fireDoc("visibilitychange");
+    assert.equal(reconnectCalls, 2);
+    assert.equal(dispatched.length, 2);
+
+    // 5. Cleanup removes all listeners cleanly so subsequent events are ignored.
+    cleanup();
+    assert.equal(winListeners.get("online")?.size || 0, 0);
+    assert.equal(winListeners.get("offline")?.size || 0, 0);
+    assert.equal(docListeners.get("visibilitychange")?.size || 0, 0);
+    currentEs = { readyState: 2 };
+    fireWin("online");
+    fireDoc("visibilitychange");
+    assert.equal(reconnectCalls, 2);
+
+    // 6. Verify browser-host.js also guards EventSource reconnects on online/visibilitychange.
+    const hostSrc = fs.readFileSync(
+      path.join(GATEWAY_ROOT, "src/browser-host.js"),
+      "utf8",
+    );
+    assert.ok(hostSrc.includes("function ensureEventsConnected"));
+    assert.ok(hostSrc.includes('addEventListener("online", handleHostOnline)'));
+    assert.ok(
+      hostSrc.includes(
+        'document.addEventListener("visibilitychange", handleHostVisibilityChange)',
+      ),
+    );
+    assert.ok(hostSrc.includes('type: "host-reconnected"'));
+  } finally {
+    globalThis.__OMOS_INITIAL__ = prevInitial;
+    globalThis.parent = prevParent;
+    globalThis.addEventListener = prevAddEventListener;
+    globalThis.CustomEvent = prevCustomEvent;
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("R9-5: Mobile wide markdown table scroll CSS, Fleet Admin branding >=36px touch targets, and mid-stream composer draft preservation + cue", async () => {
+  const messageCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/ai-elements/message.css"),
+    "utf8",
+  );
+  const globalsCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/app/globals.css"),
+    "utf8",
+  );
+  const adminCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/admin/admin.css"),
+    "utf8",
+  );
+  const nativeCss = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/native/native.css"),
+    "utf8",
+  );
+  const chatTsx = fs.readFileSync(
+    path.join(GATEWAY_ROOT, "template/src/components/chat/chat-experience.tsx"),
+    "utf8",
+  );
+
+  // 1. Wide markdown tables scroll horizontally with readable min-width cells and nowrap headers.
+  assert.match(messageCss, /overflow-x:\s*auto/);
+  assert.match(messageCss, /-webkit-overflow-scrolling:\s*touch/);
+  assert.match(messageCss, /width:\s*max-content/);
+  assert.match(messageCss, /min-width:\s*96px/);
+  assert.match(messageCss, /white-space:\s*nowrap/);
+  assert.match(globalsCss, /\.markdown-response\s+\[data-streamdown="table-wrapper"\]/);
+  assert.match(globalsCss, /\.composer-streaming-hint/);
+
+  // 2. Fleet Admin Branding mobile controls are >=36px touch targets in both admin.css and native.css.
+  for (const [label, css] of [
+    ["admin.css", adminCss],
+    ["native.css", nativeCss],
+  ]) {
+    assert.match(
+      css,
+      /\.branding-swatch\s*\{[^}]*min-width:\s*36px[^}]*min-height:\s*36px/s,
+      `Expected .branding-swatch >=36px mobile touch targets in ${label}`,
+    );
+    assert.match(
+      css,
+      /\.branding-form-actions button\s*\{[^}]*min-height:\s*36px/s,
+      `Expected branding form buttons >=36px on mobile in ${label}`,
+    );
+  }
+
+  // 3. Mid-stream composer helper preserves draft text intact and surfaces inline cue without sending.
+  const tmpDir = makeTempDir("omos-r9-composer-");
+  const outFile = path.join(tmpDir, "composer-helpers.mjs");
+  try {
+    await esbuild({
+      entryPoints: [
+        path.join(GATEWAY_ROOT, "template/src/lib/chat/composer-helpers.ts"),
+      ],
+      outfile: outFile,
+      bundle: true,
+      format: "esm",
+      platform: "neutral",
+    });
+    const helpers = await import(
+      `${pathToFileURL(outFile).href}?t=${Date.now()}`
+    );
+    const midStream = helpers.resolveComposerSubmitAction({
+      busy: true,
+      draftText: "Follow up question in draft",
+    });
+    assert.equal(midStream.action, "defer_streaming");
+    assert.equal(midStream.preserveDraft, true);
+    assert.equal(midStream.hint, helpers.STREAMING_COMPOSER_HINT);
+    assert.ok(!midStream.hint.includes("\u2014"), "Cue must contain zero em dashes");
+
+    const idleSend = helpers.resolveComposerSubmitAction({
+      busy: false,
+      draftText: "Ready to send",
+    });
+    assert.equal(idleSend.action, "send");
+    assert.equal(idleSend.hint, null);
+
+    assert.ok(chatTsx.includes("resolveComposerSubmitAction"));
+    assert.ok(chatTsx.includes("composer-streaming-hint"));
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -866,6 +866,8 @@ export function resolveHostMutationCacheInvalidation(method, pathname) {
 
   // Contract, approval, proposal, and capability mutations invalidate contractsCache.
   if (
+    cleanPath === "/api/contracts" ||
+    cleanPath.startsWith("/api/contracts/") ||
     cleanPath === "/api/host/contracts" ||
     cleanPath.startsWith("/api/host/contracts/") ||
     cleanPath === "/api/host/approvals" ||
@@ -1182,7 +1184,7 @@ export async function createApplication({
     Number.isFinite(parsedContractsStaleMs) &&
     parsedContractsStaleMs >= 0
       ? parsedContractsStaleMs
-      : DEFAULT_FINGERPRINT_MAX_STALE_AGE_MS;
+      : contractsCacheTtlMs;
   const contractsCache = createFingerprintReadCache({
     ttlMs: contractsCacheTtlMs,
     maxStaleAgeMs: contractsCacheMaxStaleAgeMs,
@@ -1428,6 +1430,18 @@ export async function createApplication({
         prewarm: true,
         backgroundRevalidate: true,
       }).catch(() => {});
+      void resolveContractsEntry({
+        url: new URL("/api/contracts", "http://workspace.invalid"),
+        requestActor,
+        project,
+        gateway,
+        native,
+        nativeSnapshotCache,
+        contractsCache,
+        buildContractsPayload,
+        env,
+        backgroundRevalidate: true,
+      }).catch(() => {});
     }, postTurnWorkRefreshDelayMs);
     timer.unref?.();
     postTurnWorkRefreshTimers.set(scopeKey, timer);
@@ -1621,9 +1635,18 @@ export async function createApplication({
     ) {
       return;
     }
-    if (evType === "turn_end") {
+    if (
+      evType === "turn_end" ||
+      evType === "turn_start" ||
+      evType === "session" ||
+      evType === "tool_start" ||
+      evType === "tool_end" ||
+      evType === "result" ||
+      evType === "input_required" ||
+      evType === "input_resolved"
+    ) {
       // Handled per-actor in sessions.on("update") via SWR mark-stale +
-      // debounced background /api/work refresh so warm caches stay fast.
+      // debounced post-turn background refresh so warm work/contracts caches stay fast.
       bootstrapMetaCache.invalidate();
       return;
     }
@@ -1688,7 +1711,22 @@ export async function createApplication({
   const uploadRoot = path.join(cacheRoot, "uploads");
   await fs.mkdir(uploadRoot, { recursive: true, mode: 0o700 });
   sessions.on("session", (session, turn) => {
-    invalidateReadCaches();
+    const turnActorId =
+      typeof turn?.actorId === "string" &&
+      turn.actorId.trim() &&
+      turn.actorId.trim() !== "local-owner"
+        ? turn.actorId.trim()
+        : null;
+    const scopePrefix = turnActorId ? `${turnActorId}::` : "__owner__::";
+    workCache.markStalePrefix?.(scopePrefix);
+    invalidateReadCaches({
+      invalidateWork: false,
+      invalidateContracts: false,
+      invalidateCompanyContracts: false,
+      invalidateNativeSnapshot: true,
+      invalidateSessions: true,
+      actorId: turnActorId,
+    });
     sourceService.session = session;
     const view = views.get(turn.owner);
     if (view) {
@@ -1951,7 +1989,7 @@ export async function createApplication({
       ].includes(event.data.type)
     ) {
       const scopePrefix = turnActorId ? `${turnActorId}::` : "__owner__::";
-      workCache.invalidatePrefix?.(scopePrefix);
+      workCache.markStalePrefix?.(scopePrefix);
       invalidateReadCaches({
         invalidateWork: false,
         invalidateContracts: false,
@@ -2695,7 +2733,11 @@ export async function createApplication({
         const invalidateForBridgeMutation = () => {
           if (!mutating) return;
           const p = bridgeUrl.pathname;
-          if (p.startsWith("/api/host/")) {
+          if (
+            p.startsWith("/api/host/") ||
+            p === "/api/contracts" ||
+            p.startsWith("/api/contracts/")
+          ) {
             invalidateReadCachesForHostMutation(
               request.method,
               p,
@@ -2706,8 +2748,50 @@ export async function createApplication({
           if (
             p === "/api/timezone" ||
             p === "/api/profile/photo" ||
-            p.startsWith("/api/checkins")
+            p.startsWith("/api/checkins") ||
+            p === "/api/channels" ||
+            p.startsWith("/api/channels/")
           ) {
+            return;
+          }
+          if (
+            p === "/api/conversations" ||
+            p.startsWith("/api/conversations/")
+          ) {
+            sessions.invalidateSnapshotCache?.();
+            return;
+          }
+          if (p === "/api/chat" || p.startsWith("/api/chat/")) {
+            const scopePrefix = scopedBridgeActorId
+              ? `${scopedBridgeActorId}::`
+              : "__owner__::";
+            workCache.markStalePrefix?.(scopePrefix);
+            invalidateReadCaches({
+              invalidateWork: false,
+              invalidateContracts: false,
+              invalidateCompanyContracts: false,
+              invalidateNativeSnapshot: true,
+              invalidateSessions: true,
+              actorId: scopedBridgeActorId,
+            });
+            return;
+          }
+          if (
+            p === "/api/background" ||
+            p.startsWith("/api/documents/uploads") ||
+            p === "/api/native/schedules" ||
+            p.startsWith("/api/native/schedules/") ||
+            p === "/api/native/schedule-series" ||
+            p.startsWith("/api/native/schedule-series/")
+          ) {
+            invalidateReadCaches({
+              invalidateWork: true,
+              invalidateContracts: false,
+              invalidateCompanyContracts: false,
+              invalidateNativeSnapshot: true,
+              invalidateSessions: true,
+              actorId: scopedBridgeActorId,
+            });
             return;
           }
           if (scopedBridgeActorId) {
@@ -4331,6 +4415,7 @@ async function resolveContractsEntry({
   contractsCache = null,
   buildContractsPayload = buildActorContractsPayload,
   env = process.env,
+  backgroundRevalidate = false,
 }) {
   const isScoped = Boolean(
     requestActor?.isScopedEmployee && requestActor?.actorId,
@@ -4411,6 +4496,26 @@ async function resolveContractsEntry({
       etag: `"${sha(json).slice(0, 32)}"`,
     };
   };
+
+  if (
+    backgroundRevalidate &&
+    contractsCache &&
+    typeof contractsCache.revalidate === "function"
+  ) {
+    const changed =
+      typeof contractsCache.hasChangedFingerprint === "function"
+        ? contractsCache.hasChangedFingerprint(actorScope, contractsFp)
+        : false;
+    if (!changed) {
+      return contractsCache.scopes?.get?.(actorScope)?.entry?.value || null;
+    }
+    return await contractsCache.revalidate({
+      scopeKey: actorScope,
+      fingerprint: contractsFp,
+      cacheable: true,
+      compute: computeContractsEntry,
+    });
+  }
 
   const { value: entry } =
     contractsCache && typeof contractsCache.getOrCompute === "function"

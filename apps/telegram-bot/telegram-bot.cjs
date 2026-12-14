@@ -803,16 +803,25 @@ async function uploadGatewayBrandingLogo({ dataBase64, mimeType, actorId, channe
 // Zero secrets ever enter Telegram chat or the LLM context.
 
 function resolveMenuButtonPublicUrl(env = process.env) {
-  const raw =
-    typeof env?.OMOS_PUBLIC_URL === "string" ? env.OMOS_PUBLIC_URL.trim() : "";
-  if (!raw) return "";
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== "https:" || !parsed.hostname) return "";
-    return parsed.toString().replace(/\/+$/, "");
-  } catch {
-    return "";
+  const candidates = [
+    env?.OMOS_PUBLIC_URL,
+    env?.OPENCODE_PUBLIC_URL,
+    env?.PUBLIC_HOST,
+  ];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const raw = typeof candidates[i] === "string" ? candidates[i].trim() : "";
+    if (!raw) continue;
+    const normalized =
+      i === 2 && !/^https?:\/\//i.test(raw) ? `https://${raw}` : raw;
+    try {
+      const parsed = new URL(normalized);
+      if (parsed.protocol !== "https:" || !parsed.hostname) continue;
+      return parsed.toString().replace(/\/+$/, "");
+    } catch {
+      continue;
+    }
   }
+  return "";
 }
 
 function buildChatMenuButtonPayload({ env = process.env, branding = null } = {}) {

@@ -82,7 +82,168 @@ addEventListener("message", (event) => {
     dispatchEvent(new Event("popstate"));
   } else if (type === "company-event")
     dispatchEvent(new CustomEvent("omos:host-event", { detail: data }));
+  else if (type === "host-reconnected") {
+    emitHostReconnected(data);
+  }
 });
+
+export interface EventSourceLike {
+  readyState: number;
+  close?: () => void;
+}
+
+export interface HostReconnectGuardOptions {
+  getEventSource?: () => EventSourceLike | null | undefined;
+  reconnect?: (reason: "online" | "visibilitychange") => void;
+  onReconnected?: (detail: { reason: "online" | "visibilitychange" }) => void;
+  targetWindow?: {
+    addEventListener: (type: string, listener: EventListenerOrEventListenerObject) => void;
+    removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => void;
+    dispatchEvent?: (event: Event) => boolean;
+    navigator?: { onLine?: boolean };
+  };
+  targetDocument?: {
+    addEventListener: (type: string, listener: EventListenerOrEventListenerObject) => void;
+    removeEventListener: (type: string, listener: EventListenerOrEventListenerObject) => void;
+    visibilityState?: string;
+  };
+}
+
+const EVENT_SOURCE_CONNECTING = 0;
+const EVENT_SOURCE_CLOSED = 2;
+let lastHostReconnectedAt = 0;
+
+function emitHostReconnected(
+  detail: { reason?: string } = { reason: "online" },
+  target: { dispatchEvent?: (event: Event) => boolean } | undefined = typeof window !==
+  "undefined"
+    ? window
+    : (globalThis as any),
+) {
+  const now = Date.now();
+  if (now - lastHostReconnectedAt < 250) return false;
+  lastHostReconnectedAt = now;
+  try {
+    if (typeof target?.dispatchEvent === "function" && typeof CustomEvent === "function") {
+      target.dispatchEvent(new CustomEvent("omos:host-reconnected", { detail }));
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+export function installHostEventReconnectGuard(
+  options: HostReconnectGuardOptions = {},
+): () => void {
+  const win =
+    options.targetWindow ??
+    (typeof window !== "undefined" ? window : undefined);
+  const doc =
+    options.targetDocument ??
+    (typeof document !== "undefined" ? document : undefined);
+  if (!win || typeof win.addEventListener !== "function") return () => {};
+
+  let sawOffline = false;
+  let reconnecting = false;
+  let cleanedUp = false;
+
+  const dispatchReconnected = (reason: "online" | "visibilitychange") => {
+    const detail = { reason };
+    options.onReconnected?.(detail);
+    try {
+      if (
+        typeof win.dispatchEvent === "function" &&
+        typeof CustomEvent === "function"
+      ) {
+        win.dispatchEvent(new CustomEvent("omos:host-reconnected", { detail }));
+      }
+    } catch {}
+  };
+
+  const checkAndReconnect = (reason: "online" | "visibilitychange") => {
+    if (cleanedUp || reconnecting) return false;
+    if (win.navigator && win.navigator.onLine === false) return false;
+
+    if (typeof options.getEventSource === "function") {
+      const es = options.getEventSource();
+      const readyState = es ? es.readyState : EVENT_SOURCE_CLOSED;
+      const isClosed = !es || readyState === EVENT_SOURCE_CLOSED;
+      const isConnecting =
+        Boolean(es) && readyState === EVENT_SOURCE_CONNECTING;
+      const returningFromOffline = sawOffline || reason === "online";
+
+      if (
+        !isClosed &&
+        (!returningFromOffline || (isConnecting && !sawOffline))
+      ) {
+        return false;
+      }
+      sawOffline = false;
+      reconnecting = true;
+      try {
+        options.reconnect?.(reason);
+        dispatchReconnected(reason);
+      } finally {
+        reconnecting = false;
+      }
+      return true;
+    }
+
+    const returningFromOffline = sawOffline || reason === "online";
+    if (!returningFromOffline) {
+      options.reconnect?.(reason);
+      return false;
+    }
+    sawOffline = false;
+    reconnecting = true;
+    try {
+      options.reconnect?.(reason);
+      dispatchReconnected(reason);
+    } finally {
+      reconnecting = false;
+    }
+    return true;
+  };
+
+  const handleOffline = () => {
+    sawOffline = true;
+  };
+  const handleOnline = () => {
+    checkAndReconnect("online");
+  };
+  const handleVisibilityChange = () => {
+    if (!doc || doc.visibilityState === "visible") {
+      checkAndReconnect("visibilitychange");
+    }
+  };
+
+  win.addEventListener("offline", handleOffline);
+  win.addEventListener("online", handleOnline);
+  doc?.addEventListener("visibilitychange", handleVisibilityChange);
+
+  return () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    win.removeEventListener("offline", handleOffline);
+    win.removeEventListener("online", handleOnline);
+    doc?.removeEventListener("visibilitychange", handleVisibilityChange);
+  };
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  const disposeHostReconnect = installHostEventReconnectGuard({
+    reconnect(reason) {
+      notify("events.reconnect", {
+        reason,
+        sawOffline: reason === "online",
+      });
+    },
+    onReconnected() {
+      lastHostReconnectedAt = Date.now();
+    },
+  });
+  window.addEventListener("pagehide", disposeHostReconnect, { once: true });
+}
 export function usePathname() {
   return useSyncExternalStore(
     (f) => {

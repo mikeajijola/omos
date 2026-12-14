@@ -44,7 +44,9 @@ let current = null,
   };
 const status = document.getElementById("host-status"),
   frames = document.getElementById("frames");
+let activeNoticePreview = false;
 function notice(message, preview = false) {
+  activeNoticePreview = Boolean(message && preview);
   document.getElementById("recovery").hidden = !message || preview;
   status.replaceChildren();
   status.style.display = message ? "block" : "none";
@@ -1005,6 +1007,12 @@ addEventListener("message", (event) => {
       }
     }
   }
+  if (type === "events.reconnect" && owner === current) {
+    ensureEventsConnected(
+      data?.reason === "visibilitychange" ? "visibilitychange" : "online",
+      { forceOffline: Boolean(data?.sawOffline) },
+    );
+  }
 });
 addEventListener("popstate", () => {
   closeBrowserSurface();
@@ -1082,20 +1090,89 @@ events.addEventListener("branding", (event) => {
   } catch {}
 });
 let recoveryTimer;
+let sawOffline = false;
+let reconnectingEvents = false;
+let pendingReconnectReason = null;
+function ensureEventsConnected(
+  reason = "online",
+  { forceOffline = false } = {},
+) {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    return false;
+  }
+  if (reconnectingEvents) return false;
+  const readyState = eventSource ? eventSource.readyState : EventSource.CLOSED;
+  const isClosed = !eventSource || readyState === EventSource.CLOSED;
+  const isConnecting =
+    Boolean(eventSource) && readyState === EventSource.CONNECTING;
+  const returningFromOffline =
+    sawOffline || forceOffline || reason === "online";
+  if (
+    !isClosed &&
+    (!returningFromOffline || (isConnecting && !sawOffline && !forceOffline))
+  ) {
+    return false;
+  }
+  sawOffline = false;
+  reconnectingEvents = true;
+  pendingReconnectReason = reason;
+  clearTimeout(recoveryTimer);
+  events.open();
+  return true;
+}
 events.onerror = () => {
+  reconnectingEvents = false;
   clearTimeout(recoveryTimer);
   recoveryTimer = setTimeout(() => {
     void api("host/state")
       .then((response) => {
         if (response.ok) {
-          if (eventSource.readyState !== EventSource.OPEN) events.open();
+          if (eventSource.readyState !== EventSource.OPEN) {
+            pendingReconnectReason = "error-recovery";
+            events.open();
+          }
           return load();
         }
       })
       .catch(() => events.onerror());
   }, 1500);
 };
-events.onopen = () => clearTimeout(recoveryTimer);
+events.onopen = () => {
+  clearTimeout(recoveryTimer);
+  reconnectingEvents = false;
+  if (!activeNoticePreview) notice("");
+  if (pendingReconnectReason) {
+    const reason = pendingReconnectReason;
+    pendingReconnectReason = null;
+    current?.frame?.contentWindow?.postMessage(
+      {
+        channel: current.channel,
+        type: "host-reconnected",
+        data: { reason },
+      },
+      "*",
+    );
+  }
+};
+const handleHostOffline = () => {
+  sawOffline = true;
+};
+const handleHostOnline = () => {
+  ensureEventsConnected("online", { forceOffline: true });
+};
+const handleHostVisibilityChange = () => {
+  if (document.visibilityState === "visible") {
+    ensureEventsConnected("visibilitychange");
+  }
+};
+addEventListener("offline", handleHostOffline);
+addEventListener("online", handleHostOnline);
+document.addEventListener("visibilitychange", handleHostVisibilityChange);
+addEventListener("beforeunload", () => {
+  removeEventListener("offline", handleHostOffline);
+  removeEventListener("online", handleHostOnline);
+  document.removeEventListener("visibilitychange", handleHostVisibilityChange);
+});
 events.onmessage = (event) =>
   current?.frame.contentWindow.postMessage(
     {

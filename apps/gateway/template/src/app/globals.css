@@ -2075,3 +2075,36 @@ tbody tr:last-child td {
   display: block;
   margin-top: 8px;
 }
+
+.composer-streaming-hint {
+  margin-top: 8px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--soft);
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.markdown-response [data-streamdown="table-wrapper"],
+.markdown-response [data-streamdown="table-wrapper"] > div {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.markdown-response table {
+  width: max-content;
+  min-width: 100%;
+}
+.markdown-response th {
+  white-space: nowrap;
+}
+@media (max-width: 700px) {
+  .markdown-response :is(th, td) {
+    min-width: 96px;
+  }
+}
