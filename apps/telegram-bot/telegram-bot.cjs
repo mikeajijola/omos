@@ -19,7 +19,8 @@ const STATE_DIR =
 const SERVICE_JSON = path.join(STATE_DIR, "service.json");
 const BOT_STATE_FILE = path.join(STATE_DIR, "telegram-bot-state.json");
 const BOT_ENV_FILE = path.join(STATE_DIR, "telegram.env");
-const DEFAULT_DIR = process.env.OPENCODE_DEFAULT_DIR || "/data/workspace";
+const DEFAULT_DIR =
+  process.env.OMOS_DEFAULT_DIR || process.env.OPENCODE_DEFAULT_DIR || "/data/workspace";
 
 // Optional local fallback env file (for non-Docker runs)
 function loadEnvFile() {
@@ -855,7 +856,11 @@ function getPublicOrigin() {
   if (host) {
     return /^https?:\/\//i.test(host) ? host.replace(/\/+$/, "") : `https://${host.replace(/\/+$/, "")}`;
   }
-  for (const candidate of [process.env.OPENCODE_PUBLIC_URL, process.env.NEO_PUBLIC_URL]) {
+  for (const candidate of [
+    process.env.OMOS_PUBLIC_URL,
+    process.env.OPENCODE_PUBLIC_URL,
+    process.env.NEO_PUBLIC_URL,
+  ]) {
     if (!candidate) continue;
     try {
       return new URL(candidate).origin;
@@ -1003,7 +1008,7 @@ async function mintAndSendVaultCard(chatId, threadId, site = "") {
     ...(threadId ? { message_thread_id: threadId } : {}),
     text:
       `🔐 <b>Secure Vault Card</b>${siteLine}\n\n` +
-      `Open the single-use 5-minute HTTPS card below to seal your credentials directly into the vault.\n` +
+      `Open the single-use 15-minute HTTPS card below to save your sign-in details directly into the vault.\n` +
       `<i>Never paste passwords or TOTP seeds into Telegram chat.</i>\n\n` +
       `<a href="${escapeHtml(cardUrl)}">${escapeHtml(cardUrl)}</a>`,
     reply_markup: {
@@ -2202,7 +2207,7 @@ async function tgSendPhoto(chatId, threadId, image, options = {}) {
       if (headers.authorization) authHeaders.authorization = headers.authorization;
       const res = await fetch(targetUrl, { headers: authHeaders });
       if (!res.ok) {
-        throw new Error(`Failed to fetch OpenCode media ${targetUrl}: ${res.status}`);
+        throw new Error(`Failed to fetch workspace media ${targetUrl}: ${res.status}`);
       }
       const ct = res.headers.get("content-type")?.split(";")[0]?.trim();
       if (ct && ct.startsWith("image/")) mime = ct;
@@ -2823,6 +2828,7 @@ function renderTelegramHtmlChunks(markdown, options = {}) {
 // ---------- Session, Tool & Turn Helpers ----------
 
 function getOpenCodePublicUrl() {
+  if (process.env.OMOS_PUBLIC_URL) return process.env.OMOS_PUBLIC_URL;
   if (process.env.OPENCODE_PUBLIC_URL) return process.env.OPENCODE_PUBLIC_URL;
   if (process.env.VSCODE_PROXY_URI) {
     return process.env.VSCODE_PROXY_URI.replaceAll("{{port}}", "4096");
@@ -3794,10 +3800,10 @@ async function handleInternalVaultEvent(req, res) {
       lines.push(`Tap below to approve 1-time out-of-band autofill (zero secrets enter chat).`);
     } else if (cardUrl) {
       lines.push(
-        `No saved credential yet. Tap below to seal your login via a single-use 5-minute HTTPS Vault Card.`
+        `No saved login yet. Tap below to save your sign-in details via a single-use 15-minute HTTPS login card.`
       );
     } else {
-      lines.push(`Use <code>/vault</code> to review or seal credentials out-of-band.`);
+      lines.push(`Use <code>/vault</code> to review or save sign-in details out-of-band.`);
     }
 
     const inline_keyboard = [];
@@ -9669,7 +9675,7 @@ async function handleUpdate(update) {
         await mintAndSendVaultCard(chatId, threadId, site);
         await tgCall("answerCallbackQuery", {
           callback_query_id: cq.id,
-          text: "Secure Vault Card minted (5 min).",
+          text: "Secure Vault Card minted (15 min).",
         });
       } catch (err) {
         await tgCall("answerCallbackQuery", {
@@ -10634,7 +10640,7 @@ async function handleUpdate(update) {
       return;
     }
     const ownerLines = state.allowedUserIds.map(
-      (id) => `• <code>${escapeHtml(id)}</code> — 🔒 owner (private)`
+      (id) => `• <code>${escapeHtml(id)}</code> - 🔒 owner (private)`
     );
     const dmEntries = Object.entries(state.dmUsers || {}).filter(
       ([, info]) => info && (info.tier === "guest" || info.tier === "shared")
@@ -10647,7 +10653,7 @@ async function handleUpdate(update) {
             if (info.name) nameParts.push(escapeHtml(info.name));
             if (info.username) nameParts.push(`@${escapeHtml(info.username)}`);
             const who = nameParts.length > 0 ? ` (${nameParts.join(" · ")})` : "";
-            return `• <code>${escapeHtml(uid)}</code>${who} — ${tierBadge}`;
+            return `• <code>${escapeHtml(uid)}</code>${who} - ${tierBadge}`;
           })
         : [`<i>None yet. Approve via 1-tap request or <code>/allowuser &lt;userId&gt; [guest|shared]</code>.</i>`];
     await tgSendHtmlSafe({

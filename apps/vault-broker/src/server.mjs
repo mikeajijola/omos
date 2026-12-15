@@ -22,8 +22,8 @@ import {
 } from "./branding.mjs";
 
 const MAX_BODY_BYTES = 128 * 1024; // 128 KiB hard cap for broker/card payloads
-const DEFAULT_LOGIN_REQUEST_TTL_MS = 5 * 60 * 1000;
-const DEFAULT_CARD_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_LOGIN_REQUEST_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_CARD_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_NOTIFY_TIMEOUT_MS = 3000;
 const ANDROID_SURFACE_RE = /(?:android|phone|instagram|whatsapp|tiktok|okta[\s._-]*verify)/i;
 

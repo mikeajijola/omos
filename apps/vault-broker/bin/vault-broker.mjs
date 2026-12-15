@@ -51,6 +51,13 @@ const neoAutofill = createNeoAutofill({
   ...(process.env.NEO_HOST_HEADER ? { hostHeader: process.env.NEO_HOST_HEADER } : {}),
 });
 
+const parsePositiveMs = (raw) => {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+};
+const envLoginRequestTtlMs = parsePositiveMs(process.env.VAULT_LOGIN_REQUEST_TTL_MS);
+const envCardTtlMs = parsePositiveMs(process.env.VAULT_CARD_TTL_MS);
+
 const broker = createVaultBroker({
   backend,
   smsFilter,
@@ -61,6 +68,8 @@ const broker = createVaultBroker({
   gatewayUrl: process.env.GATEWAY_URL || process.env.OMOS_GATEWAY_URL || "http://gateway:3220",
   brandingEnv: process.env,
   allowAutoFill: process.env.VAULT_ALLOW_AUTOFILL !== "0",
+  ...(envLoginRequestTtlMs ? { loginRequestTtlMs: envLoginRequestTtlMs } : {}),
+  ...(envCardTtlMs ? { cardTtlMs: envCardTtlMs } : {}),
   logger: (entry) => {
     // Strictly sanitized structured logs: never contains secrets, passwords, seeds, or SMS bodies.
     process.stdout.write(JSON.stringify(entry) + "\n");

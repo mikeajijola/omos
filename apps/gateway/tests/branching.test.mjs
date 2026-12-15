@@ -490,6 +490,21 @@ test("winnow:e4b Tier 3 router classifies main, new_branch, and continue:<branch
   // Mock /v1/systemone winnow classifier
   const mockFetch = async (url, opts) => {
     const body = JSON.parse(opts.body);
+    if (body?.questions?.interactive_card && !body?.questions?.branch_route) {
+      return new Response(
+        JSON.stringify({
+          model: "winnow:e4b",
+          answers: {
+            interactive_card: {
+              type: "choice",
+              choice: "none",
+              confidence: 0.95,
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
     classifierCalls.push({ url: String(url), body });
     const choices = Object.keys(body.questions.branch_route.criteria);
     const latestMsg = body.state.split("\n\n")[0] || "";
@@ -711,6 +726,21 @@ test("winnow accepts low-margin valid choices (confidence 0.0546), honors OMOS_R
 
   const mockFetch = async (url, opts) => {
     const body = JSON.parse(opts.body);
+    if (body?.questions?.interactive_card && !body?.questions?.branch_route) {
+      return new Response(
+        JSON.stringify({
+          model: "winnow:e4b",
+          answers: {
+            interactive_card: {
+              type: "choice",
+              choice: "none",
+              confidence: 0.95,
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
     capturedPayloads.push({ url: String(url), body });
     const choices = Object.keys(body.questions.branch_route.criteria);
     const latestMsg = body.state.split("\n\n")[0] || "";
@@ -2351,8 +2381,8 @@ test("Vault login hint auto-injects ONLY on private login prompts when VAULT_BRO
     const privPrompt = privRunner.calls.find((c) => c.method === "prompt").params.text;
     assert.match(privPrompt, /<vault_login_hint>/);
     assert.match(privPrompt, /\$VAULT_BROKER_URL/);
-    assert.match(privPrompt, /POST \/v1\/login-requests/);
-    assert.match(privPrompt, /POST \/v1\/cards/);
+    assert.match(privPrompt, /\/v1\/login-requests/);
+    assert.match(privPrompt, /cardUrl/);
     privRunner.finishTurn(privLogin.turn, {
       sessionId: "sess-priv-login",
       text: "Sent login card.",
@@ -2491,4 +2521,84 @@ test("deterministicFallbackRoute recognizes '<service> is logged in' and '<servi
     target: "main",
     reason: "fallback_question",
   });
+});
+
+test("default trunk limits keep 12+ consecutive tool-heavy main turns (>36 tools) in one continuous session with zero trunk_rotated splits", async () => {
+  const repoDir = makeTempDir("gw-repo-continuous-trunk-");
+  const clients = [];
+  const gw = await createGateway({
+    repoDir,
+    token: "cont-tok",
+    env: {},
+    createClient: () => {
+      const c = new StrictSingleJobNative(clients.length);
+      clients.push(c);
+      return c;
+    },
+  });
+  const srv = await startTestServer(gw);
+  const headers = {
+    authorization: "Bearer cont-tok",
+    "content-type": "application/json",
+  };
+
+  try {
+    const seenSessions = new Set();
+    let callSeq = 0;
+    for (let turnIdx = 1; turnIdx <= 12; turnIdx++) {
+      const res = await (
+        await fetch(`${srv.baseUrl}/api/host/agent`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            repoId: "actor:continuous-test",
+            branch: "main",
+            text: `Continuous check turn ${turnIdx}: verify state`,
+          }),
+        })
+      ).json();
+      assert.equal(res.branch, "main");
+      if (turnIdx > 1) {
+        assert.equal(
+          res.session,
+          "sess-continuous-main-1",
+          `Turn ${turnIdx} must stay on the exact same continuous main session`,
+        );
+      }
+      // Emit 4 tool_start events per turn (48 total tools across 12 turns, well above the old 15-tool cap!)
+      for (let t = 1; t <= 4; t++) {
+        callSeq += 1;
+        clients[0].emit("event", {
+          turn: res.turn,
+          cursor: callSeq,
+          data: {
+            type: "tool_start",
+            call_id: `cont-call-${callSeq}`,
+            name: "shell",
+            action: "exec",
+          },
+        });
+      }
+      clients[0].finishTurn(res.turn, {
+        sessionId: "sess-continuous-main-1",
+        text: `Completed continuous turn ${turnIdx}.`,
+      });
+      seenSessions.add("sess-continuous-main-1");
+    }
+
+    const repoAfter = gw.repos.load("actor:continuous-test");
+    assert.equal(seenSessions.size, 1);
+    assert.equal(repoAfter.trunkSessionId, "sess-continuous-main-1");
+    assert.equal(repoAfter.trunkTurnCount, 12);
+    assert.equal(repoAfter.trunkToolCallCount, 48);
+    assert.equal(repoAfter.archivedTrunkSessionIds.length, 0);
+    assert.equal(
+      repoAfter.commits.filter((c) => c.kind === "trunk_rotated").length,
+      0,
+    );
+    assert.equal(gw.repos.shouldRotateTrunk(repoAfter).rotate, false);
+  } finally {
+    await srv.close();
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
 });

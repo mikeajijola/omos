@@ -1368,3 +1368,57 @@ test("9. Vault Card dynamically inherits live /api/branding, renders plain-langu
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("10. Default Vault Card and login-request TTL is 15 minutes (900_000ms), remaining valid at 10m and expiring after 15m", async () => {
+  const dir = makeTempDir();
+  const masterKey = randomBytes(32).toString("base64");
+  const brokerToken = randomBytes(24).toString("hex");
+  let fakeNow = Date.parse("2026-12-15T10:00:00.000Z");
+
+  const backend = await createVaultBackend({
+    backend: "local-envelope",
+    dataDir: dir,
+    masterKey,
+  });
+
+  const broker = createVaultBroker({
+    backend,
+    brokerToken,
+    now: () => fakeNow,
+  });
+
+  const server = broker.createHttpServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const auth = { authorization: `Bearer ${brokerToken}` };
+
+  try {
+    const reqRes = await fetch(`${baseUrl}/v1/login-requests`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({ site: "jobserve.com", reason: "Sign in to search roles", notify: false }),
+    });
+    assert.equal(reqRes.status, 201);
+    const created = await reqRes.json();
+    assert.equal(
+      Date.parse(created.expiresAt) - fakeNow,
+      15 * 60 * 1000,
+      "Login request default TTL must be 15 minutes",
+    );
+    assert.ok(created.cardPath);
+
+    // Still active at 10 minutes (would have expired under legacy 5-minute TTL!)
+    fakeNow += 10 * 60 * 1000;
+    const at10m = await fetch(`${baseUrl}${created.cardPath}`);
+    assert.equal(at10m.status, 200);
+
+    // Expires cleanly once past 15 minutes
+    fakeNow += 5 * 60 * 1000 + 1000;
+    const after15m = await fetch(`${baseUrl}${created.cardPath}`);
+    assert.equal(after15m.status, 410);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await broker.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

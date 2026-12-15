@@ -258,7 +258,7 @@ export function renderVaultLoginHint({ sourceChannel = null } = {}) {
   const channelNote =
     cleanChannel === "web"
       ? "Share the returned `cardUrl` directly in chat as a clickable link (and if paired, Telegram also receives the card) and pause cleanly until the user submits credentials."
-      : "Share the returned `cardUrl` directly in chat as a clickable link so the user can seal credentials safely, then pause cleanly until they submit.";
+      : "Share the returned `cardUrl` directly in chat as a clickable link so the user can save their sign-in details safely, then pause cleanly until they submit.";
   return [
     "<vault_login_hint>",
     "For logins, passwords, or 2FA/OTP, NEVER ask the user to paste passwords or secrets directly into chat.",
