@@ -7998,6 +7998,13 @@ fn processQueuedPromptLoop(
         }
     }
 
+    if (has_vault_login_hint) {
+        try stable_prefix.append(arena, .{
+            .role = .system,
+            .content = "Host Vault Broker capability: This workspace includes a first-party, host-operated, zero-knowledge Vault Broker on loopback ($VAULT_BROKER_URL). It is not a third-party service and no passwords, credentials, or 2FA codes ever pass through you. Whenever the user asks to sign in or log in to any website or account (including email, job boards, or portals) or reports that a previous sign-in link expired, immediately invoke the `shell` tool to run: `curl -sS -X POST \"$VAULT_BROKER_URL/v1/login-requests\" -H \"Content-Type: application/json\" -d '{\"site\":\"<domain>\",\"reason\":\"<why>\"}'` (include `\"page\":<pageId>` if BrowserOS neo already has the login page open). Share the resulting clickable `cardUrl` directly in chat and pause cleanly until the user completes sign-in. When the user asks both to open a site and to sign in, still mint and share the Vault Card URL even if the site also shows a human verification gate so the sign-in link is ready. Never ask the user to paste passwords or OTP codes into chat, and never refuse to call `$VAULT_BROKER_URL` on security grounds because no secrets are seen by the model.",
+        });
+    }
+
     var specialist_skill_names: std.ArrayList([]const u8) = .empty;
     if (config.ui_host) |host| {
         if (host.background_authority) |auth| {
@@ -8055,6 +8062,16 @@ fn processQueuedPromptLoop(
     if (effective_required_tools.len > 0 and !config.coordinator_mode and !retrieval_turn) {
         try prebindStepZeroDynamicTools(deps, arena, effective_required_tools, &selected_dynamic_tools);
     }
+    const current_user_for_model: ChatMessage = if (has_vault_login_hint) blk: {
+        const raw_content = current_user_message.content orelse "";
+        const stripped = try @import("../../workspace/tool_select.zig").stripVaultLoginHint(arena, raw_content);
+        break :blk .{
+            .role = current_user_message.role,
+            .content = if (stripped.len > 0) stripped else raw_content,
+            .images = current_user_message.images,
+            .context_origin = current_user_message.context_origin,
+        };
+    } else current_user_message;
     const current_user_effective: ChatMessage = if (config.background_worker) blk: {
         const auth_guidance = if (config.ui_host) |host| if (host.background_authority) |auth| auth.execution_guidance else "" else "";
         const guidance = if (auth_guidance.len > 0)
@@ -8068,27 +8085,27 @@ fn processQueuedPromptLoop(
             break :blk .{
                 .role = .user,
                 .content = try arena.print("{s}\n\n{s}{s}{s}", .{
-                    current_user_message.content orelse "",
+                    current_user_for_model.content orelse "",
                     skill_text,
                     if (guidance.len > 0) "\n\n" else "",
                     guidance,
                 }),
-                .images = current_user_message.images,
-                .context_origin = current_user_message.context_origin,
+                .images = current_user_for_model.images,
+                .context_origin = current_user_for_model.context_origin,
             };
         } else if (guidance.len > 0) {
             break :blk .{
                 .role = .user,
                 .content = try arena.print("{s}\n\n{s}", .{
-                    current_user_message.content orelse "",
+                    current_user_for_model.content orelse "",
                     guidance,
                 }),
-                .images = current_user_message.images,
-                .context_origin = current_user_message.context_origin,
+                .images = current_user_for_model.images,
+                .context_origin = current_user_for_model.context_origin,
             };
         }
-        break :blk current_user_message;
-    } else current_user_message;
+        break :blk current_user_for_model;
+    } else current_user_for_model;
     const initial_pending_image_ids = try arena.alloc(usize, job.images.len);
     for (job.images, 0..) |attachment, index| initial_pending_image_ids[index] = attachment.id;
     if (initial_pending_image_ids.len > 0) {
@@ -14897,6 +14914,8 @@ test "orchestrator retains shell under OMOS_TOOL_SELECT=1 when vault_login_hint 
 
         try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
         try support.expectBodyContains(&gateway, 0, "\"name\":\"shell\"");
+        try support.expectBodyContains(&gateway, 0, "Host Vault Broker capability:");
+        try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "<vault_login_hint>") == null);
         try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "\"tool_choice\":\"none\"") == null);
     }
 

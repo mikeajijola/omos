@@ -28,6 +28,12 @@ const BROWSER_SIGNAL_RE =
 const PORTAL_ACTION_RE =
   /\b(?:apply|application|applications|submit|account|portal|inbox|email|dashboard|messages|profile|jobs?|careers?|register|member|client\s+portal|timesheet|expenses?|payroll)\b/i;
 
+const RECENT_VAULT_CARD_RE =
+  /\/vault\/card\/[A-Za-z0-9._-]+|\bvault\s+(?:credential\s+)?card\b|\bsign-?in\s+(?:card|link)\b/i;
+
+const VAULT_RESEND_FOLLOWUP_RE =
+  /\b(?:expired?|expiring|timed?\s*out|resend|re-?send|send\s+(?:it|that|the\s+(?:link|card)|another|a\s+new\s+one)\s+again|new\s+(?:link|card)|fresh\s+(?:link|card)|another\s+(?:link|card)|didn't\s+work|did\s+not\s+work|not\s+working|invalid\s+(?:link|card))\b/i;
+
 function isSystemOneModel(model) {
   const clean = String(model || "").trim().toLowerCase();
   return (
@@ -178,6 +184,7 @@ export async function classifyInteractiveCardIntent({
   trustTier = "private",
   hasBrowserSurface = false,
   sourceChannel = null,
+  recentAssistantText = "",
   env = process.env,
   fetchImpl = globalThis.fetch,
   timeoutMs = undefined,
@@ -198,6 +205,20 @@ export async function classifyInteractiveCardIntent({
       card: "none",
       confidence: 1,
       reason: "trivial_chat",
+      source: "fast_path",
+    };
+  }
+
+  const priorAssistant = String(recentAssistantText || "").trim();
+  if (
+    priorAssistant &&
+    RECENT_VAULT_CARD_RE.test(priorAssistant) &&
+    VAULT_RESEND_FOLLOWUP_RE.test(rawText)
+  ) {
+    return {
+      card: "vault_login",
+      confidence: 0.98,
+      reason: "vault_card_resend_followup",
       source: "fast_path",
     };
   }

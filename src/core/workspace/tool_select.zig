@@ -195,6 +195,59 @@ pub fn hasVaultLoginHint(prompt: []const u8) bool {
     return hasXmlTagIgnoreCase(prompt, "vault_login_hint");
 }
 
+/// Remove `<vault_login_hint ...>...</vault_login_hint>` blocks from a prompt
+/// while preserving all other user text and context envelopes. Caller owns the
+/// returned slice in `alloc`.
+pub fn stripVaultLoginHint(alloc: std.mem.Allocator, prompt: []const u8) std.mem.Allocator.Error![]u8 {
+    const open_tag = "vault_login_hint";
+    const close_tag = "</vault_login_hint>";
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+
+    var cursor: usize = 0;
+    while (cursor < prompt.len) {
+        var found_open: ?usize = null;
+        var i: usize = cursor;
+        while (i + open_tag.len + 1 < prompt.len) : (i += 1) {
+            if (prompt[i] != '<') continue;
+            if (!std.ascii.eqlIgnoreCase(prompt[i + 1 .. i + 1 + open_tag.len], open_tag)) continue;
+            const boundary = prompt[i + 1 + open_tag.len];
+            if (boundary == '>' or std.ascii.isWhitespace(boundary)) {
+                found_open = i;
+                break;
+            }
+        }
+        const open_pos = found_open orelse {
+            try out.appendSlice(alloc, prompt[cursor..]);
+            break;
+        };
+        if (open_pos > cursor) {
+            try out.appendSlice(alloc, prompt[cursor..open_pos]);
+        }
+        var found_close: ?usize = null;
+        var j: usize = open_pos + open_tag.len + 1;
+        while (j + close_tag.len <= prompt.len) : (j += 1) {
+            if (std.ascii.eqlIgnoreCase(prompt[j .. j + close_tag.len], close_tag)) {
+                found_close = j + close_tag.len;
+                break;
+            }
+        }
+        if (found_close) |end_pos| {
+            cursor = end_pos;
+            while (cursor < prompt.len and (prompt[cursor] == '\r' or prompt[cursor] == '\n')) {
+                cursor += 1;
+            }
+        } else {
+            break;
+        }
+    }
+
+    const trimmed = std.mem.trim(u8, out.items, " \t\r\n");
+    const result = try alloc.dupe(u8, trimmed);
+    out.deinit(alloc);
+    return result;
+}
+
 pub fn hasBrowserHelpHint(prompt: []const u8) bool {
     return hasXmlTagIgnoreCase(prompt, "browser_help_hint");
 }
@@ -838,4 +891,18 @@ test "tool_select keeps shell advertised when vault_login_hint is present" {
     try std.testing.expect(!hasVaultLoginHint("<vault_login_hint_other>nope</vault_login_hint_other>"));
     try std.testing.expect(hasBrowserHelpHint("<browser_help_hint>captcha help</browser_help_hint>"));
     try std.testing.expect(!hasBrowserHelpHint("Plain message without hints"));
+
+    const cleaned = try stripVaultLoginHint(alloc, raw_job_board);
+    try std.testing.expectEqualStrings(
+        "Open https://jobs.example.com/account in BrowserOS neo and check my saved jobs",
+        cleaned,
+    );
+    const cleaned_with_other = try stripVaultLoginHint(
+        alloc,
+        "<personal_uploads>cv.pdf</personal_uploads>\n\n<vault_login_hint>secret hint</vault_login_hint>\n\nSign in to portal",
+    );
+    try std.testing.expectEqualStrings(
+        "<personal_uploads>cv.pdf</personal_uploads>\n\nSign in to portal",
+        cleaned_with_other,
+    );
 }

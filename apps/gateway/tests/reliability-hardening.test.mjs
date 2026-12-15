@@ -5456,6 +5456,30 @@ test("ollaya (winnow:e4b) classifyInteractiveCardIntent classifies vault_login, 
   assert.equal(untrustedVerdict.card, "none");
   assert.equal(seenClassifierCalls.length, callCountBefore, "Non-private turns must make ZERO classifier calls");
 
+  // 3b. Expired/resend follow-up right after a /vault/card/ reply triggers vault_login on private turns only
+  const resendVerdict = await classifyInteractiveCardIntent({
+    text: "It seems to have expired can you send it again",
+    trustTier: "private",
+    hasBrowserSurface: true,
+    recentAssistantText:
+      "Please sign in using this secure link: https://example.com/vault/card/abc123",
+    env: ollayaEnv,
+    fetchImpl: makeMockOllayaFetch("none"),
+  });
+  assert.equal(resendVerdict.card, "vault_login");
+  assert.equal(resendVerdict.reason, "vault_card_resend_followup");
+
+  const sharedResendVerdict = await classifyInteractiveCardIntent({
+    text: "It seems to have expired can you send it again",
+    trustTier: "shared",
+    hasBrowserSurface: true,
+    recentAssistantText:
+      "Please sign in using this secure link: https://example.com/vault/card/abc123",
+    env: ollayaEnv,
+    fetchImpl: makeMockOllayaFetch("vault_login"),
+  });
+  assert.equal(sharedResendVerdict.card, "none");
+
   // 4. Deterministic fallback fires on portal/application/browser turns even WITHOUT literal word "login"
   assert.equal(
     deterministicCardFallback({

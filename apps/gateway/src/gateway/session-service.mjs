@@ -853,7 +853,11 @@ export class SessionService extends EventEmitter {
   async _buildInteractiveCardHint(
     rawUserText,
     trustTier,
-    { hasBrowserSurface = false, sourceChannel = null } = {},
+    {
+      hasBrowserSurface = false,
+      sourceChannel = null,
+      recentAssistantText = "",
+    } = {},
   ) {
     const tier = normalizeTrustTier(trustTier, "private");
     if (tier !== "private") return "";
@@ -862,6 +866,7 @@ export class SessionService extends EventEmitter {
       trustTier: tier,
       hasBrowserSurface,
       sourceChannel,
+      recentAssistantText,
       env: this.env,
       fetchImpl: this.fetchImpl,
     });
@@ -2764,10 +2769,13 @@ export class SessionService extends EventEmitter {
           cleanGroupScope,
           effectiveTrustTier,
         );
+        const recentDirectAssistantText =
+          (conversationId && this.bySession.get(conversationId)?.text) || "";
         const [vaultHint, uploadsHint, promotionHint] = await Promise.all([
           this._buildInteractiveCardHint(text, effectiveTrustTier, {
             hasBrowserSurface: Boolean(effectiveBrowserMcpUrl),
             sourceChannel: turn.sourceChannel,
+            recentAssistantText: recentDirectAssistantText,
           }),
           this._buildPersonalUploadsHint(effectiveActorId, effectiveTrustTier),
           this._buildCompanyPromotionHint(text, effectiveActorId, effectiveTrustTier),
@@ -3113,11 +3121,19 @@ export class SessionService extends EventEmitter {
           turn.session = latestSession;
         }
       }
+      const recentRepoState = repoStore.load(begun.repoId);
+      const recentRepoAssistantText =
+        begun.branch === "main"
+          ? recentRepoState?.mainExchanges?.at(-1)?.assistant || ""
+          : recentRepoState?.branches?.[begun.branch]?.lastAssistantMessage ||
+            recentRepoState?.mainExchanges?.at(-1)?.assistant ||
+            "";
       const [repoInteractiveCardHint, repoUploadsHint, repoPromotionHint] =
         await Promise.all([
           this._buildInteractiveCardHint(text, effectiveTrustTier, {
             hasBrowserSurface: Boolean(effectiveBrowserMcpUrl),
             sourceChannel: turn.sourceChannel,
+            recentAssistantText: recentRepoAssistantText,
           }),
           this._buildPersonalUploadsHint(effectiveActorId, effectiveTrustTier),
           this._buildCompanyPromotionHint(text, effectiveActorId, effectiveTrustTier),
