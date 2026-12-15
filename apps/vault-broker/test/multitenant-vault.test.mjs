@@ -78,6 +78,10 @@ test("1. validateNamespace & validateNeoServiceName enforce strict canonical rul
   assert.equal(validateNeoServiceName("neo-alice"), "neo-alice");
   assert.equal(validateNeoServiceName("neo-company-ops"), "neo-company-ops");
   assert.equal(resolveNeoMcpUrl("neo-alice"), "http://neo-alice:9010/mcp");
+  assert.equal(
+    resolveNeoMcpUrl("neo-alice", "omos-sandboxes"),
+    "http://neo-alice.omos-sandboxes.svc.cluster.local:9010/mcp",
+  );
 
   // SSRF / URL / IP / traversal rejections
   const invalidServices = [

@@ -1712,6 +1712,7 @@ export function buildK8sFleetResources(
                 env: [
                   { name: "VAULT_BACKEND", value: cfg.vaultBackend },
                   { name: "VAULT_PUBLIC_ORIGIN", value: `https://${cfg.publicHost}` },
+                  { name: "VAULT_NEO_NAMESPACE", value: nsSbx },
                   { name: "VAULT_MASTER_KEY", valueFrom: { secretKeyRef: { name: "omos-vault-secret", key: "VAULT_MASTER_KEY" } } },
                 ],
                 securityContext: { allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: { drop: ["ALL"] } },

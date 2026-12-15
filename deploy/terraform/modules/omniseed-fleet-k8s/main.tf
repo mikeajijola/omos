@@ -2164,6 +2164,10 @@ resource "kubernetes_stateful_set_v1" "vault_broker" {
             value = "https://${var.public_host}"
           }
           env {
+            name  = "VAULT_NEO_NAMESPACE"
+            value = kubernetes_namespace_v1.sandboxes.metadata[0].name
+          }
+          env {
             name = "VAULT_MASTER_KEY"
             value_from {
               secret_key_ref {

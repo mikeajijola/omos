@@ -1307,6 +1307,8 @@ spec:
                   key: PUBLIC_HOST
             - name: VAULT_PUBLIC_ORIGIN
               value: "https://$(PUBLIC_HOST)"
+            - name: VAULT_NEO_NAMESPACE
+              value: "omos-sandboxes"
             - name: VAULT_MASTER_KEY
               valueFrom:
                 secretKeyRef:

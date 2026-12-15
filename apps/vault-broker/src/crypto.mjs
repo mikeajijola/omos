@@ -269,9 +269,14 @@ export function validateNeoServiceName(rawServiceName) {
 /**
  * Map a validated `neoServiceName` to its cluster-internal MCP endpoint URL.
  */
-export function resolveNeoMcpUrl(rawServiceName) {
+export function resolveNeoMcpUrl(rawServiceName, namespace = null) {
   const valid = validateNeoServiceName(rawServiceName);
   if (!valid) return null;
+  const cleanNs =
+    typeof namespace === "string" ? namespace.trim().toLowerCase() : "";
+  if (cleanNs && /^[a-z0-9][a-z0-9-]{0,62}$/.test(cleanNs)) {
+    return `http://${valid}.${cleanNs}.svc.cluster.local:9010/mcp`;
+  }
   return `http://${valid}:9010/mcp`;
 }
 

@@ -130,6 +130,7 @@ function parseMcpResponseBody(text, contentType = "") {
 export function createNeoAutofill({
   mcpUrl = process.env.NEO_MCP_URL || DEFAULT_NEO_MCP_URL,
   hostHeader = process.env.NEO_HOST_HEADER || defaultHostHeaderForUrl(process.env.NEO_MCP_URL || DEFAULT_NEO_MCP_URL),
+  neoNamespace = process.env.VAULT_NEO_NAMESPACE || process.env.OMOS_SURFACES_NAMESPACE || process.env.OMOS_SANDBOX_NAMESPACE || null,
   fetchImpl = null,
 } = {}) {
   const transport = typeof fetchImpl === "function" ? fetchImpl : nodeHttpFetch;
@@ -272,7 +273,7 @@ export function createNeoAutofill({
         throw httpError(400, "Cannot autofill empty password", "INVALID_CREDENTIAL");
       }
 
-      const resolvedUrl = neoServiceName ? resolveNeoMcpUrl(neoServiceName) : null;
+      const resolvedUrl = neoServiceName ? resolveNeoMcpUrl(neoServiceName, neoNamespace) : null;
       const targetUrl = resolvedUrl || mcpUrl;
       const targetHostHeader = resolvedUrl ? defaultHostHeaderForUrl(resolvedUrl) : hostHeader;
 
