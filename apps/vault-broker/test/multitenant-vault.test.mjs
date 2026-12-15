@@ -16,7 +16,7 @@ import {
 import { createVaultBackend } from "../src/backends/index.mjs";
 import { createOpenBaoBackend } from "../src/backends/openbao.mjs";
 import { createSmsFilter } from "../src/sms-filter.mjs";
-import { createNeoAutofill } from "../src/neo-autofill.mjs";
+import { createNeoAutofill, defaultHostHeaderForUrl } from "../src/neo-autofill.mjs";
 import { createVaultBroker } from "../src/server.mjs";
 
 function makeTempDir() {
@@ -610,4 +610,78 @@ test("3. OpenBao backend stores namespace in custom_metadata and filters handles
       }),
     (err) => err.status === 403 && err.code === "NamespaceForbidden",
   );
+});
+
+test("4. Cross-namespace Neo FQDN (VAULT_NEO_NAMESPACE=omos-sandboxes) always sends Host: localhost:9010", async () => {
+  assert.equal(defaultHostHeaderForUrl("http://neo:9010/mcp"), "localhost:9010");
+  assert.equal(defaultHostHeaderForUrl("http://neo-alice:9010/mcp"), "localhost:9010");
+  assert.equal(
+    defaultHostHeaderForUrl("http://neo-alice.omos-sandboxes.svc.cluster.local:9010/mcp"),
+    "localhost:9010",
+  );
+  assert.equal(
+    defaultHostHeaderForUrl("http://neo-company-ops.custom-ns.svc.cluster.local:9010/mcp"),
+    "localhost:9010",
+  );
+  assert.equal(defaultHostHeaderForUrl("http://other-service.default.svc.cluster.local:9010/mcp"), "other-service.default.svc.cluster.local:9010");
+
+  const seenCalls = [];
+  const mockFetch = async (url, init = {}) => {
+    const parsedBody = JSON.parse(init.body);
+    const hostHeader = init.headers.Host || init.headers.host;
+    seenCalls.push({ url: String(url), host: hostHeader, method: parsedBody.method });
+
+    // Simulate BrowserOS Neo's strict loopback Host DNS-rebinding guard (403 on non-localhost Host)
+    if (hostHeader !== "localhost:9010") {
+      return new Response("Forbidden", { status: 403 });
+    }
+
+    if (parsedBody.method === "initialize") {
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: parsedBody.id, result: { protocolVersion: "2025-03-26" } }),
+        { status: 200, headers: { "content-type": "application/json", "mcp-session-id": "neo-fqdn-sess" } },
+      );
+    }
+    if (parsedBody.method === "notifications/initialized") {
+      return new Response("", { status: 202 });
+    }
+    if (parsedBody.method === "tools/call" && parsedBody.params?.name === "credentials") {
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: parsedBody.id,
+          result: {
+            structuredContent: {
+              action: "fill",
+              status: "filled",
+              filledFields: ["username", "password"],
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response("{}", { status: 400 });
+  };
+
+  const neo = createNeoAutofill({
+    mcpUrl: "http://neo.omos-sandboxes.svc.cluster.local:9010/mcp",
+    neoNamespace: "omos-sandboxes",
+    fetchImpl: mockFetch,
+  });
+  assert.equal(neo.hostHeader, "localhost:9010");
+
+  const outcome = await neo.fillLogin({
+    page: 5,
+    username: "alice@example.com",
+    password: "CrossNsPassword!2026",
+    neoServiceName: "neo-alice",
+  });
+  assert.equal(outcome.status, "filled");
+  assert.deepEqual(outcome.filledFields, ["username", "password"]);
+  assert.equal(seenCalls.length, 3);
+  for (const call of seenCalls) {
+    assert.equal(call.url, "http://neo-alice.omos-sandboxes.svc.cluster.local:9010/mcp");
+    assert.equal(call.host, "localhost:9010");
+  }
 });

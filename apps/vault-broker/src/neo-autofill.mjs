@@ -88,10 +88,11 @@ function nodeHttpFetch(urlStr, { method = "POST", headers = {}, body = undefined
   });
 }
 
-function defaultHostHeaderForUrl(urlStr) {
+export function defaultHostHeaderForUrl(urlStr) {
   const parsed = new URL(urlStr);
   const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-  const host = NEO_SERVICE_NAME_RE.test(parsed.hostname) ? "localhost" : parsed.hostname;
+  const firstLabel = parsed.hostname.split(".")[0];
+  const host = NEO_SERVICE_NAME_RE.test(firstLabel) ? "localhost" : parsed.hostname;
   return `${host}:${port}`;
 }
 
@@ -129,7 +130,7 @@ function parseMcpResponseBody(text, contentType = "") {
  */
 export function createNeoAutofill({
   mcpUrl = process.env.NEO_MCP_URL || DEFAULT_NEO_MCP_URL,
-  hostHeader = process.env.NEO_HOST_HEADER || defaultHostHeaderForUrl(process.env.NEO_MCP_URL || DEFAULT_NEO_MCP_URL),
+  hostHeader = process.env.NEO_HOST_HEADER || defaultHostHeaderForUrl(mcpUrl),
   neoNamespace = process.env.VAULT_NEO_NAMESPACE || process.env.OMOS_SURFACES_NAMESPACE || process.env.OMOS_SANDBOX_NAMESPACE || null,
   fetchImpl = null,
 } = {}) {
