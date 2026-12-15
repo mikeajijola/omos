@@ -2160,6 +2160,10 @@ resource "kubernetes_stateful_set_v1" "vault_broker" {
             value = "http://telegram-bot:8090/internal/vault-event"
           }
           env {
+            name  = "GATEWAY_URL"
+            value = "http://gateway:3220"
+          }
+          env {
             name  = "VAULT_PUBLIC_ORIGIN"
             value = "https://${var.public_host}"
           }
@@ -2183,6 +2187,13 @@ resource "kubernetes_stateful_set_v1" "vault_broker" {
                 name = kubernetes_secret_v1.vault.metadata[0].name
                 key  = "VAULT_BROKER_TOKEN"
               }
+            }
+          }
+
+          env_from {
+            config_map_ref {
+              name     = kubernetes_config_map_v1.branding_defaults.metadata[0].name
+              optional = true
             }
           }
 
@@ -2704,6 +2715,13 @@ resource "kubernetes_network_policy_v1" "gateway_ingress" {
         pod_selector {
           match_labels = {
             "app.kubernetes.io/name" = "whatsapp-bot"
+          }
+        }
+      }
+      from {
+        pod_selector {
+          match_labels = {
+            "app.kubernetes.io/name" = "vault-broker"
           }
         }
       }

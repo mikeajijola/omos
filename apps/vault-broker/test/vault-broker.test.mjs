@@ -601,12 +601,14 @@ test("6. Full HTTP broker lifecycle: single-use Vault Card -> 410 replay -> zero
     assert.equal(cardGetRes.headers.get("referrer-policy"), "no-referrer");
     assert.equal(cardGetRes.headers.get("x-frame-options"), "DENY");
     assert.equal(cardGetRes.headers.get("x-content-type-options"), "nosniff");
-    assert.equal(
-      cardGetRes.headers.get("content-security-policy"),
-      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    const cspHeader = cardGetRes.headers.get("content-security-policy");
+    assert.match(
+      cspHeader,
+      /^default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'sha256-[A-Za-z0-9+/=]+'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'$/,
     );
     const cardHtml = await cardGetRes.text();
     assert.ok(cardHtml.includes("c-mercor.okta.com"));
+    assert.ok(cardHtml.includes("Save your sign-in details"));
 
     // 6e. Submit credential via form POST to single-use Vault Card
     const formBody = new URLSearchParams({
@@ -625,7 +627,9 @@ test("6. Full HTTP broker lifecycle: single-use Vault Card -> 410 replay -> zero
     });
     assert.equal(submitRes.status, 200);
     const submitHtml = await submitRes.text();
-    assert.ok(submitHtml.includes("Credential Sealed"));
+    assert.ok(submitHtml.includes("Sign-in details saved"));
+    assert.ok(submitHtml.includes('data-credential-id="mercor-okta"'));
+    assert.equal(submitHtml.includes("Handle:"), false);
     assertNoSecretLeaks(submitHtml, [secretPassword, totpSeed, "287082"]);
 
     // 6f. Second submit AND second GET to single-use card MUST return 410 Gone
@@ -1128,6 +1132,236 @@ test("8. Vault broker pushes zero-secret notifications to notifyUrl on pending l
     });
     assert.equal(resilientRes.status, 201);
     assert.equal(notifyCalls.length, 4);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await broker.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Dynamic Live Branding & Plain-Language Human UX on Vault Cards
+// ---------------------------------------------------------------------------
+test("9. Vault Card dynamically inherits live /api/branding, renders plain-language UX with collapsed details, caches 30s, and falls back to env vars", async () => {
+  const dir = makeTempDir();
+  const brokerToken = "brand-test-broker-token-256bit";
+  let fakeNow = 1_750_000_000_000;
+  let brandingFetchCount = 0;
+  let failBranding = false;
+  const sampleLogoDataUrl =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+  let currentBrandPayload = {
+    ok: true,
+    branding: {
+      companyName: "Northwind Legal",
+      assistantName: "Nora",
+      tagline: "Private client operations",
+      accentColor: "#14382c",
+      surfaceColor: "#faf7f2",
+      logoDataUrl: sampleLogoDataUrl,
+    },
+  };
+
+  const mockBrandingFetch = async (url) => {
+    brandingFetchCount += 1;
+    assert.equal(String(url), "http://gateway.test:3220/api/branding");
+    if (failBranding) {
+      throw new Error("Simulated gateway outage");
+    }
+    return new Response(JSON.stringify(currentBrandPayload), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  const backend = await createVaultBackend({
+    backend: "local-envelope",
+    dataDir: dir,
+    masterKey: randomBytes(32).toString("hex"),
+  });
+
+  const broker = createVaultBroker({
+    backend,
+    brokerToken,
+    publicOrigin: "https://workspace.northwind.test",
+    gatewayUrl: "http://gateway.test:3220",
+    brandingFetchImpl: mockBrandingFetch,
+    brandingEnv: {
+      OMOS_COMPANY_NAME: "Fallback Co",
+      OMOS_BRAND_ACCENT: "#224466",
+      OMOS_BRAND_SURFACE: "#f4f5f7",
+      OMOS_BRAND_TAGLINE: "Offline workspace",
+    },
+    now: () => fakeNow,
+  });
+
+  const server = broker.createHttpServer();
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+  const authHeaders = {
+    Authorization: `Bearer ${brokerToken}`,
+    "Content-Type": "application/json",
+  };
+
+  const forbiddenJargon = [
+    "Seal Credential",
+    "TOTP Seed",
+    "otpauth://",
+    "Base32",
+    "Single-Use Zero-Exposure",
+    "Credential Sealed",
+    "Autofill Policy",
+    "Handle:",
+    "\u2014",
+  ];
+
+  try {
+    // Mint card with reason
+    const mintRes = await fetch(`${baseUrl}/v1/cards`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        site: "portal.example.com",
+        suggestedUsername: "sam@northwind.test",
+        reason: "Sign in to review client filings",
+        notify: false,
+      }),
+    });
+    assert.equal(mintRes.status, 201);
+    const card = await mintRes.json();
+
+    // 9a. GET form HTML reflects live Gateway branding and plain-language copy
+    const formRes = await fetch(`${baseUrl}${card.cardPath}`);
+    assert.equal(formRes.status, 200);
+    assert.equal(brandingFetchCount, 1);
+    const formHtml = await formRes.text();
+
+    assert.ok(formHtml.includes("Northwind Legal"));
+    assert.ok(formHtml.includes("Private client operations"));
+    assert.ok(formHtml.includes("--brand-accent: #14382c;"));
+    assert.ok(formHtml.includes("--brand-surface: #faf7f2;"));
+    assert.ok(formHtml.includes("--brand-accent-fg: #ffffff;"));
+    assert.ok(formHtml.includes(`src="${sampleLogoDataUrl}"`));
+    assert.ok(formHtml.includes("Private &amp; Encrypted"));
+    assert.ok(formHtml.includes("Save your sign-in details"));
+    assert.ok(
+      formHtml.includes(
+        "Your details are encrypted in your private Northwind Legal vault. Your assistant never sees your password in chat.",
+      ),
+    );
+    assert.ok(formHtml.includes("Sign in to review client filings"));
+    assert.ok(formHtml.includes('<label for="site">Website</label>'));
+    assert.ok(formHtml.includes('<label for="username">Email or username</label>'));
+    assert.ok(formHtml.includes('<label for="password">Password</label>'));
+    assert.ok(formHtml.includes('<details class="more-options">'));
+    assert.equal(formHtml.includes("<details class=\"more-options\" open"), false);
+    assert.ok(formHtml.includes("More options (two-step sign-in &amp; permissions)"));
+    assert.ok(formHtml.includes("Authenticator setup key (optional)"));
+    assert.ok(formHtml.includes("When your assistant uses this sign-in"));
+    assert.ok(formHtml.includes("Ask me before signing in"));
+    assert.ok(formHtml.includes("Sign in automatically when needed"));
+    assert.ok(formHtml.includes("Save sign-in details"));
+    assert.ok(formHtml.includes("Protected by Northwind Legal &middot; Single-use encrypted link"));
+
+    for (const term of forbiddenJargon) {
+      assert.equal(
+        formHtml.includes(term),
+        false,
+        `Vault Card form must not contain dev jargon or em dash: ${JSON.stringify(term)}`,
+      );
+    }
+
+    // 9b. POST form HTML renders branded confirmation within 30s cache (no extra fetch)
+    const submitRes = await fetch(`${baseUrl}${card.cardPath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        site: "portal.example.com",
+        username: "sam@northwind.test",
+        password: "VaultBrandPassword!42",
+        policy: "require_approval",
+      }).toString(),
+    });
+    assert.equal(submitRes.status, 200);
+    assert.equal(brandingFetchCount, 1, "30s in-memory cache should avoid redundant /api/branding calls");
+    const confirmHtml = await submitRes.text();
+    assert.ok(confirmHtml.includes("Sign-in details saved"));
+    assert.ok(
+      confirmHtml.includes(
+        "Your sign-in for portal.example.com is safely encrypted in your private Northwind Legal vault. You can close this page and return to your assistant.",
+      ),
+    );
+    assert.ok(confirmHtml.includes('href="https://workspace.northwind.test/"'));
+    assert.ok(confirmHtml.includes("Return to Northwind Legal"));
+    assert.ok(confirmHtml.includes("--brand-accent: #14382c;"));
+    assert.ok(confirmHtml.includes(`src="${sampleLogoDataUrl}"`));
+    for (const term of forbiddenJargon) {
+      assert.equal(confirmHtml.includes(term), false, `Confirmation must not contain ${JSON.stringify(term)}`);
+    }
+    assertNoSecretLeaks(confirmHtml, ["VaultBrandPassword!42"]);
+
+    // 9c. Advance past 30s TTL and update live branding (with light primary -> dark contrast text!)
+    fakeNow += 31_000;
+    currentBrandPayload = {
+      companyName: "Sunbeam Studio",
+      primaryColor: "#facc15",
+      backgroundColor: "#fffdf7",
+      tagline: "Creative ops",
+      logoUrl: "/api/branding/logo?v=abc123",
+    };
+
+    const expiredRes = await fetch(`${baseUrl}${card.cardPath}`);
+    assert.equal(expiredRes.status, 410);
+    assert.equal(brandingFetchCount, 2, "Expired cache should pick up live branding change with zero restart");
+    const expiredHtml = await expiredRes.text();
+    assert.ok(expiredHtml.includes("Sunbeam Studio"));
+    assert.ok(expiredHtml.includes("This link is no longer active"));
+    assert.ok(
+      expiredHtml.includes(
+        "This secure link has expired or has already been used. Ask your assistant for a fresh link.",
+      ),
+    );
+    assert.ok(expiredHtml.includes("--brand-accent: #facc15;"));
+    assert.ok(expiredHtml.includes("--brand-accent-fg: #111827;"));
+    assert.ok(expiredHtml.includes("--brand-surface: #fffdf7;"));
+    assert.ok(expiredHtml.includes('src="/api/branding/logo?v=abc123"'));
+    for (const term of forbiddenJargon) {
+      assert.equal(expiredHtml.includes(term), false, `Expired page must not contain ${JSON.stringify(term)}`);
+    }
+
+    // 9d. Standalone / unreachable Gateway cleanly falls back to OMOS_BRAND_* env vars
+    const fallbackBroker = createVaultBroker({
+      backend,
+      brokerToken,
+      gatewayUrl: "http://gateway.test:3220",
+      brandingFetchImpl: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+      brandingEnv: {
+        OMOS_COMPANY_NAME: "Fallback Co",
+        OMOS_BRAND_ACCENT: "#224466",
+        OMOS_BRAND_SURFACE: "#f4f5f7",
+        OMOS_BRAND_TAGLINE: "Offline workspace",
+      },
+      now: () => fakeNow,
+    });
+    const fallbackServer = fallbackBroker.createHttpServer();
+    await new Promise((resolve) => fallbackServer.listen(0, "127.0.0.1", resolve));
+    const fallbackUrl = `http://127.0.0.1:${fallbackServer.address().port}`;
+    try {
+      const notFoundRes = await fetch(`${fallbackUrl}/vault/card/nonexistentcardtoken1234`);
+      assert.equal(notFoundRes.status, 404);
+      const notFoundHtml = await notFoundRes.text();
+      assert.ok(notFoundHtml.includes("Fallback Co"));
+      assert.ok(notFoundHtml.includes("Offline workspace"));
+      assert.ok(notFoundHtml.includes("--brand-accent: #224466;"));
+      assert.ok(notFoundHtml.includes("--brand-surface: #f4f5f7;"));
+      assert.ok(notFoundHtml.includes("Link not found"));
+    } finally {
+      await new Promise((resolve) => fallbackServer.close(resolve));
+      await fallbackBroker.close();
+    }
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await broker.close();

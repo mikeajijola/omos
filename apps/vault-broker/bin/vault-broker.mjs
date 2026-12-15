@@ -58,6 +58,8 @@ const broker = createVaultBroker({
   brokerToken,
   publicOrigin: process.env.VAULT_PUBLIC_ORIGIN || null,
   notifyUrl: process.env.VAULT_NOTIFY_URL || null,
+  gatewayUrl: process.env.GATEWAY_URL || process.env.OMOS_GATEWAY_URL || "http://gateway:3220",
+  brandingEnv: process.env,
   allowAutoFill: process.env.VAULT_ALLOW_AUTOFILL !== "0",
   logger: (entry) => {
     // Strictly sanitized structured logs: never contains secrets, passwords, seeds, or SMS bodies.

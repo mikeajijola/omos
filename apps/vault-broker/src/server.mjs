@@ -14,6 +14,12 @@ import {
 } from "./crypto.mjs";
 import { generateTotp, normalizeTotpConfig } from "./totp.mjs";
 import { validatePolicy } from "./backends/local-envelope.mjs";
+import {
+  buildEnvBrandingFallback,
+  createBrandingResolver,
+  DEFAULT_BRANDING_CACHE_TTL_MS,
+  DEFAULT_BRANDING_TIMEOUT_MS,
+} from "./branding.mjs";
 
 const MAX_BODY_BYTES = 128 * 1024; // 128 KiB hard cap for broker/card payloads
 const DEFAULT_LOGIN_REQUEST_TTL_MS = 5 * 60 * 1000;
@@ -66,10 +72,25 @@ function baseSecurityHeaders() {
   };
 }
 
-function cardSecurityHeaders() {
+const PASSWORD_TOGGLE_SCRIPT = `(function(){var b=document.getElementById("toggle-password"),i=document.getElementById("password");if(!b||!i)return;b.hidden=false;b.addEventListener("click",function(){var s=i.type==="password";i.type=s?"text":"password";b.textContent=s?"Hide":"Show";b.setAttribute("aria-pressed",s?"true":"false");b.setAttribute("aria-label",s?"Hide password":"Show password");});})();`;
+const PASSWORD_TOGGLE_SCRIPT_HASH = createHash("sha256")
+  .update(PASSWORD_TOGGLE_SCRIPT, "utf8")
+  .digest("base64");
+
+function cardSecurityHeaders({ hasExternalImage = false, includeToggleScript = false } = {}) {
+  const imgSrc = hasExternalImage ? "'self' data: https:" : "'self' data:";
+  const directives = [
+    "default-src 'none'",
+    `img-src ${imgSrc}`,
+    "style-src 'unsafe-inline'",
+    ...(includeToggleScript ? [`script-src 'sha256-${PASSWORD_TOGGLE_SCRIPT_HASH}'`] : []),
+    "form-action 'self'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'",
+  ];
   return {
     ...baseSecurityHeaders(),
-    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'",
+    "content-security-policy": directives.join("; "),
   };
 }
 
@@ -82,10 +103,10 @@ function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-function sendHtml(res, status, html) {
+function sendHtml(res, status, html, cspOptions = {}) {
   if (res.destroyed || res.writableEnded) return;
   res.writeHead(status, {
-    ...cardSecurityHeaders(),
+    ...cardSecurityHeaders(cspOptions),
     "content-type": "text/html; charset=utf-8",
   });
   res.end(html);
@@ -194,119 +215,536 @@ function generateTotpFromBuffer(totpBuf, timestamp) {
   return generateTotp(raw, { timestamp });
 }
 
-function renderVaultCardHtml({ site = "", suggestedUsername = "", policy = "require_approval", error = "" }) {
+function hasExternalBrandingImage(branding) {
+  const logo = String(branding?.logoSrc || "");
+  const fav = String(branding?.faviconSrc || "");
+  return logo.startsWith("https://") || fav.startsWith("https://");
+}
+
+function renderBrandVarsCss(branding) {
+  const p = branding?.palette || buildEnvBrandingFallback({}).palette;
+  const safe = (v) => String(v || "").replace(/[;<>{}]/g, "");
+  return `:root {
+  --brand-accent: ${safe(p.accent)};
+  --brand-accent-hover: ${safe(p.accentHover)};
+  --brand-accent-soft: ${safe(p.accentSoft)};
+  --brand-accent-ring: ${safe(p.accentRing)};
+  --brand-accent-fg: ${safe(p.accentFg)};
+  --brand-badge-text: ${safe(p.badgeText)};
+  --brand-surface: ${safe(p.surface)};
+}`;
+}
+
+function renderBrandHeaderHtml(branding) {
+  const companyName = branding?.companyName || "OmniSeed";
+  const tagline = branding?.tagline || "";
+  const logoSrc = branding?.logoSrc || "";
+  const safeCompany = escapeHtml(companyName);
+  const safeTagline = escapeHtml(tagline);
+  const monogram = escapeHtml(companyName.slice(0, 1).toUpperCase() || "O");
+  const logoMarkup = logoSrc
+    ? `<img class="brand-logo" src="${escapeHtml(logoSrc)}" alt="${safeCompany} logo">`
+    : `<span class="brand-monogram" aria-hidden="true">${monogram}</span>`;
+  return `<header class="brand-header">
+    ${logoMarkup}
+    <div class="brand-meta">
+      <strong class="brand-name">${safeCompany}</strong>
+      ${safeTagline ? `<span class="brand-tagline">${safeTagline}</span>` : ""}
+    </div>
+  </header>`;
+}
+
+function renderCardSharedStyles(branding) {
+  return `<style>
+  ${renderBrandVarsCss(branding)}
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--brand-surface);
+    color: #111827;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    min-height: 100dvh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
+  }
+  .card {
+    width: 100%;
+    max-width: 440px;
+    background: #ffffff;
+    border: 1px solid rgba(17, 24, 39, 0.08);
+    border-radius: 18px;
+    padding: 26px 24px 22px;
+    box-shadow: 0 18px 48px rgba(17, 24, 39, 0.06);
+  }
+  .brand-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding-bottom: 18px;
+    margin-bottom: 18px;
+    border-bottom: 1px solid rgba(17, 24, 39, 0.07);
+  }
+  .brand-logo {
+    width: 40px;
+    height: 40px;
+    object-fit: contain;
+    border-radius: 10px;
+    display: block;
+    flex-shrink: 0;
+  }
+  .brand-monogram {
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    background: var(--brand-accent);
+    color: var(--brand-accent-fg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 18px;
+    flex-shrink: 0;
+  }
+  .brand-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .brand-name {
+    font-size: 15px;
+    font-weight: 600;
+    color: #111827;
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .brand-tagline {
+    font-size: 12.5px;
+    color: #6b7280;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    margin-bottom: 12px;
+    border-radius: 999px;
+    background: var(--brand-accent-soft);
+    color: var(--brand-badge-text);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .badge-icon {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+  h1 {
+    margin: 0 0 8px;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.25;
+    color: #111827;
+  }
+  .subtitle {
+    margin: 0 0 20px;
+    color: #4b5563;
+    font-size: 14.5px;
+    line-height: 1.5;
+  }
+  .reason-note {
+    margin: -8px 0 18px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--brand-surface);
+    border: 1px solid rgba(17, 24, 39, 0.08);
+    color: #374151;
+    font-size: 13.5px;
+    line-height: 1.45;
+  }
+  .field {
+    margin-bottom: 15px;
+  }
+  .field:last-child {
+    margin-bottom: 0;
+  }
+  label {
+    display: block;
+    margin: 0 0 6px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #1f2937;
+  }
+  input, select {
+    width: 100%;
+    min-height: 46px;
+    padding: 11px 14px;
+    border-radius: 11px;
+    border: 1px solid rgba(17, 24, 39, 0.16);
+    background: #ffffff;
+    color: #111827;
+    font-size: 16px;
+    line-height: 1.35;
+    font-family: inherit;
+    appearance: none;
+    -webkit-appearance: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  select {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%236b7280' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 14px center;
+    padding-right: 38px;
+  }
+  input::placeholder {
+    color: #9ca3af;
+  }
+  input:focus, select:focus {
+    outline: none;
+    border-color: var(--brand-accent);
+    box-shadow: 0 0 0 3px var(--brand-accent-ring);
+  }
+  .password-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .password-wrap input {
+    padding-right: 72px;
+  }
+  .toggle-btn {
+    position: absolute;
+    right: 6px;
+    top: 50%;
+    transform: translateY(-50%);
+    min-height: 36px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: #4b5563;
+    font-size: 13px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .toggle-btn:hover {
+    background: rgba(17, 24, 39, 0.05);
+    color: #111827;
+  }
+  .toggle-btn:focus-visible {
+    outline: 2px solid var(--brand-accent);
+    outline-offset: 1px;
+  }
+  .more-options {
+    margin-top: 16px;
+    border: 1px solid rgba(17, 24, 39, 0.09);
+    border-radius: 12px;
+    background: var(--brand-surface);
+  }
+  .more-options summary {
+    list-style: none;
+    cursor: pointer;
+    padding: 13px 14px;
+    min-height: 46px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #374151;
+    user-select: none;
+  }
+  .more-options summary::-webkit-details-marker {
+    display: none;
+  }
+  .more-options summary::after {
+    content: "";
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none'%3E%3Cpath d='M4 6l4 4 4-4' stroke='%236b7280' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: center;
+    transition: transform 0.16s ease;
+  }
+  .more-options[open] summary::after {
+    transform: rotate(180deg);
+  }
+  .more-body {
+    padding: 4px 14px 14px;
+    border-top: 1px solid rgba(17, 24, 39, 0.07);
+  }
+  .more-body .field:first-child {
+    margin-top: 12px;
+  }
+  .hint {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    color: #6b7280;
+    line-height: 1.4;
+  }
+  .err {
+    margin-bottom: 16px;
+    padding: 11px 13px;
+    border-radius: 10px;
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    color: #991b1b;
+    font-size: 13.5px;
+    line-height: 1.4;
+  }
+  .btn-primary {
+    width: 100%;
+    min-height: 50px;
+    margin-top: 20px;
+    padding: 13px 18px;
+    border: 0;
+    border-radius: 12px;
+    background: var(--brand-accent);
+    color: var(--brand-accent-fg);
+    font-size: 16px;
+    font-weight: 600;
+    font-family: inherit;
+    line-height: 1.25;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-decoration: none;
+    transition: background-color 0.15s ease;
+  }
+  .btn-primary:hover {
+    background: var(--brand-accent-hover);
+  }
+  .btn-primary:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px var(--brand-accent-ring);
+  }
+  .card-result .result-body {
+    text-align: center;
+    padding: 6px 0 4px;
+  }
+  .status-icon {
+    width: 52px;
+    height: 52px;
+    border-radius: 999px;
+    margin: 0 auto 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .status-icon.success {
+    background: var(--brand-accent-soft);
+    color: var(--brand-badge-text);
+  }
+  .status-icon.muted {
+    background: rgba(180, 83, 9, 0.10);
+    color: #92400e;
+  }
+  .status-icon svg {
+    width: 26px;
+    height: 26px;
+  }
+  .card-footer {
+    margin-top: 18px;
+    padding-top: 14px;
+    border-top: 1px solid rgba(17, 24, 39, 0.06);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    font-size: 12px;
+    color: #6b7280;
+    text-align: center;
+  }
+  .footer-icon {
+    width: 13px;
+    height: 13px;
+    flex-shrink: 0;
+  }
+  @media (max-width: 420px) {
+    body {
+      padding: 14px 12px;
+      align-items: flex-start;
+    }
+    .card {
+      padding: 22px 18px 18px;
+      border-radius: 16px;
+    }
+  }
+</style>`;
+}
+
+export function renderVaultCardHtml({
+  site = "",
+  suggestedUsername = "",
+  policy = "require_approval",
+  reason = "",
+  error = "",
+  branding = null,
+} = {}) {
+  const resolvedBrand = branding || buildEnvBrandingFallback({});
+  const safeCompany = escapeHtml(resolvedBrand.companyName);
   const safeSite = escapeHtml(site);
   const safeUser = escapeHtml(suggestedUsername);
+  const safeReason = reason ? `<p class="reason-note">${escapeHtml(reason)}</p>` : "";
   const safeError = error ? `<div class="err" role="alert">${escapeHtml(error)}</div>` : "";
   const reqSelected = policy !== "auto_fill_exact_domain" ? " selected" : "";
   const autoSelected = policy === "auto_fill_exact_domain" ? " selected" : "";
+  const faviconTag = resolvedBrand.faviconSrc
+    ? `<link rel="icon" href="${escapeHtml(resolvedBrand.faviconSrc)}">`
+    : "";
 
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Secure Vault Card</title>
-<style>
-  :root { color-scheme: dark light; }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; padding: 20px; min-height: 100vh;
-    display: flex; align-items: center; justify-content: center;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #0f172a; color: #f8fafc;
-  }
-  .card {
-    width: 100%; max-width: 440px; padding: 24px; border-radius: 14px;
-    background: #1e293b; border: 1px solid #334155;
-    box-shadow: 0 20px 45px rgba(0, 0, 0, 0.45);
-  }
-  h1 { margin: 0 0 6px; font-size: 1.25rem; }
-  .sub { margin: 0 0 18px; color: #94a3b8; font-size: 0.9rem; line-height: 1.4; }
-  .badge {
-    display: inline-block; padding: 3px 8px; margin-bottom: 12px; border-radius: 999px;
-    background: #064e3b; color: #6ee7b7; font-size: 0.75rem; font-weight: 600;
-  }
-  label { display: block; margin: 12px 0 5px; font-size: 0.85rem; color: #cbd5e1; font-weight: 600; }
-  input, select {
-    width: 100%; padding: 10px 12px; border-radius: 8px;
-    border: 1px solid #475569; background: #0f172a; color: #f8fafc;
-    font-size: 1rem;
-  }
-  input:focus, select:focus { outline: 2px solid #38bdf8; border-color: #38bdf8; }
-  .hint { font-size: 0.78rem; color: #94a3b8; margin-top: 4px; }
-  .err {
-    margin-bottom: 14px; padding: 10px 12px; border-radius: 8px;
-    background: #7f1d1d; color: #fecaca; font-size: 0.88rem;
-  }
-  button {
-    width: 100%; margin-top: 20px; padding: 12px; border: 0; border-radius: 8px;
-    background: #0284c7; color: #ffffff; font-size: 1rem; font-weight: 600; cursor: pointer;
-  }
-  button:hover { background: #0369a1; }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Save your sign-in details | ${safeCompany}</title>
+${faviconTag}
+${renderCardSharedStyles(resolvedBrand)}
 </head>
 <body>
 <main class="card">
-  <span class="badge">Single-Use Zero-Exposure Vault Card</span>
-  <h1>Seal Credential</h1>
-  <p class="sub">Your password and TOTP seed are encrypted inside the vault broker and never exposed to the agent, chat logs, or disk in plaintext.</p>
+  ${renderBrandHeaderHtml(resolvedBrand)}
+  <div class="badge">
+    <svg class="badge-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M4.5 7V5a3.5 3.5 0 1 1 7 0v2M3.5 7h9a1 1 0 0 1 1 1v5a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 2.5 13V8a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>Private &amp; Encrypted</span>
+  </div>
+  <h1>Save your sign-in details</h1>
+  <p class="subtitle">Your details are encrypted in your private ${safeCompany} vault. Your assistant never sees your password in chat.</p>
+  ${safeReason}
   ${safeError}
   <form method="POST" autocomplete="off">
-    <label for="site">Site / Domain</label>
-    <input id="site" name="site" type="text" required value="${safeSite}" placeholder="work.mercor.com">
+    <div class="field">
+      <label for="site">Website</label>
+      <input id="site" name="site" type="text" required value="${safeSite}" placeholder="example.com" autocomplete="url" inputmode="url" autocapitalize="none" spellcheck="false">
+    </div>
 
-    <label for="username">Username or Email</label>
-    <input id="username" name="username" type="text" autocomplete="username" value="${safeUser}" placeholder="you@example.com">
+    <div class="field">
+      <label for="username">Email or username</label>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" value="${safeUser}" placeholder="you@example.com">
+    </div>
 
-    <label for="password">Password</label>
-    <input id="password" name="password" type="password" autocomplete="current-password" required>
+    <div class="field">
+      <label for="password">Password</label>
+      <div class="password-wrap">
+        <input id="password" name="password" type="password" autocomplete="current-password" required placeholder="Enter password">
+        <button id="toggle-password" type="button" class="toggle-btn" aria-label="Show password" aria-pressed="false" hidden>Show</button>
+      </div>
+    </div>
 
-    <label for="totpSecret">TOTP Seed or otpauth:// URI (optional)</label>
-    <input id="totpSecret" name="totpSecret" type="password" autocomplete="off" placeholder="JBSWY3DPEHPK3PXP or otpauth://totp/...">
-    <div class="hint">Supports Base32 secrets or full otpauth://totp/ URIs.</div>
+    <details class="more-options">
+      <summary>More options (two-step sign-in &amp; permissions)</summary>
+      <div class="more-body">
+        <div class="field">
+          <label for="totpSecret">Authenticator setup key (optional)</label>
+          <input id="totpSecret" name="totpSecret" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="Paste setup key if this site uses an authenticator app">
+          <p class="hint">Optional. Only needed if this website asks for 6-digit authenticator codes.</p>
+        </div>
 
-    <label for="policy">Autofill Policy</label>
-    <select id="policy" name="policy">
-      <option value="require_approval"${reqSelected}>Require owner approval every time (recommended)</option>
-      <option value="auto_fill_exact_domain"${autoSelected}>Auto-fill exact domain (non-high-risk sites only)</option>
-    </select>
+        <div class="field">
+          <label for="policy">When your assistant uses this sign-in</label>
+          <select id="policy" name="policy">
+            <option value="require_approval"${reqSelected}>Ask me before signing in</option>
+            <option value="auto_fill_exact_domain"${autoSelected}>Sign in automatically when needed</option>
+          </select>
+        </div>
+      </div>
+    </details>
 
-    <button type="submit">Seal &amp; Close Card</button>
+    <button type="submit" class="btn-primary">Save sign-in details</button>
   </form>
+  <footer class="card-footer">
+    <svg class="footer-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M4.5 7V5a3.5 3.5 0 1 1 7 0v2M3.5 7h9a1 1 0 0 1 1 1v5a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 2.5 13V8a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>Protected by ${safeCompany} &middot; Single-use encrypted link</span>
+  </footer>
 </main>
+<script>${PASSWORD_TOGGLE_SCRIPT}</script>
 </body>
 </html>`;
 }
 
-function renderCardResultHtml({ title, message, details = "" }) {
+export function renderCardResultHtml({
+  title,
+  message,
+  status = "success",
+  branding = null,
+  returnUrl = "/",
+  credentialId = "",
+  site = "",
+} = {}) {
+  const resolvedBrand = branding || buildEnvBrandingFallback({});
+  const safeCompany = escapeHtml(resolvedBrand.companyName);
+  const safeTitle = escapeHtml(title);
+  const safeMessage = escapeHtml(message);
+  const safeReturnUrl = escapeHtml(returnUrl || "/");
+  const faviconTag = resolvedBrand.faviconSrc
+    ? `<link rel="icon" href="${escapeHtml(resolvedBrand.faviconSrc)}">`
+    : "";
+  const isSuccess = status === "success";
+  const statusIconMarkup = isSuccess
+    ? `<div class="status-icon success" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <path d="M5 13l4 4L19 7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>`
+    : `<div class="status-icon muted" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.9"/>
+          <path d="M12 7.5v5l3 1.8" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>`;
+  const dataAttrs = [
+    credentialId ? ` data-credential-id="${escapeHtml(credentialId)}"` : "",
+    site ? ` data-site="${escapeHtml(site)}"` : "",
+  ].join("");
+
   return `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(title)}</title>
-<style>
-  body {
-    margin: 0; padding: 20px; min-height: 100vh;
-    display: flex; align-items: center; justify-content: center;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: #0f172a; color: #f8fafc;
-  }
-  .card {
-    width: 100%; max-width: 440px; padding: 24px; border-radius: 14px;
-    background: #1e293b; border: 1px solid #334155;
-  }
-  h1 { margin: 0 0 8px; font-size: 1.25rem; }
-  p { margin: 0 0 10px; color: #cbd5e1; line-height: 1.5; }
-  .meta { font-size: 0.85rem; color: #94a3b8; }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>${safeTitle} | ${safeCompany}</title>
+${faviconTag}
+${renderCardSharedStyles(resolvedBrand)}
 </head>
 <body>
-<main class="card">
-  <h1>${escapeHtml(title)}</h1>
-  <p>${escapeHtml(message)}</p>
-  ${details ? `<p class="meta">${escapeHtml(details)}</p>` : ""}
+<main class="card card-result"${dataAttrs}>
+  ${renderBrandHeaderHtml(resolvedBrand)}
+  <div class="result-body">
+    ${statusIconMarkup}
+    <h1>${safeTitle}</h1>
+    <p class="subtitle">${safeMessage}</p>
+    <a class="btn-primary" href="${safeReturnUrl}">Return to ${safeCompany}</a>
+  </div>
+  <footer class="card-footer">
+    <svg class="footer-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+      <path d="M4.5 7V5a3.5 3.5 0 1 1 7 0v2M3.5 7h9a1 1 0 0 1 1 1v5a1.5 1.5 0 0 1-1.5 1.5h-8A1.5 1.5 0 0 1 2.5 13V8a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <span>Protected by ${safeCompany} &middot; Single-use encrypted link</span>
+  </footer>
 </main>
 </body>
 </html>`;
@@ -322,6 +760,11 @@ export function createVaultBroker({
   brokerToken,
   publicOrigin = null,
   notifyUrl = null,
+  gatewayUrl = null,
+  brandingEnv = process.env,
+  brandingCacheTtlMs = DEFAULT_BRANDING_CACHE_TTL_MS,
+  brandingTimeoutMs = DEFAULT_BRANDING_TIMEOUT_MS,
+  brandingFetchImpl = null,
   fetchImpl = globalThis.fetch,
   notifyTimeoutMs = DEFAULT_NOTIFY_TIMEOUT_MS,
   highRiskSites = DEFAULT_HIGH_RISK_SITES,
@@ -339,6 +782,7 @@ export function createVaultBroker({
 
   const normalizedOrigin = publicOrigin ? String(publicOrigin).replace(/\/+$/, "") : null;
   const normalizedNotifyUrl = notifyUrl ? String(notifyUrl).trim() : null;
+  const returnUrl = normalizedOrigin ? `${normalizedOrigin}/` : "/";
   const highRiskSet = new Set(
     (highRiskSites || []).map((s) => String(s).trim().toLowerCase()).filter(Boolean),
   );
@@ -353,6 +797,16 @@ export function createVaultBroker({
       logger({ ts: new Date(now()).toISOString(), event, ...fields });
     }
   }
+
+  const brandingResolver = createBrandingResolver({
+    gatewayUrl,
+    env: brandingEnv,
+    fetchImpl: brandingFetchImpl || fetchImpl,
+    cacheTtlMs: brandingCacheTtlMs,
+    timeoutMs: brandingTimeoutMs,
+    now,
+    logger: logSafe,
+  });
 
   function extractCallerActorId(req) {
     const raw = req?.headers?.["x-omos-actor-id"];
@@ -608,6 +1062,7 @@ export function createVaultBroker({
     loginRequestId = null,
     suggestedUsername = "",
     policy = "require_approval",
+    reason = "",
     namespace = DEFAULT_NAMESPACE,
   } = {}) {
     const normSite = site ? normalizeSite(site) : "";
@@ -626,6 +1081,7 @@ export function createVaultBroker({
       loginRequestId: loginRequestId ? String(loginRequestId) : null,
       suggestedUsername: String(suggestedUsername || ""),
       policy: validPolicy,
+      reason: String(reason || "").trim().slice(0, 256),
       namespace: validNamespace,
       createdAt: new Date(now()).toISOString(),
       expiresAtMs,
@@ -788,6 +1244,8 @@ export function createVaultBroker({
         const wantsJson =
           String(req.headers.accept || "").toLowerCase().includes("application/json") ||
           String(req.headers["content-type"] || "").toLowerCase().includes("application/json");
+        const branding = wantsJson ? null : await brandingResolver.getBranding();
+        const externalImg = branding ? hasExternalBrandingImage(branding) : false;
 
         if (!card) {
           if (wantsJson) {
@@ -797,9 +1255,14 @@ export function createVaultBroker({
               res,
               404,
               renderCardResultHtml({
-                title: "Vault Card Not Found",
-                message: "This Vault Card link is invalid.",
+                title: "Link not found",
+                message:
+                  "This secure link is invalid or has expired. Ask your assistant for a fresh link.",
+                status: "error",
+                branding,
+                returnUrl,
               }),
+              { hasExternalImage: externalImg },
             );
           }
           return true;
@@ -814,9 +1277,14 @@ export function createVaultBroker({
               res,
               410,
               renderCardResultHtml({
-                title: "Vault Card Expired or Used",
-                message: "This single-use Vault Card has already been consumed or expired.",
+                title: "This link is no longer active",
+                message:
+                  "This secure link has expired or has already been used. Ask your assistant for a fresh link.",
+                status: "expired",
+                branding,
+                returnUrl,
               }),
+              { hasExternalImage: externalImg },
             );
           }
           return true;
@@ -830,7 +1298,10 @@ export function createVaultBroker({
               site: card.site,
               suggestedUsername: card.suggestedUsername,
               policy: card.policy,
+              reason: card.reason || "",
+              branding,
             }),
+            { hasExternalImage: externalImg, includeToggleScript: true },
           );
           return true;
         }
@@ -907,18 +1378,46 @@ export function createVaultBroker({
               autoFilled,
             });
           } else {
+            const companyLabel = branding?.companyName || "OmniSeed";
             sendHtml(
               res,
               200,
               renderCardResultHtml({
-                title: autoFilled ? "Credential Sealed & Autofilled" : "Credential Sealed",
+                title: autoFilled ? "Signed in and saved" : "Sign-in details saved",
                 message: autoFilled
-                  ? "Your credential has been encrypted in the vault and autofilled directly into BrowserOS Neo. You can close this tab."
-                  : "Your credential has been encrypted in the vault. You can close this tab.",
-                details: `Handle: ${savedMeta.id} (${savedMeta.site})`,
+                  ? `Your sign-in for ${savedMeta.site} has been entered and safely encrypted in your private ${companyLabel} vault. You can close this page and return to your assistant.`
+                  : `Your sign-in for ${savedMeta.site} is safely encrypted in your private ${companyLabel} vault. You can close this page and return to your assistant.`,
+                status: "success",
+                branding,
+                returnUrl,
+                credentialId: savedMeta.id,
+                site: savedMeta.site,
               }),
+              { hasExternalImage: externalImg },
             );
           }
+          return true;
+        } catch (cardErr) {
+          if (wantsJson) throw cardErr;
+          const errStatus = Number.isInteger(cardErr?.status) ? cardErr.status : 400;
+          logSafe("vault_card_submit_error", {
+            site: card.site,
+            status: errStatus,
+            code: cardErr?.code || null,
+          });
+          sendHtml(
+            res,
+            errStatus,
+            renderCardResultHtml({
+              title: "Could not save sign-in details",
+              message:
+                "Something in the details could not be verified, so this single-use link was closed for your protection. Ask your assistant for a fresh link and try again.",
+              status: "error",
+              branding,
+              returnUrl,
+            }),
+            { hasExternalImage: externalImg },
+          );
           return true;
         } finally {
           wipeBuffer(rawBuf);
@@ -1065,6 +1564,7 @@ export function createVaultBroker({
             loginRequestId: body.loginRequestId || null,
             suggestedUsername: body.suggestedUsername || "",
             policy: body.policy || "require_approval",
+            reason: body.reason ? String(body.reason).slice(0, 256) : "",
             namespace: scope.namespace,
           });
           logSafe("vault_card_minted", {
@@ -1225,6 +1725,7 @@ export function createVaultBroker({
               loginRequestId: requestId,
               suggestedUsername: body.suggestedUsername || "",
               policy: "require_approval",
+              reason,
               namespace: scope.namespace,
             });
             loginReq.cardPath = minted.cardPath;

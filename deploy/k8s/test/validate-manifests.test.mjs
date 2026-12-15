@@ -857,6 +857,14 @@ describe("Control Plane & Litestream configuration", () => {
     assert.equal(vault.spec.volumeClaimTemplates[0].metadata.name, "vault-data");
     assert.equal(vault.spec.volumeClaimTemplates[0].spec.resources.requests.storage, "1Gi");
     assert.equal(envToMap(vaultC.env).get("VAULT_BACKEND"), "local-envelope");
+    assert.equal(envToMap(vaultC.env).get("GATEWAY_URL"), "http://gateway:3220");
+    assert.equal(
+      (vaultC.envFrom || []).some(
+        (ef) => ef.configMapRef?.name === "omos-branding-defaults" && ef.configMapRef?.optional === true,
+      ),
+      true,
+      "vault-broker must mount omos-branding-defaults via optional envFrom",
+    );
 
     const neo = docs.find((d) => d.kind === "StatefulSet" && d.metadata.name === "neo");
     assert.ok(neo);

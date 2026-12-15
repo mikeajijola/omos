@@ -1296,6 +1296,8 @@ spec:
               value: "/data/vault"
             - name: VAULT_NOTIFY_URL
               value: "http://telegram-bot:8090/internal/vault-event"
+            - name: GATEWAY_URL
+              value: "http://gateway:3220"
             - name: NEO_MCP_URL
               value: "http://neo:9010/mcp"
             - name: ANDROID_BRIDGE_URL
@@ -1343,6 +1345,10 @@ spec:
                   name: android-bridge-secret
                   key: token
                   optional: true
+          envFrom:
+            - configMapRef:
+                name: omos-branding-defaults
+                optional: true
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

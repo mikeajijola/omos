@@ -359,7 +359,7 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    # Gateway API (3220) accessible by caddy, telegram-bot, whatsapp-bot, and private/shared sandboxes only.
+    # Gateway API (3220) accessible by caddy, telegram-bot, whatsapp-bot, vault-broker, and private/shared sandboxes only.
     - from:
         - podSelector:
             matchLabels:
@@ -370,6 +370,9 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: whatsapp-bot
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: vault-broker
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: omos-sandboxes

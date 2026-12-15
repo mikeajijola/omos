@@ -86,6 +86,7 @@ services:
       VAULT_SMS_WEBHOOK_SECRET: ${VAULT_SMS_WEBHOOK_SECRET:-}
       VAULT_PUBLIC_ORIGIN: https://${PUBLIC_HOST}
       VAULT_NOTIFY_URL: http://telegram-bot:8090/internal/vault-event
+      GATEWAY_URL: http://gateway:3220
       NEO_MCP_URL: http://neo:9010/mcp
       ANDROID_BRIDGE_URL: http://android-bridge:3240
       ANDROID_BRIDGE_TOKEN: ${ANDROID_BRIDGE_TOKEN:-}
