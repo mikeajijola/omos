@@ -22,7 +22,17 @@ export function shouldShowConversationInHistory(
 }
 
 const MICRO_ACK_RE =
-  /^(?:ok|okay|k|kk|yes|yep|yeah|yup|no|nope|nah|sure|thanks|thank\s+you|thx|ty|go|go\s+ahead|continue|proceed|do\s+it|done|great|nice|cool|awesome|sounds\s+good|got\s+it|alright|right|fine|👍|👌|✅|\.+|!+|\?+)$/i;
+  /^(?:hi|hello|hey|hiya|yo|howdy|ok|okay|k|kk|yes|yep|yeah|yup|no|nope|nah|sure|thanks|thank\s+you|thx|ty|cheers|go|go\s+ahead|continue|proceed|do\s+it|done|done\s+it|all\s+done|great|nice|cool|awesome|perfect|sounds\s+good|looks\s+good|got\s+it|alright|right|fine|👍|👌|✅|\.+|!+|\?+)[!.?\s]*$/i;
+
+const CLOSING_ACK_RE =
+  /^(?:(?:ok(?:ay)?|great|thanks|thank\s+you|thx|ty|cheers|cool|nice|awesome|perfect|alright|fine|got\s+it|sounds\s+good|looks\s+good|all\s+good|all\s+set|all\s+done|done(?:\s+it)?)[,\s.!-]+)*(?:(?:save|do|change|add)\s+nothing\s+else|nothing\s+else(?:\s+(?:needed|required|for\s+now))?|that(?:'s|\s+is)\s+all(?:\s+for\s+now)?|no\s+(?:more|further)\s+(?:changes|questions|edits)|done\s+it|just\s+(?:reply|say|respond(?:\s+with)?)\s+(?:ok|okay|yes|done|acknowledged))(?:[,\s]+(?:and\s+)?(?:(?:just\s+)?(?:reply|say|respond(?:\s+with)?)\s+(?:ok|okay|yes|done|acknowledged)|thanks|thank\s+you|thx|ty|cheers|for\s+now|please))*[!.?\s]*$/i;
+
+function isSubstantiveConversationTitle(title: string): boolean {
+  const clean = title.trim();
+  if (!clean || clean === "Conversation") return false;
+  if (MICRO_ACK_RE.test(clean) || CLOSING_ACK_RE.test(clean)) return false;
+  return clean.length >= 2;
+}
 
 export const RECENT_CONVERSATIONS_TTL_MS = 10_000;
 
@@ -156,13 +166,17 @@ export function RecentConversations({ path }: { path: string }) {
             ? pending.node.title.trim()
             : "";
         const isManual = chat.metadata?.titleMode === "manual";
-        // For auto-titled chats, prefer the fresh optimistic latest-topic title
-        // while the turn is active so the sidebar updates immediately on every new topic.
+        const serverHasSubstantive = isSubstantiveConversationTitle(serverTitle);
+        const pendingHasSubstantive = isSubstantiveConversationTitle(pendingTitle);
+        // Preserve established manual or opening substantive titles rather than
+        // letting a follow-up turn overwrite the sidebar name.
         const betterTitle = isManual
           ? serverTitle || pendingTitle || "Conversation"
-          : pendingTitle && pendingTitle !== "Conversation"
-            ? pendingTitle
-            : serverTitle || "Conversation";
+          : serverHasSubstantive
+            ? serverTitle
+            : pendingHasSubstantive
+              ? pendingTitle
+              : serverTitle || pendingTitle || "Conversation";
         const serverCount = Number(chat.metadata?.turnCount ?? 0);
         const pendingCount = Number(pending.node.metadata?.turnCount ?? 1);
         byId.set(chat.id, {
@@ -237,12 +251,18 @@ export function RecentConversations({ path }: { path: string }) {
           typeof detail.title === "string" && detail.title.trim()
             ? detail.title.trim()
             : "";
-        const isSubstantive = Boolean(rawTitle && !MICRO_ACK_RE.test(rawTitle));
-        const cleanTitle = isSubstantive
-          ? rawTitle
-          : !existingOpt?.title || existingOpt.title === "Conversation"
-            ? rawTitle
+        const isSubstantive = isSubstantiveConversationTitle(rawTitle);
+        const existingOptSubstantive =
+          existingOpt?.title && isSubstantiveConversationTitle(existingOpt.title)
+            ? existingOpt.title
             : "";
+        const cleanTitle = existingOptSubstantive
+          ? existingOptSubstantive
+          : isSubstantive
+            ? rawTitle
+            : !existingOpt?.title || existingOpt.title === "Conversation"
+              ? rawTitle
+              : "";
         const nextNode: GraphNode = {
           id,
           organisationId: existingOpt?.organisationId ?? "",
@@ -270,15 +290,21 @@ export function RecentConversations({ path }: { path: string }) {
         setChats((prev) => {
           const existing = prev.find((c) => c.id === id);
           const isManual = existing?.metadata?.titleMode === "manual";
-          const existingSubstantive =
+          const existingNonGeneric =
             existing?.title && existing.title !== "Conversation"
               ? existing.title
               : "";
+          const existingSubstantive =
+            existing?.title && isSubstantiveConversationTitle(existing.title)
+              ? existing.title
+              : "";
           const nextTitle = isManual
-            ? existingSubstantive || nextNode.title
-            : isSubstantive
-              ? rawTitle
-              : existingSubstantive || rawTitle || "Conversation";
+            ? existingNonGeneric || nextNode.title
+            : existingSubstantive
+              ? existingSubstantive
+              : isSubstantive
+                ? rawTitle
+                : existingNonGeneric || rawTitle || "Conversation";
           const mergedNode: GraphNode = existing
             ? {
                 ...existing,
@@ -519,7 +545,7 @@ export function RecentConversations({ path }: { path: string }) {
                             element={
                               <p id={`title-help-${chat.id}`}>
                                 {automatic
-                                  ? "On: the name follows your latest topic, even after a manual edit."
+                                  ? "On: the name is derived automatically from your conversation topic."
                                   : "Off: this name stays until you change it."}
                               </p>
                             }

@@ -421,10 +421,25 @@ pub fn resolutionContext(
 
 /// Apply the post-resolution routing invariant: only explicit `.conversation`
 /// and `.retrieval` decisions enter the bounded read-only mode. Any
-/// remaining `.unresolved` route falls back to `.work` using deliverable
-/// classification when available so actionable requests retain full tools.
+/// `<vault_login_hint>` turn requires `shell` execution and always promotes to
+/// `.work`; any remaining `.unresolved` route falls back to `.work` using
+/// deliverable classification when available so actionable requests retain full
+/// tools.
 pub fn finalizeDecision(decision: *Decision, prompt: []const u8) bool {
     const selection = @import("realisation_selection.zig");
+    const tool_select = @import("tool_select.zig");
+    if (tool_select.hasVaultLoginHint(prompt)) {
+        if (selection.classifyDeliverable(prompt)) |cap| {
+            decision.capability = cap;
+        }
+        if (decision.route != .work) {
+            decision.route = .work;
+            if (decision.resolution == null) {
+                decision.reason = "vault_login_hint_override_work";
+            }
+        }
+        return false;
+    }
     if (decision.route == .retrieval and selection.hasBrowserTaskSignal(prompt)) {
         if (selection.classifyDeliverable(prompt)) |cap| {
             decision.capability = cap;
@@ -677,6 +692,21 @@ test "finalizeDecision keeps conversation and retrieval read-only and promotes u
     var wrapped_ret: Decision = .{ .route = .retrieval, .reason = "choice_threshold_v1" };
     try std.testing.expect(finalizeDecision(&wrapped_ret, wrapped_status));
     try std.testing.expectEqual(Route.retrieval, wrapped_ret.route);
+
+    // Gateway-injected <vault_login_hint> turns require shell execution for
+    // credential cards and must ALWAYS promote to .work (never read-only).
+    const vault_prompt =
+        "<vault_login_hint>\n" ++
+        "Immediately trigger a secure single-use Vault Credential Card via shell.\n" ++
+        "</vault_login_hint>\n\nIt seems to have expired can you send it again";
+    var vault_conv: Decision = .{ .route = .conversation, .reason = "choice_threshold_v1" };
+    try std.testing.expect(!finalizeDecision(&vault_conv, vault_prompt));
+    try std.testing.expectEqual(Route.work, vault_conv.route);
+    try std.testing.expectEqualStrings("vault_login_hint_override_work", vault_conv.reason);
+
+    var vault_ret: Decision = .{ .route = .retrieval, .reason = "choice_threshold_v1" };
+    try std.testing.expect(!finalizeDecision(&vault_ret, vault_prompt));
+    try std.testing.expectEqual(Route.work, vault_ret.route);
 }
 
 test "userRequestText strips internal envelopes and speaker prefixes cleanly" {

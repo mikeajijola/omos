@@ -58,6 +58,268 @@ pub fn isBareContinue(message: []const u8) bool {
     return std.ascii.eqlIgnoreCase(std.mem.trim(u8, effective, " \t\r\n"), "continue");
 }
 
+fn containsWordPhraseIgnoreCase(haystack: []const u8, phrase: []const u8) bool {
+    if (phrase.len == 0 or haystack.len < phrase.len) return false;
+    var i: usize = 0;
+    while (i + phrase.len <= haystack.len) : (i += 1) {
+        if (!std.ascii.eqlIgnoreCase(haystack[i .. i + phrase.len], phrase)) continue;
+        const left_ok = i == 0 or !std.ascii.isAlphanumeric(haystack[i - 1]);
+        const right_ok = i + phrase.len == haystack.len or !std.ascii.isAlphanumeric(haystack[i + phrase.len]);
+        if (left_ok and right_ok) return true;
+    }
+    return false;
+}
+
+fn hasHexContractId(text: []const u8) bool {
+    var run: usize = 0;
+    for (text) |byte| {
+        if (std.ascii.isHex(byte)) {
+            run += 1;
+            if (run >= 64) return true;
+        } else {
+            run = 0;
+        }
+    }
+    return false;
+}
+
+/// Returns true when the user sends a short conversational follow-up, resend,
+/// retry, or confirmation message (such as "It seems to have expired can you
+/// send it again", "Can you send that again?", "Try again", "Resend the link",
+/// "Done it", or "Go ahead") that should flow naturally into execution rather
+/// than being intercepted by a 4-choice contract disambiguation wall.
+pub fn isConversationalFollowUp(message: []const u8) bool {
+    const clean = @import("request_routing.zig").userRequestText(message);
+    const effective = if (clean.len > 0) clean else message;
+    const trimmed = std.mem.trim(u8, effective, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len > 160) return false;
+    if (trimmed[0] == '/') return false;
+    if (isBareContinue(trimmed)) return false;
+    if (hasHexContractId(trimmed)) return false;
+
+    const plain = std.mem.trim(u8, trimmed, " \t\r\n!?.:,;");
+    for ([_][]const u8{
+        "ok",
+        "okay",
+        "sure",
+        "yes",
+        "yep",
+        "yeah",
+        "yup",
+        "alright",
+        "all right",
+        "go ahead",
+        "yes go ahead",
+        "yes please",
+        "please do",
+        "please go ahead",
+        "sounds good",
+        "looks good",
+        "carry on",
+        "proceed",
+        "done",
+        "done it",
+        "all done",
+        "i'm done",
+        "im done",
+        "i did it",
+        "i've done it",
+        "ive done it",
+        "finished",
+        "completed",
+        "submitted",
+        "logged in",
+        "signed in",
+        "verified",
+        "try again",
+        "please try again",
+        "retry",
+        "retry it",
+        "retry that",
+        "again",
+        "again please",
+        "do it again",
+        "run it again",
+        "check again",
+        "send it again",
+        "send that again",
+        "can you send it again",
+        "can you send that again",
+        "please send it again",
+        "please send that again",
+        "could you send it again",
+        "could you send that again",
+        "resend",
+        "resend it",
+        "resend that",
+        "resend the link",
+        "resend the card",
+        "can you resend",
+        "can you resend it",
+        "can you resend that",
+        "please resend",
+        "please resend it",
+    }) |exact| {
+        if (std.ascii.eqlIgnoreCase(plain, exact)) return true;
+    }
+
+    if (trimmed.len > 140) return false;
+
+    for ([_][]const u8{
+        "send it again",
+        "send that again",
+        "resend it",
+        "resend that",
+        "resend the",
+        "can you resend",
+        "please resend",
+        "try again",
+        "try that again",
+        "send a new link",
+        "send a new card",
+        "send another link",
+        "send another card",
+        "fresh link",
+        "fresh card",
+    }) |cue| {
+        if (containsWordPhraseIgnoreCase(trimmed, cue)) return true;
+    }
+
+    if (trimmed.len <= 80) {
+        var has_scope_change_cue = false;
+        for ([_][]const u8{
+            "amend",
+            "change",
+            "instead",
+            "requirements",
+            "separate",
+            "new contract",
+            "new task",
+        }) |blocker| {
+            if (containsWordPhraseIgnoreCase(trimmed, blocker)) {
+                has_scope_change_cue = true;
+                break;
+            }
+        }
+        if (!has_scope_change_cue) {
+            for ([_][]const u8{
+                "done it",
+                "i did it",
+                "i've done it",
+                "ive done it",
+                "i logged in",
+                "i signed in",
+                "i've logged in",
+                "i've signed in",
+                "ive logged in",
+                "ive signed in",
+                "i submitted",
+                "completed the captcha",
+                "go ahead",
+            }) |cue| {
+                if (containsWordPhraseIgnoreCase(trimmed, cue)) return true;
+            }
+        }
+    }
+
+    if (trimmed.len <= 100 and containsWordPhraseIgnoreCase(trimmed, "expired")) {
+        for ([_][]const u8{
+            "draft",
+            "review",
+            "write",
+            "analyze",
+            "analyse",
+            "lease",
+            "agreement",
+            "warranty",
+            "policy",
+            "contract",
+            "visa",
+        }) |doc_word| {
+            if (containsWordPhraseIgnoreCase(trimmed, doc_word)) return false;
+        }
+        for ([_][]const u8{
+            "it",
+            "that",
+            "link",
+            "card",
+            "code",
+            "otp",
+            "login",
+            "session",
+            "token",
+            "page",
+        }) |ref_word| {
+            if (containsWordPhraseIgnoreCase(trimmed, ref_word)) return true;
+        }
+    }
+
+    return false;
+}
+
+/// Produce a clean, single-line human-readable task title (up to 60 bytes,
+/// valid UTF-8, stripped of internal XML wrappers) so user-facing prompts never
+/// dump raw 64-char SHA-256 contract hashes. Caller owns the returned slice.
+pub fn humanTaskTitle(alloc: std.mem.Allocator, raw_objective: []const u8) ![]u8 {
+    const clean = @import("request_routing.zig").userRequestText(raw_objective);
+    const source = if (clean.len > 0) clean else raw_objective;
+
+    var collapsed: std.ArrayList(u8) = .empty;
+    errdefer collapsed.deinit(alloc);
+    var in_space = true;
+    for (source) |byte| {
+        if (std.ascii.isWhitespace(byte)) {
+            if (!in_space) {
+                try collapsed.append(alloc, ' ');
+                in_space = true;
+            }
+        } else {
+            const safe_byte: u8 = if (byte == '"') '\'' else byte;
+            try collapsed.append(alloc, safe_byte);
+            in_space = false;
+        }
+    }
+    const trimmed = std.mem.trim(u8, collapsed.items, " \t\r\n'");
+    if (trimmed.len == 0) {
+        collapsed.deinit(alloc);
+        return alloc.dupe(u8, "");
+    }
+    const max_len: usize = 60;
+    if (trimmed.len <= max_len) {
+        const owned = try alloc.dupe(u8, trimmed);
+        collapsed.deinit(alloc);
+        return owned;
+    }
+
+    const body_limit: usize = max_len - 3;
+    var cut: usize = @min(trimmed.len, body_limit);
+    while (cut > 0 and !std.unicode.utf8ValidateSlice(trimmed[0..cut])) {
+        cut -= 1;
+    }
+    if (std.mem.findScalarLast(u8, trimmed[0..cut], ' ')) |space_pos| {
+        if (space_pos >= 24) cut = space_pos;
+    }
+    const prefix_slice = std.mem.trimEnd(u8, trimmed[0..cut], " \t\r\n.,;:-");
+    const owned = try alloc.print("{s}...", .{prefix_slice});
+    collapsed.deinit(alloc);
+    return owned;
+}
+
+pub fn formatDisambiguationPrompt(alloc: std.mem.Allocator, raw_objective: []const u8) ![]u8 {
+    const title = try humanTaskTitle(alloc, raw_objective);
+    defer alloc.free(title);
+    if (title.len == 0) {
+        return alloc.dupe(
+            u8,
+            "For your current task, would you like a status update, to continue it, to change the requirements, or to start something new?",
+        );
+    }
+    return alloc.print(
+        "For your task \"{s}\", would you like a status update, to continue it, to change the requirements, or to start something new?",
+        .{title},
+    );
+}
+
 fn isCompletedAndPublished(manager: workspace.Manager, task: workspace.Task) !bool {
     return task.state == .accepted and !try manager.publicationPending(task);
 }
@@ -273,6 +535,8 @@ pub fn resolveWithRoute(
     cancel: *std.atomic.Value(bool),
 ) !Admission {
     const routing = @import("request_routing.zig");
+    const tool_select = @import("tool_select.zig");
+    const has_interactive_hint = tool_select.hasVaultLoginHint(message) or tool_select.hasBrowserHelpHint(message);
     const clean_message = routing.userRequestText(message);
     const effective_message = if (clean_message.len > 0) clean_message else message;
     const active = try manager.active(session);
@@ -381,7 +645,11 @@ pub fn resolveWithRoute(
             try saveFocus(manager, session, null, false);
             return .{};
         }
-        return .{ .response = "Several contracts were in scope. Specify a contract ID, or use /task new to start separate work." };
+        if (isConversationalFollowUp(effective_message) or has_interactive_hint) {
+            try saveFocus(manager, session, null, false);
+            return .{ .independent = true };
+        }
+        return .{ .response = "Several tasks were in scope. Please let me know which one you mean, or use /task new to start something new." };
     }
     const task = selected orelse return .{};
     if (task.authority != null or task.parent_task_id != null) return .{};
@@ -401,10 +669,13 @@ pub fn resolveWithRoute(
         const raw_status = model.text(state, "text");
         const clean_status = routing.userRequestText(raw_status);
         const display_status = if (clean_status.len > 0) clean_status else raw_status;
+        const title = try humanTaskTitle(manager.alloc, task.definition.objective);
+        defer manager.alloc.free(title);
+        const label = if (title.len > 0) title else "your recent request";
         if (worker_running) {
-            return .{ .response = try manager.alloc.print("Contract {s} is already running in the background.\n{s}", .{ task.id, display_status }) };
+            return .{ .response = try manager.alloc.print("Your task \"{s}\" is already running in the background.\n{s}", .{ label, display_status }) };
         }
-        return .{ .response = try manager.alloc.print("This request already has completed contract {s}.\n{s}\nYou can ask for its results or explicitly start separate work.", .{ task.id, display_status }) };
+        return .{ .response = try manager.alloc.print("This request already has a completed task (\"{s}\").\n{s}\nYou can ask for its results or explicitly start separate work.", .{ label, display_status }) };
     }
     const explicit_id_ref = std.mem.find(u8, effective_message, task.id) != null;
     if (try isCompletedAndPublished(manager, task)) {
@@ -421,6 +692,17 @@ pub fn resolveWithRoute(
         if (explicit_id_ref) return .{ .lookup_task = task.id };
         return .{};
     }
+    // Short conversational follow-ups (resend, retry, expired-link, confirmation)
+    // and interactive vault/browser-help turns must flow cleanly into execution
+    // rather than stalling behind a 4-choice contract disambiguation wall.
+    if (!continuing and !explicit_id_ref and (isConversationalFollowUp(effective_message) or has_interactive_hint)) {
+        if (try manager.backgroundRecord(task.id) == null) {
+            try saveFocus(manager, session, task.id, false);
+            return .{ .task = task.id, .continuing = true };
+        }
+        try saveFocus(manager, session, null, false);
+        return .{ .independent = true };
+    }
     const choice: Intent = if (continuing) .@"resume" else if (classification.configured()) try channels.interpretIntent(manager, task, effective_message, cancel) else return .{};
     if (choice == .clarify) return .{ .unresolved_task = task.id };
     return apply(manager, session, effective_message, task.id, choice);
@@ -430,6 +712,8 @@ pub fn apply(manager: workspace.Manager, session: []const u8, message: []const u
     const task = try manager.loadTask(id);
     if (task.authority != null or task.parent_task_id != null) return error.CompanyExecutionIsolationRequired;
     const completed = try isCompletedAndPublished(manager, task);
+    const tool_select = @import("tool_select.zig");
+    const has_interactive_hint = tool_select.hasVaultLoginHint(message) or tool_select.hasBrowserHelpHint(message);
     switch (choice) {
         .unrelated => {
             try saveFocus(manager, session, null, false);
@@ -440,9 +724,19 @@ pub fn apply(manager: workspace.Manager, session: []const u8, message: []const u
                 try saveFocus(manager, session, null, false);
                 return .{ .independent = true };
             }
+            if (!isBareContinue(message) and std.mem.find(u8, message, task.id) == null and
+                (isConversationalFollowUp(message) or has_interactive_hint))
+            {
+                if (try manager.backgroundRecord(task.id) == null) {
+                    try saveFocus(manager, session, task.id, false);
+                    return .{ .task = task.id, .continuing = true };
+                }
+                try saveFocus(manager, session, null, false);
+                return .{ .independent = true };
+            }
             // Do not turn an uncertain reference into a new execution contract.
             try saveFocus(manager, session, task.id, true);
-            return .{ .response = try manager.alloc.print("For contract {s}, do you want its status, to continue it, to change its requirements, or to start separate work?", .{task.id}) };
+            return .{ .response = try formatDisambiguationPrompt(manager.alloc, task.definition.objective) };
         },
         .status => {
             try saveFocus(manager, session, task.id, false);
@@ -462,17 +756,20 @@ pub fn apply(manager: workspace.Manager, session: []const u8, message: []const u
         },
         .@"resume", .amend => {},
     }
+    const title = try humanTaskTitle(manager.alloc, task.definition.objective);
+    defer manager.alloc.free(title);
+    const label = if (title.len > 0) title else "your recent request";
     if (completed) {
         if (choice == .amend or (!isBareContinue(message) and std.mem.find(u8, message, task.id) == null)) {
             try saveFocus(manager, session, null, false);
             return .{ .independent = true };
         }
         try saveFocus(manager, session, task.id, false);
-        return .{ .response = try manager.alloc.print("Contract {s} is already completed. Ask for its results or explicitly request a separate task.", .{task.id}) };
+        return .{ .response = try manager.alloc.print("Your task \"{s}\" is already completed. Ask for its results or explicitly request a separate task.", .{label}) };
     }
     try saveFocus(manager, session, task.id, false);
     if (try manager.backgroundRecord(task.id)) |worker| {
-        if (choice == .@"resume" and (worker.state == .queued or worker.state == .starting or worker.state == .running)) return .{ .response = try manager.alloc.print("Contract {s} is already {s}; no duplicate worker was started. This state does not establish completed outcomes.", .{ task.id, @tagName(worker.state) }) };
+        if (choice == .@"resume" and (worker.state == .queued or worker.state == .starting or worker.state == .running)) return .{ .response = try manager.alloc.print("Your task \"{s}\" is already {s}; no duplicate worker was started. This state does not establish completed outcomes.", .{ label, @tagName(worker.state) }) };
         const request: @import("background_api.zig").Request = .{
             .action = if (choice == .@"resume") .@"resume" else .steer,
             .task = task.id,
@@ -482,9 +779,9 @@ pub fn apply(manager: workspace.Manager, session: []const u8, message: []const u
         };
         _ = @import("background_api.zig").execute(manager, request) catch |err| {
             if (err == error.Cancelled or err == error.OutOfMemory) return err;
-            return .{ .response = try manager.alloc.print("Contract {s} was retained, but the requested transition could not be applied ({s}). No replacement contract was created.", .{ task.id, @errorName(err) }) };
+            return .{ .response = try manager.alloc.print("Your task \"{s}\" was retained, but the requested transition could not be applied ({s}). No replacement task was created.", .{ label, @errorName(err) }) };
         };
-        return .{ .response = try manager.alloc.print("{s} existing contract {s}. Its completed work and evidence are retained; no replacement contract was created.", .{ if (choice == .@"resume") "Resumed" else "Sent your update to", task.id }) };
+        return .{ .response = try manager.alloc.print("{s} your existing task \"{s}\". Its completed work and evidence are retained; no replacement task was created.", .{ if (choice == .@"resume") "Resumed" else "Sent your update to", label }) };
     }
     return .{ .task = task.id, .continuing = choice == .@"resume" };
 }
@@ -985,12 +1282,14 @@ test "live browser lookup prompts bypass completed-contract dedup while preservi
     const explicit_id_res = try resolveWithRoute(manager, "sess-browser-4", explicit_id_query, &.{}, .retrieval, &cancel);
     try std.testing.expectEqualStrings(completed_browser_1.id, explicit_id_res.lookup_task.?);
 
-    // 2. Repeating a completed non-browser deliverable STILL triggers completed-contract dedup.
+    // 2. Repeating a completed non-browser deliverable STILL triggers completed-contract dedup
+    //    and formats the notice with the human-readable title rather than a raw 64-hex hash.
     const completed_deliverable = try completeTask(manager, alloc, "sess-deliv-1", project_dir, deliverable_prompt, "documents/d1.md");
     const deduped_deliverable = try resolveWithRoute(manager, "sess-deliv-2", deliverable_prompt, &.{}, .work, &cancel);
     try std.testing.expect(deduped_deliverable.response != null);
-    try std.testing.expect(std.mem.find(u8, deduped_deliverable.response.?, "This request already has completed contract") != null);
-    try std.testing.expect(std.mem.find(u8, deduped_deliverable.response.?, completed_deliverable.id) != null);
+    try std.testing.expect(std.mem.find(u8, deduped_deliverable.response.?, "This request already has a completed task") != null);
+    try std.testing.expect(std.mem.find(u8, deduped_deliverable.response.?, "Research UK Skilled Worker visa rules") != null);
+    try std.testing.expect(std.mem.find(u8, deduped_deliverable.response.?, completed_deliverable.id) == null);
 
     // 3. An in-flight / uncompleted live browser lookup contract STILL deduplicates double-submits.
     const inflight_browser = try manager.start("sess-browser-inflight", project_dir, browser_prompt, null);
@@ -999,4 +1298,113 @@ test "live browser lookup prompts bypass completed-contract dedup while preservi
     try std.testing.expect(resumed_inflight.response == null);
     try std.testing.expectEqualStrings(inflight_browser.id, resumed_inflight.task.?);
     try std.testing.expect(resumed_inflight.continuing);
+}
+
+test "conversational follow-ups and interactive hints bypass contract disambiguation while genuine ambiguity formats a clean human title" {
+    const io = @import("../shared/io.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // 1. Unit checks for conversational follow-up detection.
+    for ([_][]const u8{
+        "It seems to have expired can you send it again",
+        "Can you send that again?",
+        "Try again",
+        "Resend the link",
+        "Done it",
+        "Go ahead",
+        "Yes, go ahead please",
+        "The link expired",
+        "<vault_login_hint>\nUse $VAULT_BROKER_URL\n</vault_login_hint>\n\nIt seems to have expired can you send it again",
+    }) |followup| {
+        try std.testing.expect(isConversationalFollowUp(followup));
+    }
+    for ([_][]const u8{
+        "continue",
+        "What about that one?",
+        "Apply to 200 more contract roles",
+        "Review this expired lease agreement and draft a termination notice",
+        "Check status of 670ff34da2f002c6bfe6e4a4204e075dbf060ad403a14630b96e8f8ffd387407",
+    }) |non_followup| {
+        try std.testing.expect(!isConversationalFollowUp(non_followup));
+    }
+
+    // 2. Human task title strips internal wrappers, collapses whitespace, and caps at 60 bytes.
+    const long_wrapped =
+        "<vault_login_hint>\nUse shell\n</vault_login_hint>\n\n" ++
+        "Draft a comprehensive UK commercial supplier agreement\nreview checklist with redlines for legal review";
+    const title = try humanTaskTitle(alloc, long_wrapped);
+    try std.testing.expect(title.len > 0 and title.len <= 60);
+    try std.testing.expect(std.mem.find(u8, title, "<vault_login_hint") == null);
+    try std.testing.expect(std.mem.endsWith(u8, title, "..."));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(title));
+
+    // 3. End-to-end Fossil manager verification for resolveWithRoute and apply(.clarify).
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+    const project_dir = try std.Io.Dir.path.join(alloc, &.{ root, "project" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, project_dir);
+    const repo_path = try std.Io.Dir.path.join(alloc, &.{ root, "omos.fossil" });
+
+    var environ = std.process.Environ.Map.init(alloc);
+    try environ.put("HOME", root);
+    if (io.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io.environMap();
+    io.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io.setEnvironMap(prev) else io.setLibcEnviron();
+
+    var writer_queue: workspace.WriterQueue = .{};
+    defer writer_queue.deinit();
+
+    var manager = try workspace.Manager.init(alloc, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    const session = "session-disambiguation-check";
+    const task = try manager.start(session, project_dir, "Review supplier NDA and summarize termination clauses", null);
+    _ = try manager.setState(task.id, .paused);
+    try saveFocus(manager, session, task.id, false);
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // 3a. Conversational resend follow-up proceeds cleanly without blocking on 4-choice disambiguation.
+    const resent = try resolveWithRoute(manager, session, "It seems to have expired can you send it again", &.{}, .work, &cancel);
+    try std.testing.expect(resent.response == null);
+    try std.testing.expectEqualStrings(task.id, resent.task.?);
+    try std.testing.expect(resent.continuing);
+
+    // 3b. apply(.clarify) on a conversational follow-up or <vault_login_hint> / <browser_help_hint> proceeds cleanly.
+    const clarify_followup = try apply(manager, session, "It seems to have expired can you send it again", task.id, .clarify);
+    try std.testing.expect(clarify_followup.response == null);
+    try std.testing.expectEqualStrings(task.id, clarify_followup.task.?);
+    try std.testing.expect(clarify_followup.continuing);
+
+    const clarify_vault = try apply(
+        manager,
+        session,
+        "<vault_login_hint>\nUse shell\n</vault_login_hint>\n\nPlease log into the portal",
+        task.id,
+        .clarify,
+    );
+    try std.testing.expect(clarify_vault.response == null);
+    try std.testing.expectEqualStrings(task.id, clarify_vault.task.?);
+
+    const clarify_browser = try apply(
+        manager,
+        session,
+        "<browser_help_hint>\nExplain captcha\n</browser_help_hint>\n\nI solved the verification",
+        task.id,
+        .clarify,
+    );
+    try std.testing.expect(clarify_browser.response == null);
+    try std.testing.expectEqualStrings(task.id, clarify_browser.task.?);
+
+    // 3c. Genuinely ambiguous follow-up on a paused multi-step deliverable contract
+    //     uses the clean human-readable task title and NEVER leaks the raw 64-hex hash.
+    const ambiguous = try apply(manager, session, "What about that one?", task.id, .clarify);
+    try std.testing.expect(ambiguous.response != null);
+    try std.testing.expect(std.mem.find(u8, ambiguous.response.?, "For your task \"Review supplier NDA and summarize termination clauses\"") != null);
+    try std.testing.expect(std.mem.find(u8, ambiguous.response.?, "would you like a status update, to continue it, to change the requirements, or to start something new?") != null);
+    try std.testing.expect(std.mem.find(u8, ambiguous.response.?, task.id) == null);
+    try std.testing.expect(std.mem.find(u8, ambiguous.response.?, "For contract ") == null);
 }

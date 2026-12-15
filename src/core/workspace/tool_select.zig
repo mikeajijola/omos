@@ -179,8 +179,24 @@ fn requiresCodingOrMutatingTool(required_tools: []const []const u8) bool {
     return false;
 }
 
+fn hasXmlTagIgnoreCase(prompt: []const u8, tag: []const u8) bool {
+    if (tag.len == 0 or prompt.len < tag.len + 2) return false;
+    var i: usize = 0;
+    while (i + tag.len + 1 < prompt.len) : (i += 1) {
+        if (prompt[i] != '<') continue;
+        if (!std.ascii.eqlIgnoreCase(prompt[i + 1 .. i + 1 + tag.len], tag)) continue;
+        const boundary = prompt[i + 1 + tag.len];
+        if (boundary == '>' or std.ascii.isWhitespace(boundary)) return true;
+    }
+    return false;
+}
+
 pub fn hasVaultLoginHint(prompt: []const u8) bool {
-    return std.mem.find(u8, prompt, "<vault_login_hint>") != null;
+    return hasXmlTagIgnoreCase(prompt, "vault_login_hint");
+}
+
+pub fn hasBrowserHelpHint(prompt: []const u8) bool {
+    return hasXmlTagIgnoreCase(prompt, "browser_help_hint");
 }
 
 /// Returns true when a `work` turn is a strictly read-only single-page browser
@@ -191,7 +207,21 @@ pub fn isReadOnlyBrowserUrlLookupWork(
     prompt: []const u8,
     required_tools: []const []const u8,
 ) bool {
-    if (hasVaultLoginHint(prompt)) return false;
+    return isReadOnlyBrowserUrlLookupWorkWithVaultHint(
+        capability_id,
+        prompt,
+        hasVaultLoginHint(prompt),
+        required_tools,
+    );
+}
+
+pub fn isReadOnlyBrowserUrlLookupWorkWithVaultHint(
+    capability_id: ?[]const u8,
+    prompt: []const u8,
+    has_vault_login_hint: bool,
+    required_tools: []const []const u8,
+) bool {
+    if (has_vault_login_hint or hasVaultLoginHint(prompt)) return false;
     if (!completion_review.isReadOnlyBrowserLookupRequest(prompt)) return false;
     if (!hasExplicitHttpUrl(prompt)) return false;
     if (capability_id) |raw_id| {
@@ -254,13 +284,27 @@ pub fn shouldPruneWorkCapability(
     prompt: []const u8,
     required_tools: []const []const u8,
 ) bool {
+    return shouldPruneWorkCapabilityWithVaultHint(
+        capability_id,
+        prompt,
+        hasVaultLoginHint(prompt),
+        required_tools,
+    );
+}
+
+pub fn shouldPruneWorkCapabilityWithVaultHint(
+    capability_id: ?[]const u8,
+    prompt: []const u8,
+    has_vault_login_hint: bool,
+    required_tools: []const []const u8,
+) bool {
     const raw_id = capability_id orelse return false;
     const id = std.mem.trim(u8, raw_id, " \t\r\n");
     if (id.len == 0) return false;
     if (ollaya_select.isStarterCapability(id)) return false;
     if (capabilityIdHasCodingToken(id)) return false;
     if (requiresCodingOrBrowserTool(required_tools)) return false;
-    if (hasVaultLoginHint(prompt)) return false;
+    if (has_vault_login_hint or hasVaultLoginHint(prompt)) return false;
     if (selection.hasBrowserTaskSignal(prompt)) return false;
     return true;
 }
@@ -272,15 +316,34 @@ pub fn isToolAllowedForRoute(
     required_tools: []const []const u8,
     tool_name: []const u8,
 ) bool {
-    const vault_shell = hasVaultLoginHint(prompt) and std.mem.eql(u8, tool_name, "shell");
+    return isToolAllowedForRouteWithVaultHint(
+        route,
+        capability_id,
+        prompt,
+        hasVaultLoginHint(prompt),
+        required_tools,
+        tool_name,
+    );
+}
+
+pub fn isToolAllowedForRouteWithVaultHint(
+    route: routing.Route,
+    capability_id: ?[]const u8,
+    prompt: []const u8,
+    has_vault_login_hint: bool,
+    required_tools: []const []const u8,
+    tool_name: []const u8,
+) bool {
+    const vault_hint = has_vault_login_hint or hasVaultLoginHint(prompt);
+    const vault_shell = vault_hint and std.mem.eql(u8, tool_name, "shell");
     return switch (route) {
         .conversation => vault_shell,
         .retrieval => vault_shell or
             routing.readTool(tool_name) or
             (selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name)),
-        .work => if (isReadOnlyBrowserUrlLookupWork(capability_id, prompt, required_tools))
+        .work => if (isReadOnlyBrowserUrlLookupWorkWithVaultHint(capability_id, prompt, vault_hint, required_tools))
             vault_shell or isReadOnlyBrowserBuiltinTool(tool_name) or isRequiredTool(required_tools, tool_name) or (isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name))
-        else if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
+        else if (shouldPruneWorkCapabilityWithVaultHint(capability_id, prompt, vault_hint, required_tools))
             vault_shell or isCoreAdvisoryTool(tool_name) or isRequiredTool(required_tools, tool_name)
         else
             true,
@@ -295,7 +358,15 @@ pub fn shouldKeepDynamicTool(
     required_tools: []const []const u8,
     tool_name: []const u8,
 ) bool {
-    return shouldKeepDynamicToolWithRunHint(route, capability_id, prompt, required_tools, tool_name, false);
+    return shouldKeepDynamicToolWithRunHintAndVaultHint(
+        route,
+        capability_id,
+        prompt,
+        hasVaultLoginHint(prompt),
+        required_tools,
+        tool_name,
+        false,
+    );
 }
 
 pub fn shouldKeepDynamicToolWithRunHint(
@@ -306,15 +377,36 @@ pub fn shouldKeepDynamicToolWithRunHint(
     tool_name: []const u8,
     has_run_tool: bool,
 ) bool {
+    return shouldKeepDynamicToolWithRunHintAndVaultHint(
+        route,
+        capability_id,
+        prompt,
+        hasVaultLoginHint(prompt),
+        required_tools,
+        tool_name,
+        has_run_tool,
+    );
+}
+
+pub fn shouldKeepDynamicToolWithRunHintAndVaultHint(
+    route: routing.Route,
+    capability_id: ?[]const u8,
+    prompt: []const u8,
+    has_vault_login_hint: bool,
+    required_tools: []const []const u8,
+    tool_name: []const u8,
+    has_run_tool: bool,
+) bool {
+    const vault_hint = has_vault_login_hint or hasVaultLoginHint(prompt);
     return switch (route) {
         .conversation => false,
         .retrieval => selection.hasBrowserTaskSignal(prompt) and isBrowserToolName(tool_name) and !isBrowserNameSessionTool(tool_name),
-        .work => if (isReadOnlyBrowserUrlLookupWork(capability_id, prompt, required_tools))
+        .work => if (isReadOnlyBrowserUrlLookupWorkWithVaultHint(capability_id, prompt, vault_hint, required_tools))
             isReadOnlyBrowserLookupDynamicTool(tool_name, required_tools, has_run_tool)
-        else if (shouldPruneWorkCapability(capability_id, prompt, required_tools))
+        else if (shouldPruneWorkCapabilityWithVaultHint(capability_id, prompt, vault_hint, required_tools))
             isRequiredTool(required_tools, tool_name)
         else
-            !(completion_review.isReadOnlyBrowserLookupRequest(prompt) and isBrowserNameSessionTool(tool_name) and !isRequiredTool(required_tools, tool_name)),
+            !(!vault_hint and completion_review.isReadOnlyBrowserLookupRequest(prompt) and isBrowserNameSessionTool(tool_name) and !isRequiredTool(required_tools, tool_name)),
         .unresolved => true,
     };
 }
@@ -332,7 +424,30 @@ pub fn pruneForRoute(
     advertised_names: []const []const u8,
     advertised_functions: []const schemas.FunctionSchema,
 ) !PrunedTools {
-    if (route == .conversation and !hasVaultLoginHint(prompt)) {
+    return pruneForRouteWithVaultHint(
+        alloc,
+        route,
+        capability_id,
+        prompt,
+        hasVaultLoginHint(prompt),
+        required_tools,
+        advertised_names,
+        advertised_functions,
+    );
+}
+
+pub fn pruneForRouteWithVaultHint(
+    alloc: std.mem.Allocator,
+    route: routing.Route,
+    capability_id: ?[]const u8,
+    prompt: []const u8,
+    has_vault_login_hint: bool,
+    required_tools: []const []const u8,
+    advertised_names: []const []const u8,
+    advertised_functions: []const schemas.FunctionSchema,
+) !PrunedTools {
+    const vault_hint = has_vault_login_hint or hasVaultLoginHint(prompt);
+    if (route == .conversation and !vault_hint) {
         return .{
             .advertised_names = &.{},
             .advertised_functions = &.{},
@@ -340,7 +455,7 @@ pub fn pruneForRoute(
         };
     }
 
-    const prune_work = route == .work and (shouldPruneWorkCapability(capability_id, prompt, required_tools) or isReadOnlyBrowserUrlLookupWork(capability_id, prompt, required_tools));
+    const prune_work = route == .work and (shouldPruneWorkCapabilityWithVaultHint(capability_id, prompt, vault_hint, required_tools) or isReadOnlyBrowserUrlLookupWorkWithVaultHint(capability_id, prompt, vault_hint, required_tools));
     if (route == .unresolved or (route == .work and !prune_work)) {
         return .{
             .advertised_names = advertised_names,
@@ -352,7 +467,7 @@ pub fn pruneForRoute(
     var kept_names: std.ArrayList([]const u8) = .empty;
     errdefer kept_names.deinit(alloc);
     for (advertised_names) |name| {
-        if (isToolAllowedForRoute(route, capability_id, prompt, required_tools, name)) {
+        if (isToolAllowedForRouteWithVaultHint(route, capability_id, prompt, vault_hint, required_tools, name)) {
             try kept_names.append(alloc, name);
         }
     }
@@ -360,7 +475,7 @@ pub fn pruneForRoute(
     var kept_functions: std.ArrayList(schemas.FunctionSchema) = .empty;
     errdefer kept_functions.deinit(alloc);
     for (advertised_functions) |func| {
-        if (isToolAllowedForRoute(route, capability_id, prompt, required_tools, func.name)) {
+        if (isToolAllowedForRouteWithVaultHint(route, capability_id, prompt, vault_hint, required_tools, func.name)) {
             try kept_functions.append(alloc, func);
         }
     }
@@ -691,4 +806,36 @@ test "tool_select keeps shell advertised when vault_login_hint is present" {
 
     const work_res = try pruneForRoute(alloc, .work, "general_task", hinted, &.{}, &all_names, &all_funcs);
     try std.testing.expect(containsName(work_res.advertised_names, "shell"));
+
+    // Capturing has_vault_login_hint on the raw prompt before tag stripping still
+    // preserves shell even if downstream pruning receives the stripped user text.
+    const raw_job_board =
+        "<vault_login_hint>\n" ++
+        "Immediately trigger a secure single-use Vault Credential Card via shell.\n" ++
+        "</vault_login_hint>\n\n" ++
+        "Open https://jobs.example.com/account in BrowserOS neo and check my saved jobs";
+    const captured_vault_hint = hasVaultLoginHint(raw_job_board);
+    try std.testing.expect(captured_vault_hint);
+    const stripped_job_board = routing.userRequestText(raw_job_board);
+    try std.testing.expect(!hasVaultLoginHint(stripped_job_board));
+
+    const stripped_conv = try pruneForRouteWithVaultHint(alloc, .conversation, null, stripped_job_board, captured_vault_hint, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(containsName(stripped_conv.advertised_names, "shell"));
+
+    const stripped_ret = try pruneForRouteWithVaultHint(alloc, .retrieval, null, stripped_job_board, captured_vault_hint, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(containsName(stripped_ret.advertised_names, "shell"));
+
+    const stripped_work_url = try pruneForRouteWithVaultHint(alloc, .work, "general_task", stripped_job_board, captured_vault_hint, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(!stripped_work_url.pruned);
+    try std.testing.expect(containsName(stripped_work_url.advertised_names, "shell"));
+
+    const stripped_work_advisory = try pruneForRouteWithVaultHint(alloc, .work, "commercial_contract_review", stripped_job_board, captured_vault_hint, &.{}, &all_names, &all_funcs);
+    try std.testing.expect(!stripped_work_advisory.pruned);
+    try std.testing.expect(containsName(stripped_work_advisory.advertised_names, "shell"));
+
+    // Tag matching supports attributes and browser_help_hint without false positives.
+    try std.testing.expect(hasVaultLoginHint("<vault_login_hint site=\"example.com\">use shell</vault_login_hint>"));
+    try std.testing.expect(!hasVaultLoginHint("<vault_login_hint_other>nope</vault_login_hint_other>"));
+    try std.testing.expect(hasBrowserHelpHint("<browser_help_hint>captcha help</browser_help_hint>"));
+    try std.testing.expect(!hasBrowserHelpHint("Plain message without hints"));
 }

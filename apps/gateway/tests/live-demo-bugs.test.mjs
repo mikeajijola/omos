@@ -677,7 +677,7 @@ test("Bug 5: humanizeActivityStep, formatElapsedDuration, and summarizeTaskProgr
   assert.equal(waiting.headline, "Waiting for your decision");
 });
 
-test("Chat naming: always renames to the latest substantive topic, strips internal XML wrappers, preserves across restart, and hydrates last turn", async () => {
+test("Chat naming: preserves first meaningful substantive topic, ignores closing/ack turns, strips internal XML wrappers, and persists across restart", async () => {
   const {
     deriveConversationTopicTitle,
     stripInternalPromptWrappers,
@@ -686,7 +686,7 @@ test("Chat naming: always renames to the latest substantive topic, strips intern
 
   assert.equal(
     stripInternalPromptWrappers(
-      '<thread_repo_status repo="dm:610">Active streams: 1</thread_repo_status>\n[Speaker: Mike] Draft a GDPR SAR response for client X',
+      '<thread_repo_status repo="dm:610">Active streams: 1</thread_repo_status>\n[Speaker: Alex] Draft a GDPR SAR response for client X',
     ),
     "Draft a GDPR SAR response for client X",
   );
@@ -698,6 +698,11 @@ test("Chat naming: always renames to the latest substantive topic, strips intern
   );
   assert.equal(isSubstantiveTopic("ok"), false);
   assert.equal(isSubstantiveTopic("thanks"), false);
+  assert.equal(isSubstantiveTopic("Done it"), false);
+  assert.equal(
+    isSubstantiveTopic("Great, save nothing else and just reply OK."),
+    false,
+  );
   assert.equal(isSubstantiveTopic("Draft a GDPR SAR response"), true);
 
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omos-titles-test-"));
@@ -708,6 +713,7 @@ test("Chat naming: always renames to the latest substantive topic, strips intern
         super();
         this.history = {
           "ses-legacy": [
+            { user: { text: "hi" } },
             {
               user: {
                 text: '<thread_repo_status repo="dm:610">noise</thread_repo_status> Old first topic from October',
@@ -718,21 +724,21 @@ test("Chat naming: always renames to the latest substantive topic, strips intern
                 text: '<branch_handoff repo="dm:610">context</branch_handoff> Scrape BAILII case law to Markdown',
               },
             },
-            { user: { text: "ok" } },
+            { user: { text: "Great, save nothing else and just reply OK." } },
           ],
           "ses-live": [
             { user: { text: "Initial immigration draft" } },
           ],
         };
       }
-      async request(method, params) {
+      async request(method, params, opts = {}) {
         if (method === "snapshot" && params.action === "sessions") {
           return {
             sessions: [
               {
                 id: "ses-legacy",
                 preview: '<thread_repo_status repo="dm:610">noise',
-                history_len: 3,
+                history_len: 4,
                 created_at_ms: 1700000000000,
                 updated_at_ms: 1700000001000,
               },
@@ -755,6 +761,18 @@ test("Chat naming: always renames to the latest substantive topic, strips intern
             ...(this.history[sid] || []),
             { user: { text: params.text } },
           ];
+          queueMicrotask(() => {
+            this.emit("event", {
+              turn: opts?.id,
+              cursor: 1,
+              data: { type: "session", session_id: sid },
+            });
+            this.emit("event", {
+              turn: opts?.id,
+              cursor: 2,
+              data: { type: "turn_end", exit_code: 0 },
+            });
+          });
           return { accepted: true, session: sid };
         }
         return {};
@@ -766,43 +784,43 @@ test("Chat naming: always renames to the latest substantive topic, strips intern
       env: { ...process.env, OMOS_SESSION_TITLES_PATH: titlesPath },
     });
 
-    // 1. Legacy session hydrates from its LAST substantive topic (ignoring trailing "ok" and stripping XML!)
+    // 1. Legacy session hydrates from its FIRST substantive topic (skipping opening "hi", stripping XML, ignoring closing ack!)
     const initialList = await sessions.list();
     const legacy = initialList.find((c) => c.id === "ses-legacy");
-    assert.equal(legacy.title, "Scrape BAILII case law to Markdown");
+    assert.equal(legacy.title, "Old first topic from October");
 
-    // 2. Sending a new topic in ses-live immediately renames it to the latest topic
+    // 2. Sending follow-up turns in ses-live preserves the established opening topic
     await sessions.prompt({
       conversationId: "ses-live",
-      text: "Switch Breakthrough UK audit to Gemini 4 Neon",
+      text: "Also check the annex schedule",
       requestId: "topic-turn-2",
     });
     const afterTopic2 = await sessions.list();
     assert.equal(
       afterTopic2.find((c) => c.id === "ses-live").title,
-      "Switch Breakthrough UK audit to Gemini 4 Neon",
+      "Initial immigration draft",
     );
 
-    // 3. A short micro-ack ("ok") keeps the last substantive topic instead of erasing it
+    // 3. Closing acknowledgements ("Great, save nothing else and just reply OK." / "Done it") never overwrite the title
     await sessions.prompt({
       conversationId: "ses-live",
-      text: "ok",
+      text: "Great, save nothing else and just reply OK.",
       requestId: "topic-turn-3",
     });
     const afterAck = await sessions.list();
     assert.equal(
       afterAck.find((c) => c.id === "ses-live").title,
-      "Switch Breakthrough UK audit to Gemini 4 Neon",
+      "Initial immigration draft",
     );
 
-    // 4. Restarting SessionService retains the persisted latest-topic titles
+    // 4. Restarting SessionService retains the persisted opening topic titles
     const restarted = new SessionService(native, {
       env: { ...process.env, OMOS_SESSION_TITLES_PATH: titlesPath },
     });
     const afterRestart = await restarted.list();
     assert.equal(
       afterRestart.find((c) => c.id === "ses-live").title,
-      "Switch Breakthrough UK audit to Gemini 4 Neon",
+      "Initial immigration draft",
     );
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });

@@ -185,14 +185,14 @@ test("concurrent multi-branch turns (stream/a + stream/b + main) run in parallel
   };
 
   try {
-    // 1. Kick off TWO substantive work streams simultaneously on the same repoId!
+    // 1. Kick off TWO substantive work streams simultaneously on the same repoId via explicit parallel branch requests!
     const [resA, resB] = await Promise.all([
       fetch(`${baseUrl}/api/host/agent`, {
         method: "POST",
         headers,
         body: JSON.stringify({
           repoId: "dm:42",
-          text: "Research UK grant applications and draft an eligibility matrix",
+          text: "In a separate branch, research UK grant applications and draft an eligibility matrix",
         }),
       }),
       fetch(`${baseUrl}/api/host/agent`, {
@@ -200,7 +200,7 @@ test("concurrent multi-branch turns (stream/a + stream/b + main) run in parallel
         headers,
         body: JSON.stringify({
           repoId: "dm:42",
-          text: "Configure OpenHands setup and verify ACP profile bindings",
+          text: "In a new thread, configure OpenHands setup and verify ACP profile bindings",
         }),
       }),
     ]);
@@ -385,6 +385,7 @@ test("replyToTurnId routes deterministically in O(1) across gateway restarts and
         headers,
         body: JSON.stringify({
           repoId: "dm:99",
+          branch: "stream/pdf-invoice-generator",
           text: "Build custom PDF invoice generator script",
         }),
       })
@@ -403,6 +404,7 @@ test("replyToTurnId routes deterministically in O(1) across gateway restarts and
         headers,
         body: JSON.stringify({
           repoId: "dm:99",
+          branch: "stream/staging-migration",
           text: "Deploy broken migration pipeline to staging",
         }),
       })
@@ -554,7 +556,22 @@ test("winnow:e4b Tier 3 router classifies main, new_branch, and continue:<branch
   };
 
   try {
-    // 1. New branch via winnow
+    // 0. Start an active in-flight turn on `main` (idle DM fast path -> 0 winnow calls)
+    const mainActive = await (
+      await fetch(`${srv.baseUrl}/api/host/agent`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          repoId: "dm:77",
+          text: "Review our quarterly notes on main",
+        }),
+      })
+    ).json();
+    assert.equal(mainActive.branch, "main");
+    assert.equal(mainActive.routeReason, "private_dm_main");
+    assert.equal(classifierCalls.length, 0);
+
+    // 1. While `main` is busy, a concurrent work request routes through winnow -> new_branch!
     const r1 = await (
       await fetch(`${srv.baseUrl}/api/host/agent`, {
         method: "POST",
@@ -586,7 +603,11 @@ test("winnow:e4b Tier 3 router classifies main, new_branch, and continue:<branch
     assert.equal(r2.branch, r1.branch);
     assert.equal(r2.queued, true);
 
-    // Finish r1 -> r2 automatically dispatches on the same branch with r1's squash-merged handoff!
+    // Finish mainActive + r1 -> r2 automatically dispatches on the same branch with r1's squash-merged handoff!
+    clients[0].finishTurn(mainActive.turn, {
+      sessionId: "sess-dm77-main",
+      text: "Reviewed quarterly notes.",
+    });
     clients[1].finishTurn(r1.turn, {
       sessionId: "sess-pricing-1",
       text: "Collected monthly pricing.",
@@ -667,6 +688,7 @@ test("transparent WorkspaceBusy publication retry recovers retained branch outpu
         headers,
         body: JSON.stringify({
           repoId: "dm:busy",
+          branch: "stream/write-beta-ok",
           text: "Write BETA_OK_2026 to test output file",
         }),
       })
@@ -2014,6 +2036,7 @@ test("proactive main trunk rotation after maxTurns and heavy maxTools archives t
         headers,
         body: JSON.stringify({
           repoId: "dm:rot",
+          branch: "stream/nightly-backup",
           text: "Build nightly backup verification script",
         }),
       })
@@ -2597,6 +2620,203 @@ test("default trunk limits keep 12+ consecutive tool-heavy main turns (>36 tools
       0,
     );
     assert.equal(gw.repos.shouldRotateTrunk(repoAfter).rotate, false);
+  } finally {
+    await srv.close();
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("idle sequential 1:1 private DMs stay on main without auto-forking or calling winnow, while busy main, explicit parallel requests, and group chats branch cleanly", async () => {
+  const repoDir = makeTempDir("gw-repo-private-dm-main-");
+  const winnowCalls = [];
+  const mockFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body?.questions?.interactive_card && !body?.questions?.branch_route) {
+      return new Response(
+        JSON.stringify({
+          model: "winnow:e4b",
+          answers: {
+            interactive_card: { type: "choice", choice: "none", confidence: 0.95 },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    winnowCalls.push(body);
+    return new Response(
+      JSON.stringify({
+        model: "winnow:e4b",
+        answers: {
+          branch_route: {
+            type: "choice",
+            choice: "new_branch",
+            confidence: 0.92,
+          },
+        },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  const clients = [];
+  const gw = await createGateway({
+    repoDir,
+    token: "dm-main-tok",
+    env: {
+      OMOS_CLASSIFIER_URL: "http://127.0.0.1:11435",
+      OMOS_CLASSIFIER_MODEL: "winnow:e4b",
+    },
+    fetchImpl: mockFetch,
+    createClient: ({ lane, trustTier } = {}) => {
+      const c = new StrictSingleJobNative(clients.length, { lane, trustTier });
+      clients.push(c);
+      return c;
+    },
+  });
+  const srv = await startTestServer(gw);
+  const headers = {
+    authorization: "Bearer dm-main-tok",
+    "content-type": "application/json",
+  };
+
+  try {
+    // 1. Sequential idle 1:1 private DM turns stay in ONE continuous `main` thread with 0 winnow calls!
+    const sequentialPrompts = [
+      "Remember my project codename is Falcon",
+      "Open gov.uk and check visa guidance",
+      "Open jobserve.com and list three roles",
+    ];
+    for (let i = 0; i < sequentialPrompts.length; i++) {
+      const res = await (
+        await fetch(`${srv.baseUrl}/api/host/agent`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            repoId: "dm:seq-1",
+            chatType: "private",
+            trustTier: "private",
+            text: sequentialPrompts[i],
+          }),
+        })
+      ).json();
+      assert.equal(res.branch, "main", `Turn ${i + 1} must stay on main`);
+      assert.equal(res.routeReason, "private_dm_main");
+      if (i > 0) {
+        assert.equal(res.session, "sess-seq-main-1");
+      }
+      clients[0].finishTurn(res.turn, {
+        sessionId: "sess-seq-main-1",
+        text: `Done step ${i + 1}.`,
+      });
+    }
+    assert.equal(winnowCalls.length, 0, "Idle sequential 1:1 DMs must not call winnow");
+    assert.equal(gw.repos.snapshot("dm:seq-1").branches.length, 0);
+
+    // 2. Concurrent turn while `main` IS actively busy still branches cleanly to `stream/*`!
+    const busyMain = await (
+      await fetch(`${srv.baseUrl}/api/host/agent`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          repoId: "dm:seq-1",
+          chatType: "private",
+          trustTier: "private",
+          text: "Audit the full Q4 compliance pack",
+        }),
+      })
+    ).json();
+    assert.equal(busyMain.branch, "main");
+    assert.equal(clients[0].activeJob, busyMain.turn);
+
+    const concurrentBranch = await (
+      await fetch(`${srv.baseUrl}/api/host/agent`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          repoId: "dm:seq-1",
+          chatType: "private",
+          trustTier: "private",
+          text: "Draft competitor pricing report",
+        }),
+      })
+    ).json();
+    assert.match(concurrentBranch.branch, /^stream\//);
+    assert.equal(concurrentBranch.routeReason, "winnow");
+    assert.equal(winnowCalls.length, 1);
+
+    const branchRunner = clients.find((c) => c.activeJob === concurrentBranch.turn);
+    assert.ok(branchRunner && branchRunner !== clients[0]);
+    clients[0].finishTurn(busyMain.turn, {
+      sessionId: "sess-seq-main-1",
+      text: "Compliance audit complete.",
+    });
+    branchRunner.finishTurn(concurrentBranch.turn, {
+      sessionId: "sess-pricing-branch",
+      text: "Competitor pricing report ready.",
+    });
+
+    // 3. Explicit parallel/branch requests on an idle DM still branch cleanly!
+    const explicitNatural = await (
+      await fetch(`${srv.baseUrl}/api/host/agent`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          repoId: "dm:seq-1",
+          chatType: "private",
+          trustTier: "private",
+          text: "In a separate branch, research UK Innovator grants",
+        }),
+      })
+    ).json();
+    assert.match(explicitNatural.branch, /^stream\//);
+    assert.equal(explicitNatural.routeReason, "explicit_branch_request");
+    const explicitRunner1 = clients.find((c) => c.activeJob === explicitNatural.turn);
+    explicitRunner1.finishTurn(explicitNatural.turn, {
+      sessionId: "sess-grants-exp",
+      text: "Grant notes drafted.",
+    });
+
+    const explicitSlash = await (
+      await fetch(`${srv.baseUrl}/api/host/agent`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          repoId: "dm:seq-1",
+          chatType: "private",
+          trustTier: "private",
+          text: "/branch audit quarterly invoices",
+        }),
+      })
+    ).json();
+    assert.equal(explicitSlash.branch, "stream/audit-quarterly-invoices");
+    assert.equal(explicitSlash.routeReason, "explicit_branch_request");
+    const explicitRunner2 = clients.find((c) => c.activeJob === explicitSlash.turn);
+    explicitRunner2.finishTurn(explicitSlash.turn, {
+      sessionId: "sess-inv-exp",
+      text: "Invoices audited.",
+    });
+
+    // 4. Multi-person group chat still branches cleanly through winnow even when idle!
+    const groupBranch = await (
+      await fetch(`${srv.baseUrl}/api/host/agent`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          repoId: "group:-100321",
+          chatType: "supergroup",
+          trustTier: "shared",
+          sender: { id: "101", name: "Alice" },
+          text: "Build Q4 launch checklist",
+        }),
+      })
+    ).json();
+    assert.match(groupBranch.branch, /^stream\//);
+    assert.equal(groupBranch.routeReason, "winnow");
+    const groupRunner = clients.find((c) => c.activeJob === groupBranch.turn);
+    groupRunner.finishTurn(groupBranch.turn, {
+      sessionId: "sess-group-launch",
+      text: "Launch checklist ready.",
+    });
   } finally {
     await srv.close();
     fs.rmSync(repoDir, { recursive: true, force: true });

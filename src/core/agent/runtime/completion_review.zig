@@ -1088,6 +1088,7 @@ fn isDeliverableOrMutationWord(word: []const u8) bool {
 /// Returns true when the user prompt asks only for a read-only browser lookup
 /// or question (no workspace deliverable file or external mutation requested).
 pub fn isReadOnlyBrowserLookupRequest(prompt: []const u8) bool {
+    if (@import("../../workspace/tool_select.zig").hasVaultLoginHint(prompt)) return false;
     const routing = @import("../../workspace/request_routing.zig");
     const selection = @import("../../workspace/realisation_selection.zig");
     const clean = routing.userRequestText(prompt);

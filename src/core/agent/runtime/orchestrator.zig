@@ -7450,6 +7450,7 @@ fn processQueuedPromptLoop(
     var retrieval_turn = false;
     var conversation_tool_pruned = false;
     var resolved_route: @import("../../workspace/request_routing.zig").Route = .work;
+    const has_vault_login_hint = @import("../../workspace/tool_select.zig").hasVaultLoginHint(job.prompt);
     var classified_work = false;
     var request_capability: ?@import("../../workspace/request_plan.zig").Capability = null;
     var request_capability_id: ?[]const u8 = null;
@@ -7548,10 +7549,16 @@ fn processQueuedPromptLoop(
                 // advisory classifier must not turn it into a read-only chat and
                 // strand the pending review or publication behind another model call.
                 const is_bare_continue = admission.isBareContinue(job.prompt);
-                decision = if (admission.isConversationalGreeting(job.prompt))
-                    .{ .route = .conversation, .reason = "conversational_greeting" }
-                else if (is_bare_continue)
+                decision = if (is_bare_continue)
                     .{ .route = .work, .reason = "explicit_contract_continuation" }
+                else if (has_vault_login_hint)
+                    .{
+                        .route = .work,
+                        .reason = "vault_login_hint_work",
+                        .capability = @import("../../workspace/realisation_selection.zig").classifyDeliverable(job.prompt) orelse .general_task,
+                    }
+                else if (admission.isConversationalGreeting(job.prompt))
+                    .{ .route = .conversation, .reason = "conversational_greeting" }
                 else if (routing.isDecisiveBrowserWorkRequest(job.prompt))
                     .{
                         .route = .work,
@@ -7633,7 +7640,7 @@ fn processQueuedPromptLoop(
                         try finishCommonAssistantTerminal(deps, finalization, arena, job, within_turn_suffix.items, summary_accumulator_ptr, .{ .history = response }, .completed, null, finish_trace_ptr, "assistant", .{ .role = .assistant, .content = response });
                         return;
                     }
-                    if (contract_selection.lookup_task != null) {
+                    if (contract_selection.lookup_task != null and !has_vault_login_hint) {
                         retrieval_turn = true;
                         resolved_route = .retrieval;
                         decision.route = .retrieval;
@@ -7651,7 +7658,7 @@ fn processQueuedPromptLoop(
                     const clean_prompt = routing.userRequestText(job.prompt);
                     const capability_prompt = if (clean_prompt.len > 0) clean_prompt else job.prompt;
                     if (contract_select.enabled()) {
-                        const live_declaration = if (completion_review.isReadOnlyBrowserLookupRequest(capability_prompt))
+                        const live_declaration = if (!has_vault_login_hint and completion_review.isReadOnlyBrowserLookupRequest(capability_prompt))
                             null
                         else
                             manager.loadDeclaration("trunk") catch null;
@@ -7687,17 +7694,18 @@ fn processQueuedPromptLoop(
                     config.provider_capabilities.fx_search = false;
                     config.agent_step_limit = if (config.agent_step_limit == 0) 6 else @min(config.agent_step_limit, 6);
                     config.step_limit_notice = "This lookup reached its inspection limit. The retained sources may be incomplete; narrow the question or request a deeper investigation.";
-                    if (tool_select.enabled() and decision.route == .conversation) {
+                    if (tool_select.enabled() and decision.route == .conversation and !has_vault_login_hint) {
                         conversation_tool_pruned = true;
                         config.advertised_tool_names = &.{};
                         config.advertised_functions = &.{};
                         debug_trace.eventf("tooling", "tool_select_pruned", .{ .turn_id = turn_id }, "route=conversation tools=0", .{});
                     } else {
-                        const pruned = try tool_select.pruneForRoute(
+                        const pruned = try tool_select.pruneForRouteWithVaultHint(
                             arena,
-                            .retrieval,
+                            if (decision.route == .conversation) .conversation else .retrieval,
                             null,
                             job.prompt,
+                            has_vault_login_hint,
                             &.{},
                             config.advertised_tool_names,
                             config.advertised_functions,
@@ -7705,7 +7713,7 @@ fn processQueuedPromptLoop(
                         config.advertised_tool_names = pruned.advertised_names;
                         config.advertised_functions = pruned.advertised_functions;
                         if (tool_select.enabled() and pruned.pruned) {
-                            debug_trace.eventf("tooling", "tool_select_pruned", .{ .turn_id = turn_id }, "route=retrieval tools={d}", .{config.advertised_tool_names.len});
+                            debug_trace.eventf("tooling", "tool_select_pruned", .{ .turn_id = turn_id }, "route={s} tools={d}", .{ @tagName(decision.route), config.advertised_tool_names.len });
                         }
                     }
                     try stable_prefix.append(arena, .{ .role = .system, .content = "This is a bounded read-only conversation turn. Choose the evidence needed to answer the user's question. Cite source paths and distinguish confirmed actions from drafts or claims. Do not create or change tasks. For questions about background work, use workspace_content background list/show/events. Inspect show.activity before paging historical logs; events.next_offset is a byte offset, not an event cursor. A running record means the worker is registered as running; it does not prove current liveness or outcome progress. Use recent event timestamps and recorded interruption or recovery state to describe the last observed activity. Null outcome counts mean unknown, not zero. Checkpoints and tool counts alone never establish progress or completed external actions. workspace_governance_pending means a review did not finish; it does not mean execution completed or that approval is all that remains. In-flight events are visible before publication. Report confirmed outcomes, current activity, and blockers separately. If evidence is absent or coverage incomplete, say so." });
@@ -7917,7 +7925,7 @@ fn processQueuedPromptLoop(
             effective_required_tools,
         );
     }
-    const readonly_browser_lookup = !retrieval_turn and completion_review.isReadOnlyBrowserLookupRequest(job.prompt);
+    const readonly_browser_lookup = !retrieval_turn and !has_vault_login_hint and completion_review.isReadOnlyBrowserLookupRequest(job.prompt);
     if (!retrieval_turn and !config.coordinator_mode and resolved_route == .work) {
         const tool_select = @import("../../workspace/tool_select.zig");
         if (tool_select.enabled()) {
@@ -7928,18 +7936,20 @@ fn processQueuedPromptLoop(
                 }
                 break :blk null;
             };
-            const pruned = try tool_select.pruneForRoute(
+            const pruned = try tool_select.pruneForRouteWithVaultHint(
                 arena,
                 .work,
                 matched_capability_id,
                 job.prompt,
+                has_vault_login_hint,
                 effective_required_tools,
                 config.advertised_tool_names,
                 config.advertised_functions,
             );
-            const is_readonly_browser_url_lookup = tool_select.isReadOnlyBrowserUrlLookupWork(
+            const is_readonly_browser_url_lookup = tool_select.isReadOnlyBrowserUrlLookupWorkWithVaultHint(
                 matched_capability_id,
                 job.prompt,
+                has_vault_login_hint,
                 effective_required_tools,
             );
             if (pruned.pruned or is_readonly_browser_url_lookup) {
@@ -7955,10 +7965,11 @@ fn processQueuedPromptLoop(
                     }
                     var kept_dynamic: std.ArrayList(agent_stream_provider.DynamicFunctionTool) = .empty;
                     for (config.initial_dynamic_tools) |tool| {
-                        if (tool_select.shouldKeepDynamicToolWithRunHint(
+                        if (tool_select.shouldKeepDynamicToolWithRunHintAndVaultHint(
                             .work,
                             matched_capability_id,
                             job.prompt,
+                            has_vault_login_hint,
                             effective_required_tools,
                             tool.name,
                             has_run_tool,
@@ -8727,7 +8738,10 @@ fn processQueuedPromptLoop(
                 .max_output_tokens = model_capabilities.requestOutputTokens(request_capabilities),
                 .budget = .{ .cancel_flag = config.cancel_flag },
             };
-            if (governance.finalizing or retrieval_final or conversation_tool_pruned) request_data.tools = .{};
+            if (governance.finalizing or retrieval_final or conversation_tool_pruned) {
+                request_data.tools = .{};
+                request_data.vision_mode = .unavailable;
+            }
             if (checkpoint_step) {
                 const checkpoint_functions = try overlay_arena.alloc(@import("../../tooling/model_tool_schema.zig").FunctionSchema, 1);
                 checkpoint_functions[0] = try lookup_checkpoint.functionSchema(overlay_arena, lookup_observations);
@@ -10556,7 +10570,11 @@ fn processQueuedPromptLoop(
         completion.tool_calls = filtered_provider_calls.calls;
         if (conversation_tool_pruned and completion.tool_calls.len > 0) return error.ReadOnlyRoutingViolation;
         if (retrieval_turn) for (completion.tool_calls) |call| {
-            if (!@import("../../workspace/request_routing.zig").readTool(call.name)) return error.ReadOnlyRoutingViolation;
+            if (!@import("../../workspace/request_routing.zig").readTool(call.name) and
+                !(has_vault_login_hint and std.mem.eql(u8, call.name, "shell")))
+            {
+                return error.ReadOnlyRoutingViolation;
+            }
         };
         if (filtered_provider_calls.removed > 0) {
             debug_trace.eventf(
@@ -14816,5 +14834,185 @@ test "finishContractBlockedTurn preserves clarifying question and blocker fallba
         try std.testing.expectEqual(types.TurnPresentationOutcome.completed, fake.finalized_outcome.?);
         try std.testing.expectEqualStrings(notice, fake.finish_assistant_text.?);
         try std.testing.expectEqualStrings(notice, fake.history_turns.items[0].assistant.assistant);
+    }
+}
+
+test "orchestrator retains shell under OMOS_TOOL_SELECT=1 when vault_login_hint is present on browser/job-board turn" {
+    const support = @import("tests/support.zig");
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const alloc = std.testing.allocator;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var environ = std.process.Environ.Map.init(arena);
+    try environ.put("OMOS_TOOL_SELECT", "1");
+    if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io_mod.environMap();
+    io_mod.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev) else io_mod.setLibcEnviron();
+
+    const base_names = [_][]const u8{
+        "read_file",
+        "write_file",
+        "shell",
+        "read_tool_result",
+        "capability_search",
+        "ask_user_question",
+    };
+    const base_functions = [_]@import("../../tooling/model_tool_schema.zig").FunctionSchema{
+        builtin_tools.read_file.model_schema,
+        builtin_tools.write_file.model_schema,
+        builtin_tools.shell.model_schema,
+        builtin_tools.read_tool_result.model_schema,
+        builtin_tools.capability_search.model_schema,
+        builtin_tools.ask_user_question.model_schema,
+    };
+
+    // 1. Prompt WITH <vault_login_hint> + browser/job-board URL retains shell in the final LLM request.
+    {
+        const completions = [_]support.FakeCompletion{
+            .{ .content = "Triggered secure credential card." },
+        };
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        fake.tool_registry = builtin_tools.registry;
+        defer fake.deinit();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.contract_review_enabled = false;
+        config.advertised_tool_names = &base_names;
+        config.advertised_functions = &base_functions;
+        var job = fixture.job();
+        job.prompt = @constCast(
+            "<vault_login_hint>\n" ++
+                "Immediately trigger a secure single-use Vault Credential Card via shell.\n" ++
+                "</vault_login_hint>\n\n" ++
+                "Using BrowserOS neo, open https://jobs.example.com/account and check my saved roles.",
+        );
+
+        try support.runFakePrompt(&gateway, &fake, config, job);
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try support.expectBodyContains(&gateway, 0, "\"name\":\"shell\"");
+        try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "\"tool_choice\":\"none\"") == null);
+    }
+
+    // 2. Control: identical read-only browser URL prompt WITHOUT <vault_login_hint> prunes shell under OMOS_TOOL_SELECT=1.
+    {
+        const completions = [_]support.FakeCompletion{
+            .{ .content = "Checked the page heading." },
+        };
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        fake.tool_registry = builtin_tools.registry;
+        defer fake.deinit();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.contract_review_enabled = false;
+        config.advertised_tool_names = &base_names;
+        config.advertised_functions = &base_functions;
+        var job = fixture.job();
+        job.prompt = @constCast(
+            "Using BrowserOS neo, open https://jobs.example.com/account and check my saved roles.",
+        );
+
+        try support.runFakePrompt(&gateway, &fake, config, job);
+
+        try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+        try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "\"name\":\"shell\"") == null);
+    }
+
+    // 3. With routing active (Fossil session + channel context) and OMOS_TOOL_SELECT=1,
+    //    a short/conversational message wrapped in <vault_login_hint> routes to .work
+    //    and retains shell, while the same message without <vault_login_hint> prunes to 0 tools.
+    {
+        const workspace = @import("../../workspace/fossil_workspace.zig");
+        const ui_session = @import("../../workspace/ui_session.zig");
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+        const project_dir = try std.Io.Dir.path.join(arena, &.{ root, "project" });
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, project_dir);
+        const repo_path = try std.Io.Dir.path.join(arena, &.{ root, "omos.fossil" });
+        try environ.put("HOME", root);
+
+        var writer_queue: workspace.WriterQueue = .{};
+        defer writer_queue.deinit();
+        var manager = try workspace.Manager.init(arena, repo_path);
+        manager.writer_queue = &writer_queue;
+
+        const NoopUi = struct {
+            fn emit(_: *anyopaque, _: []const u8) !void {}
+        };
+        var dummy_ctx: u8 = 0;
+        var host: ui_session.Host = .{
+            .context = &dummy_ctx,
+            .emit_fn = NoopUi.emit,
+            .channel_context = "{}",
+        };
+
+        // 3a. With <vault_login_hint> -> promotes out of .conversation and retains shell.
+        {
+            const completions = [_]support.FakeCompletion{
+                .{ .content = "Triggered secure credential card." },
+            };
+            var gateway = support.FakeGateway.init(alloc, &completions);
+            defer gateway.deinit();
+            var fake = support.FakeAgentRuntimeDeps.init(alloc);
+            fake.tool_registry = builtin_tools.registry;
+            defer fake.deinit();
+            var fixture: support.PromptFixture = .{};
+            var config = fixture.config();
+            config.workspace_root = project_dir;
+            config.contract_review_enabled = false;
+            config.fossil_session_id = "sess-vault-routing-active";
+            config.ui_host = &host;
+            config.advertised_tool_names = &base_names;
+            config.advertised_functions = &base_functions;
+            var job = fixture.job();
+            job.prompt = @constCast(
+                "<vault_login_hint>\n" ++
+                    "Immediately trigger a secure single-use Vault Credential Card via shell.\n" ++
+                    "</vault_login_hint>\n\nHello",
+            );
+
+            try support.runFakePrompt(&gateway, &fake, config, job);
+
+            try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+            try support.expectBodyContains(&gateway, 0, "\"name\":\"shell\"");
+            try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "\"tool_choice\":\"none\"") == null);
+        }
+
+        // 3b. Control: plain "Hello" without <vault_login_hint> prunes to 0 tools on .conversation.
+        {
+            const completions = [_]support.FakeCompletion{
+                .{ .content = "Hello!" },
+            };
+            var gateway = support.FakeGateway.init(alloc, &completions);
+            defer gateway.deinit();
+            var fake = support.FakeAgentRuntimeDeps.init(alloc);
+            fake.tool_registry = builtin_tools.registry;
+            defer fake.deinit();
+            var fixture: support.PromptFixture = .{};
+            var config = fixture.config();
+            config.workspace_root = project_dir;
+            config.contract_review_enabled = false;
+            config.fossil_session_id = "sess-plain-greeting-routing-active";
+            config.ui_host = &host;
+            config.advertised_tool_names = &base_names;
+            config.advertised_functions = &base_functions;
+            var job = fixture.job();
+            job.prompt = @constCast("Hello");
+
+            try support.runFakePrompt(&gateway, &fake, config, job);
+
+            try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+            try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "\"name\":\"shell\"") == null);
+        }
     }
 }

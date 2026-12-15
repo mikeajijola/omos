@@ -114,6 +114,10 @@ const GENERIC_BOILERPLATE_WORDS = new Set([
   "task",
   "stream",
   "branch",
+  "thread",
+  "separate",
+  "parallel",
+  "fork",
   "help",
   "let",
   "lets",
@@ -176,6 +180,24 @@ const CASUAL_GREETING_RE =
 const REPO_STATUS_QUERY_RE =
   /^(?:\/branches\b|(?:what|which)\s+(?:branches|streams|work\s+streams|background\s+streams|tasks|jobs)\s+(?:are|is|have|did)\b[^;\n]*\??|(?:did|have|are)\s+(?:both|all|the|my|our)\s+(?:branches|streams)\b[^;\n]*\??|(?:briefly\s+)?(?:summarize|summarise|show|list|check)\s+[^;\n]*\b(?:branches|streams)\b[^;\n]*|(?:git\s+status|branch\s+status|stream\s+status)[!.?\s]*|what(?:'s|\s+is)\s+(?:currently\s+)?(?:running|happening|going\s+on)(?:\s+right\s+now|\s+at\s+the\s+moment)?[!.?\s]*)$/i;
 
+const EXPLICIT_BRANCH_SLASH_RE = /^\/(?:branch|new|fork|parallel|stream)\b/i;
+
+const EXPLICIT_BRANCH_PHRASE_RE =
+  /\b(?:in\s+(?:a\s+)?(?:new|separate)\s+(?:thread|branch|stream|chat)|on\s+(?:a\s+)?(?:new|separate)\s+(?:thread|branch|stream)|(?:start|open|create|spin\s+up|run(?:\s+(?:this|it|that))?)\s+(?:a\s+)?(?:new|separate)\s+(?:thread|branch|stream)|in\s+parallel(?:\s+while\b|\b)|parallel\s+(?:thread|branch|stream)|fork\s+(?:this|a|into)\s+(?:a\s+)?(?:new\s+)?(?:thread|branch|stream))\b/i;
+
+export function hasExplicitBranchRequest(text) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) return false;
+  if (EXPLICIT_BRANCH_SLASH_RE.test(trimmed)) return true;
+  if (
+    QUESTION_STARTER_RE.test(trimmed) &&
+    !IMPERATIVE_MUTATION_RE.test(trimmed)
+  ) {
+    return false;
+  }
+  return EXPLICIT_BRANCH_PHRASE_RE.test(trimmed);
+}
+
 export function normalizeBranchName(raw) {
   if (!raw || typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -195,6 +217,7 @@ export function normalizeBranchName(raw) {
 
 export function deriveBranchSlugAndTitle(text, existingBranches = {}) {
   const cleaned = String(text || "")
+    .replace(EXPLICIT_BRANCH_SLASH_RE, " ")
     .replace(/https?:\/\/(?:www\.)?([a-z0-9-]+)\.[a-z.]+[^\s]*/gi, " $1 ")
     .replace(/\/data\/workspace\//gi, " ")
     .replace(/\.(?:txt|md|json|yaml|yml|csv|pdf|png|jpg|mjs|cjs|js|ts|zig|py)\b/gi, " ")
@@ -668,6 +691,7 @@ export async function routeInboundTurn({
   sender = null,
   chatType = null,
   trustTier = null,
+  mainBusy = false,
   repoStore,
   env = process.env,
   fetchImpl = globalThis.fetch,
@@ -813,6 +837,56 @@ export async function routeInboundTurn({
     .sortedBranches(repo.repoId)
     .filter((b) => isBranchVisibleToTier(b, effectiveTrustTier, initialRepoTier));
   const effectiveChatType = initialChatType;
+  const isPrivateDm =
+    effectiveChatType === "private" && effectiveTrustTier === "private";
+  const explicitBranchRequest = hasExplicitBranchRequest(text);
+
+  // Tier 2b: Explicit user request for a separate/parallel branch or thread
+  // (for example "/branch ...", "/new ...", "in a separate branch", "in a new thread", "in parallel").
+  if (explicitBranchRequest) {
+    const lowerText = String(text || "").toLowerCase();
+    for (const b of sortedBranches) {
+      if (b?.name && lowerText.includes(b.name.toLowerCase())) {
+        return {
+          repoId: repo.repoId,
+          branch: b.name,
+          slug: b.slug,
+          branchTitle: b.title,
+          reason: "explicit_branch_request",
+          forceStatusPreamble: false,
+        };
+      }
+    }
+    const derived = deriveBranchSlugAndTitle(text, repo.branches);
+    return {
+      repoId: repo.repoId,
+      branch: derived.name,
+      slug: derived.slug,
+      branchTitle: derived.title,
+      reason: "explicit_branch_request",
+      forceStatusPreamble: false,
+    };
+  }
+
+  // Tier 2c: Idle 1:1 private DM fast path.
+  // Keep sequential private 1:1 conversations in one cohesive `main` thread without
+  // auto-forking `stream/*` branches or paying a classifier round-trip when `main` is idle.
+  // If an unresolved branch (running/waiting/failed) exists, still allow continuation/unblock
+  // routing via Tier 3, while clamping any spurious `new_branch` back to `main`.
+  const hasUnresolvedBranch = sortedBranches.some(
+    (b) => b && ["running", "waiting", "failed"].includes(b.status),
+  );
+  if (isPrivateDm && !mainBusy && !hasUnresolvedBranch) {
+    return {
+      repoId: repo.repoId,
+      branch: "main",
+      slug: null,
+      branchTitle: "Main",
+      reason: "private_dm_main",
+      forceStatusPreamble: false,
+    };
+  }
+
   const visibleMainExchanges =
     effectiveTrustTier === "untrusted"
       ? []
@@ -837,6 +911,10 @@ export async function routeInboundTurn({
       sender,
       chatType: effectiveChatType,
     });
+  }
+
+  if (decision.target === "new_branch" && isPrivateDm && !mainBusy) {
+    decision = { target: "main", reason: "private_dm_main" };
   }
 
   if (decision.target === "main") {

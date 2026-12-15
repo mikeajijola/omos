@@ -19,7 +19,10 @@ import {
   normalizeSender,
   normalizeTrustTier,
 } from "./thread-repo.mjs";
-import { routeInboundTurn } from "./branch-router.mjs";
+import {
+  hasExplicitBranchRequest,
+  routeInboundTurn,
+} from "./branch-router.mjs";
 import {
   classifyInteractiveCardIntent,
   deterministicCardFallback,
@@ -50,7 +53,10 @@ export function isWorkspaceBusyError(errOrText) {
 }
 
 const MICRO_ACK_RE =
-  /^(?:ok|okay|k|kk|yes|yep|yeah|yup|no|nope|nah|sure|thanks|thank\s+you|thx|ty|go|go\s+ahead|continue|proceed|do\s+it|done|great|nice|cool|awesome|sounds\s+good|got\s+it|alright|right|fine|👍|👌|✅|\.+|!+|\?+)$/i;
+  /^(?:hi|hello|hey|hiya|yo|howdy|ok|okay|k|kk|yes|yep|yeah|yup|no|nope|nah|sure|thanks|thank\s+you|thx|ty|cheers|go|go\s+ahead|continue|proceed|do\s+it|done|done\s+it|all\s+done|great|nice|cool|awesome|perfect|sounds\s+good|looks\s+good|got\s+it|alright|right|fine|👍|👌|✅|\.+|!+|\?+)[!.?\s]*$/i;
+
+const CLOSING_ACK_RE =
+  /^(?:(?:ok(?:ay)?|great|thanks|thank\s+you|thx|ty|cheers|cool|nice|awesome|perfect|alright|fine|got\s+it|sounds\s+good|looks\s+good|all\s+good|all\s+set|all\s+done|done(?:\s+it)?)[,\s.!-]+)*(?:(?:save|do|change|add)\s+nothing\s+else|nothing\s+else(?:\s+(?:needed|required|for\s+now))?|that(?:'s|\s+is)\s+all(?:\s+for\s+now)?|no\s+(?:more|further)\s+(?:changes|questions|edits)|done\s+it|just\s+(?:reply|say|respond(?:\s+with)?)\s+(?:ok|okay|yes|done|acknowledged))(?:[,\s]+(?:and\s+)?(?:(?:just\s+)?(?:reply|say|respond(?:\s+with)?)\s+(?:ok|okay|yes|done|acknowledged)|thanks|thank\s+you|thx|ty|cheers|for\s+now|please))*[!.?\s]*$/i;
 
 export function isSubstantiveTopic(text) {
   const cleaned = stripInternalPromptWrappers(text)
@@ -59,7 +65,7 @@ export function isSubstantiveTopic(text) {
     .replace(/\s+/g, " ")
     .trim();
   if (!cleaned) return false;
-  if (MICRO_ACK_RE.test(cleaned)) return false;
+  if (MICRO_ACK_RE.test(cleaned) || CLOSING_ACK_RE.test(cleaned)) return false;
   return cleaned.length >= 2;
 }
 
@@ -474,6 +480,7 @@ export class SessionService extends EventEmitter {
     this._loadPersistedTitles();
     this.restorations = new Map();
     this.branchChains = new Map(); // `${actorPrefix}${repoId}::${branch}` -> active turn Promise
+    this._routingMainKeys = new Set(); // `${actorPrefix}${repoId}::main` currently in async routeInboundTurn
     this.conversationChains = new Map(); // `${actorId || "local-owner"}::${conversationId}` -> active turn Promise
     this._turnDoneResolvers = new Map(); // turnId -> resolve()
     this.turnAliases = new Map(); // retryNativeTurnId -> canonicalTurnId
@@ -1060,13 +1067,19 @@ export class SessionService extends EventEmitter {
         ? Date.parse(turn.userMessage.createdAt) || nowMs
         : nowMs);
     const isManual = existing?.titleMode === "manual" && Boolean(existing?.title);
-    // Always rename auto-titled chats to the latest substantive topic in that chat
-    // (preserving an existing substantive topic if the user only sent "ok"/"thanks").
+    const existingHasSubstantiveTitle = Boolean(
+      existing?.title && isSubstantiveTopic(existing.title),
+    );
+    // Preserve an established substantive auto-title (the opening meaningful user topic)
+    // so later follow-ups or closing acknowledgements ("OK", "Done it", "Great, save nothing else...")
+    // never overwrite the conversation title. Upgrade only if no substantive title exists yet.
     const nextTitle = isManual
       ? existing.title
-      : substantive && derivedTitle
-        ? derivedTitle
-        : existing?.title || derivedTitle || "";
+      : existingHasSubstantiveTitle
+        ? existing.title
+        : substantive && derivedTitle
+          ? derivedTitle
+          : existing?.title || derivedTitle || "";
     const prevTitle = existing?.title || "";
     const prevOwnerActorId = existing?.ownerActorId || null;
     const nextOwnerActorId =
@@ -1114,9 +1127,10 @@ export class SessionService extends EventEmitter {
       if (!clean) throw new Error("Enter a conversation title");
       nextTitle = clean;
     } else {
-      // Switching back to automatic latest-topic mode: re-derive from last user turn if available.
+      // Switching back to automatic title mode: re-derive from the first substantive user turn.
       const hydrated = await this._hydrateLatestTopic(sessionId, undefined, {
         actorId,
+        force: true,
       });
       nextTitle =
         hydrated ||
@@ -1155,7 +1169,7 @@ export class SessionService extends EventEmitter {
   async _hydrateLatestTopic(
     sessionId,
     knownHistoryLen = undefined,
-    { actorId = null } = {},
+    { actorId = null, force = false } = {},
   ) {
     if (this._hydratingSessions.has(sessionId)) {
       return this._hydratingSessions.get(sessionId);
@@ -1177,27 +1191,33 @@ export class SessionService extends EventEmitter {
         );
         const history = Array.isArray(snap?.history) ? snap.history : [];
         let fallbackClean = "";
-        let latestSubstantive = "";
-        for (let i = history.length - 1; i >= 0; i--) {
+        let firstSubstantive = "";
+        for (let i = 0; i < history.length; i++) {
           const text = history[i]?.user?.text;
           if (typeof text !== "string" || !text.trim()) continue;
           const clean = deriveConversationTopicTitle(text);
           if (!clean) continue;
           if (!fallbackClean) fallbackClean = clean;
           if (isSubstantiveTopic(text)) {
-            latestSubstantive = clean;
+            firstSubstantive = clean;
             break;
           }
         }
-        const chosen = latestSubstantive || fallbackClean;
+        const chosen = firstSubstantive || fallbackClean;
         const existing = this.sessionMeta.get(sessionId);
         const historyLen =
           Number.isFinite(knownHistoryLen) ? knownHistoryLen : history.length;
         if (chosen || existing) {
           const isManual =
             existing?.titleMode === "manual" && Boolean(existing?.title);
+          const existingSubstantive =
+            !force && existing?.title && isSubstantiveTopic(existing.title)
+              ? existing.title
+              : "";
           this.sessionMeta.set(sessionId, {
-            title: isManual ? existing.title : chosen || existing?.title || "",
+            title: isManual
+              ? existing.title
+              : existingSubstantive || chosen || existing?.title || "",
             titleMode: isManual ? "manual" : "auto",
             createdAtMs: existing?.createdAtMs || Date.now(),
             updatedAtMs: existing?.updatedAtMs || Date.now(),
@@ -2199,6 +2219,10 @@ export class SessionService extends EventEmitter {
         }
       }
       if (meta?.titleMode === "manual" && meta.title) continue;
+      const hasEstablishedSubstantive = Boolean(
+        meta?.title && isSubstantiveTopic(meta.title),
+      );
+      if (hasEstablishedSubstantive) continue;
       const hLen = Number.isFinite(s.history_len) ? s.history_len : undefined;
       const needsHydrate =
         !meta?.title ||
@@ -2224,6 +2248,8 @@ export class SessionService extends EventEmitter {
         activeTurn && ["running", "waiting"].includes(activeTurn.status),
       );
       const isManual = meta?.titleMode === "manual" && Boolean(meta?.title);
+      const existingSubstantiveTitle =
+        meta?.title && isSubstantiveTopic(meta.title) ? meta.title : "";
       const liveText = activeTurn?.userMessage?.text || "";
       const liveTopic = isSubstantiveTopic(liveText)
         ? deriveConversationTopicTitle(liveText)
@@ -2235,14 +2261,15 @@ export class SessionService extends EventEmitter {
       const cleanedNativePreview = deriveConversationTopicTitle(
         typeof s.preview === "string" ? s.preview : "",
       );
-      // Priority: manual override > live latest substantive topic > cached latest topic > cleaned native fallback.
+      // Priority: manual override > established first substantive topic > live substantive topic > cached/native fallback.
       const resolvedTitle = isManual
         ? meta.title
-        : liveTopic ||
+        : existingSubstantiveTitle ||
+          liveTopic ||
           meta?.title ||
-          liveFallback ||
           cleanedNativeTitle ||
           cleanedNativePreview ||
+          liveFallback ||
           "Conversation";
       const createdAtMs = Number.isFinite(s.created_at_ms)
         ? s.created_at_ms
@@ -2293,13 +2320,16 @@ export class SessionService extends EventEmitter {
       const meta = this.sessionMeta.get(sessionId);
       const isActive = ["running", "waiting"].includes(turn?.status);
       const isManual = meta?.titleMode === "manual" && Boolean(meta?.title);
+      const existingSubstantiveTitle =
+        meta?.title && isSubstantiveTopic(meta.title) ? meta.title : "";
       const liveText = turn?.userMessage?.text || "";
       const liveTopic = isSubstantiveTopic(liveText)
         ? deriveConversationTopicTitle(liveText)
         : "";
       const title = isManual
         ? meta.title
-        : liveTopic ||
+        : existingSubstantiveTitle ||
+          liveTopic ||
           meta?.title ||
           deriveConversationTopicTitle(liveText) ||
           "Conversation";
@@ -2878,31 +2908,63 @@ export class SessionService extends EventEmitter {
         : existingRepo.trustTier ||
           defaultTrustTierForChatType(effectiveChatTypeForRoute));
 
-    const routed = await routeInboundTurn({
-      text,
-      repoId: targetRepoId,
-      replyToTurnId,
-      explicitBranch: branch || knownSessionRepo?.branch || null,
-      sender: normSender,
-      chatType: explicitChatType,
-      trustTier: requestedTrustTier,
-      repoStore,
-      env: this.env,
-      fetchImpl: this.fetchImpl,
-    });
+    const routeActorId =
+      requestedTrustTier !== "private" && Boolean(normGroupSpeaker)
+        ? null
+        : cleanActorId;
+    const routeActorPrefix = routeActorId ? `${routeActorId}::` : "";
+    const mainBranchKey =
+      requestedTrustTier === "private"
+        ? `${routeActorPrefix}${targetRepoId}::main`
+        : `${routeActorPrefix}${targetRepoId}::${requestedTrustTier}::main`;
+    const mainBusy =
+      this.branchChains.has(mainBranchKey) ||
+      this._routingMainKeys.has(mainBranchKey);
+    const explicitBranchArg = branch || knownSessionRepo?.branch || null;
+    const reserveMainSlot =
+      !mainBusy &&
+      !explicitBranchArg &&
+      !replyToTurnId &&
+      !hasExplicitBranchRequest(text);
+    if (reserveMainSlot) {
+      this._routingMainKeys.add(mainBranchKey);
+    }
 
-    const begun = repoStore.beginTurn({
-      repoId: routed.repoId,
-      turnId: id,
-      branch: routed.branch,
-      branchTitle: routed.branchTitle,
-      slug: routed.slug,
-      userText: text,
-      sender: normSender,
-      chatType: explicitChatType,
-      topicThreadId,
-      trustTier: requestedTrustTier,
-    });
+    let routed;
+    let begun;
+    try {
+      routed = await routeInboundTurn({
+        text,
+        repoId: targetRepoId,
+        replyToTurnId,
+        explicitBranch: explicitBranchArg,
+        sender: normSender,
+        chatType: explicitChatType,
+        trustTier: requestedTrustTier,
+        mainBusy,
+        repoStore,
+        env: this.env,
+        fetchImpl: this.fetchImpl,
+      });
+
+      begun = repoStore.beginTurn({
+        repoId: routed.repoId,
+        turnId: id,
+        branch: routed.branch,
+        branchTitle: routed.branchTitle,
+        slug: routed.slug,
+        userText: text,
+        sender: normSender,
+        chatType: explicitChatType,
+        topicThreadId,
+        trustTier: requestedTrustTier,
+      });
+    } catch (err) {
+      if (reserveMainSlot) {
+        this._routingMainKeys.delete(mainBranchKey);
+      }
+      throw err;
+    }
 
     const effectiveTrustTier = normalizeTrustTier(begun.trustTier, "private");
     const effectiveUntrustedMode =
@@ -3157,6 +3219,9 @@ export class SessionService extends EventEmitter {
     const priorBranchPromise = this.branchChains.get(branchKey) || null;
     if (!priorBranchPromise) {
       this.branchChains.set(branchKey, lifecycleDone);
+      if (reserveMainSlot) {
+        this._routingMainKeys.delete(mainBranchKey);
+      }
       lifecycleDone.finally(() => {
         if (this.branchChains.get(branchKey) === lifecycleDone) {
           this.branchChains.delete(branchKey);
@@ -3176,6 +3241,10 @@ export class SessionService extends EventEmitter {
           this.bySession.delete(turn.session);
         throw e;
       }
+    }
+
+    if (reserveMainSlot) {
+      this._routingMainKeys.delete(mainBranchKey);
     }
 
     // Same-branch concurrency: queue cleanly behind the active turn on this exact

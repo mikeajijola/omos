@@ -289,6 +289,13 @@ const LAYOUT_GUARD_CSS = `
 .app-main:has(> [data-onboarding-banner="true"]) > .global-chat-surface.is-full-page .conversation-pane {
   height: 100%;
 }
+.onboarding-collapsed-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
 @media (max-width: 700px) {
   [data-onboarding-banner="true"] button {
     min-height: 36px;
@@ -684,7 +691,8 @@ export function OnboardingBanner() {
 
       {!isExpanded ? (
         <div
-          className="flex items-center justify-between gap-3 border-b px-4 sm:px-6"
+          data-onboarding-collapsed-bar="true"
+          className="onboarding-collapsed-bar flex flex-wrap items-center justify-between gap-2 border-b px-3 sm:gap-3 sm:px-6"
           style={{
             minHeight: "38px",
             paddingTop: "6px",
@@ -694,13 +702,20 @@ export function OnboardingBanner() {
             color: "var(--foreground)",
           }}
         >
-          <div className="flex min-w-0 items-center gap-2.5 text-xs">
+          <div className="flex min-w-0 items-center gap-2 text-xs sm:gap-2.5">
             <span
-              className="inline-flex items-center gap-1.5 font-medium"
+              className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap"
               style={{ color: allDone ? "var(--green)" : "var(--primary)" }}
             >
-              {allDone ? <CheckCircle2 size={14} /> : <Sparkles size={13} />}
-              <span className="truncate">
+              {allDone ? (
+                <CheckCircle2 size={14} className="shrink-0" />
+              ) : (
+                <Sparkles size={13} className="shrink-0" />
+              )}
+              <span className="sm:hidden" data-onboarding-label-mobile="true">
+                Setup: {completedCount}/{totalSteps} complete
+              </span>
+              <span className="hidden sm:inline" data-onboarding-label-desktop="true">
                 Setup progress: {completedCount}/{totalSteps} complete
               </span>
             </span>
@@ -731,21 +746,23 @@ export function OnboardingBanner() {
                 setUserExpanded(true);
                 void probeSteps({ force: true });
               }}
-              className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors"
+              aria-label="Expand onboarding checklist"
+              className="inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-[11px] font-medium whitespace-nowrap transition-colors"
               style={{
                 background: "var(--soft)",
                 borderColor: "var(--border)",
                 color: "var(--foreground)",
               }}
             >
-              Expand checklist
-              <ChevronDown size={12} />
+              <span>Expand</span>
+              <span className="hidden sm:inline">checklist</span>
+              <ChevronDown size={12} className="shrink-0" />
             </button>
             <button
               type="button"
               onClick={handleDismiss}
               aria-label="Hide onboarding checklist"
-              className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium transition-colors"
+              className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-medium whitespace-nowrap transition-colors"
               style={{
                 background: "transparent",
                 borderColor: "var(--border)",
@@ -753,7 +770,7 @@ export function OnboardingBanner() {
               }}
             >
               Hide
-              <X size={12} />
+              <X size={12} className="shrink-0" />
             </button>
           </div>
         </div>

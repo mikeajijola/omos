@@ -482,6 +482,7 @@ export {
 } from "./thread-repo.mjs";
 export {
   routeInboundTurn,
+  hasExplicitBranchRequest,
   deriveBranchSlugAndTitle,
   normalizeBranchName,
   classifyWithWinnow,

@@ -5552,3 +5552,262 @@ test("ollaya (winnow:e4b) classifyInteractiveCardIntent classifies vault_login, 
   assert.equal(sharedPrompt.opts.envOverrides, undefined);
 });
 
+test("Legacy Bug #3: routeInboundTurn keeps idle sequential 1:1 private DMs on main while preserving branching on busy main, explicit parallel requests, and group chats", async () => {
+  const { routeInboundTurn, hasExplicitBranchRequest } = await import(
+    "../src/gateway/branch-router.mjs"
+  );
+  const { ThreadRepoStore } = await import("../src/gateway/thread-repo.mjs");
+  const repoDir = makeTempDir("omos-bug3-route-");
+  try {
+    const repoStore = new ThreadRepoStore({ repoDir });
+    let classifierCalls = 0;
+    const mockWinnowNewBranch = async () => {
+      classifierCalls += 1;
+      return new Response(
+        JSON.stringify({
+          model: "winnow:e4b",
+          answers: {
+            branch_route: {
+              type: "choice",
+              choice: "new_branch",
+              confidence: 0.91,
+            },
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+    const envWithWinnow = {
+      OMOS_CLASSIFIER_URL: "http://127.0.0.1:11435",
+      OMOS_CLASSIFIER_MODEL: "winnow:e4b",
+    };
+
+    // 1. Idle 1:1 private DM routes straight to main with 0 winnow calls
+    for (const msg of [
+      "Remember my project codename is Horizon",
+      "Open gov.uk and check visa fees",
+      "Open jobserve.com and check roles",
+    ]) {
+      assert.equal(hasExplicitBranchRequest(msg), false);
+      const decision = await routeInboundTurn({
+        text: msg,
+        repoId: "dm:private-1",
+        chatType: "private",
+        trustTier: "private",
+        mainBusy: false,
+        repoStore,
+        env: envWithWinnow,
+        fetchImpl: mockWinnowNewBranch,
+      });
+      assert.equal(decision.branch, "main");
+      assert.equal(decision.reason, "private_dm_main");
+    }
+    assert.equal(classifierCalls, 0);
+
+    // 2. Busy main in 1:1 private DM branches cleanly via winnow
+    const busyDecision = await routeInboundTurn({
+      text: "Open jobserve.com and check roles",
+      repoId: "dm:private-1",
+      chatType: "private",
+      trustTier: "private",
+      mainBusy: true,
+      repoStore,
+      env: envWithWinnow,
+      fetchImpl: mockWinnowNewBranch,
+    });
+    assert.match(busyDecision.branch, /^stream\//);
+    assert.equal(busyDecision.reason, "winnow");
+    assert.equal(classifierCalls, 1);
+
+    // 3. Explicit parallel/branch requests on idle DM branch cleanly
+    for (const msg of [
+      "In a new thread, draft the vendor brief",
+      "Run this in a separate branch to check billing",
+      "Open gov.uk in parallel while you summarize notes",
+      "/branch compare two proposals",
+      "/new review quarterly forecast",
+    ]) {
+      assert.equal(hasExplicitBranchRequest(msg), true, `Expected explicit branch match for: ${msg}`);
+      const expDecision = await routeInboundTurn({
+        text: msg,
+        repoId: "dm:private-1",
+        chatType: "private",
+        trustTier: "private",
+        mainBusy: false,
+        repoStore,
+        env: envWithWinnow,
+        fetchImpl: mockWinnowNewBranch,
+      });
+      assert.match(expDecision.branch, /^stream\//);
+      assert.equal(expDecision.reason, "explicit_branch_request");
+    }
+
+    // 4. Multi-person group chat still branches cleanly even when idle
+    const groupDecision = await routeInboundTurn({
+      text: "Build Q4 budget spreadsheet",
+      repoId: "group:-100888",
+      chatType: "supergroup",
+      trustTier: "shared",
+      mainBusy: false,
+      repoStore,
+      env: envWithWinnow,
+      fetchImpl: mockWinnowNewBranch,
+    });
+    assert.match(groupDecision.branch, /^stream\//);
+    assert.equal(groupDecision.reason, "winnow");
+    assert.equal(classifierCalls, 2);
+  } finally {
+    await fsp.rm(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Legacy Bug #4: Conversation auto-title preserves the first meaningful user topic against closing/acknowledgement turns and allows manual rename override", async () => {
+  const { isSubstantiveTopic } = await import("../src/gateway/session-service.mjs");
+  assert.equal(isSubstantiveTopic("Great, save nothing else and just reply OK."), false);
+  assert.equal(isSubstantiveTopic("Done it"), false);
+  assert.equal(isSubstantiveTopic("Done it, thanks!"), false);
+  assert.equal(isSubstantiveTopic("OK"), false);
+  assert.equal(isSubstantiveTopic("Thanks"), false);
+  assert.equal(isSubstantiveTopic("Remember my project codename is Horizon"), true);
+
+  const tmpDir = makeTempDir("omos-bug4-titles-");
+  const titlesPath = path.join(tmpDir, "session-titles.json");
+  try {
+    const history = [];
+    class MultiTurnNative extends EventEmitter {
+      async request(method, params, opts = {}) {
+        if (method === "snapshot" && params?.action === "sessions") {
+          return {
+            sessions: [
+              {
+                id: "sess-10-turn",
+                preview: history[0]?.user?.text || "",
+                history_len: history.length,
+                created_at_ms: 1700000000000,
+                updated_at_ms: 1700000005000,
+              },
+            ],
+          };
+        }
+        if (method === "snapshot" && params?.action === "session") {
+          return { id: params.id, history };
+        }
+        if (method === "prompt") {
+          history.push({ user: { text: params.text } });
+          queueMicrotask(() => {
+            this.emit("event", {
+              turn: opts.id,
+              cursor: 1,
+              data: { type: "session", session_id: "sess-10-turn" },
+            });
+            this.emit("event", {
+              turn: opts.id,
+              cursor: 2,
+              data: { type: "turn_end", exit_code: 0 },
+            });
+          });
+          return { accepted: true, session: "sess-10-turn" };
+        }
+        return {};
+      }
+    }
+
+    const native = new MultiTurnNative();
+    const sessions = new SessionService(native, {
+      env: { ...process.env, OMOS_SESSION_TITLES_PATH: titlesPath },
+    });
+
+    // Opening greeting upgrades cleanly to the first meaningful user topic
+    await sessions.prompt({
+      conversationId: "sess-10-turn",
+      text: "Hi",
+      requestId: "b4-turn-0",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    await sessions.prompt({
+      conversationId: "sess-10-turn",
+      text: "Prepare the Q4 compliance audit checklist",
+      requestId: "b4-turn-1",
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    let list = await sessions.list({ fresh: true });
+    assert.equal(list[0].title, "Prepare the Q4 compliance audit checklist");
+
+    // Later follow-up and closing acknowledgement turns must NOT overwrite the established topic
+    for (const [idx, closingText] of [
+      "Done it",
+      "Also note section 3 is reviewed",
+      "Great, save nothing else and just reply OK.",
+    ].entries()) {
+      await sessions.prompt({
+        conversationId: "sess-10-turn",
+        text: closingText,
+        requestId: `b4-turn-follow-${idx}`,
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      list = await sessions.list({ fresh: true });
+      assert.equal(
+        list[0].title,
+        "Prepare the Q4 compliance audit checklist",
+        `Turn "${closingText}" must not overwrite the opening conversation auto-title`,
+      );
+    }
+
+    // Explicit manual rename overrides immediately and stays pinned
+    const renamed = await sessions.rename("sess-10-turn", {
+      title: "Q4 Audit Sign-Off",
+      titleMode: "manual",
+    });
+    assert.equal(renamed.conversation.title, "Q4 Audit Sign-Off");
+    assert.equal(renamed.conversation.metadata.titleMode, "manual");
+
+    // Toggling back to auto restores the first meaningful topic (never Turn 10's closing ack)
+    const backToAuto = await sessions.rename("sess-10-turn", {
+      titleMode: "auto",
+    });
+    assert.equal(
+      backToAuto.conversation.title,
+      "Prepare the Q4 compliance audit checklist",
+    );
+    assert.equal(backToAuto.conversation.metadata.titleMode, "auto");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Legacy Bug #5: Collapsed OnboardingBanner mobile 390px layout prevents mid-word text clipping with flex-wrap, concise mobile label, and >=36px buttons", async () => {
+  const bannerSrc = fs.readFileSync(
+    path.join(
+      GATEWAY_ROOT,
+      "template/src/components/native/onboarding-banner.tsx",
+    ),
+    "utf8",
+  );
+
+  // Collapsed bar uses flex-wrap + gap and concise responsive mobile copy with zero .truncate clipping
+  assert.match(bannerSrc, /\.onboarding-collapsed-bar\s*\{[^}]*flex-wrap:\s*wrap[^}]*gap:\s*8px/s);
+  assert.match(bannerSrc, /data-onboarding-collapsed-bar="true"/);
+  assert.match(bannerSrc, /className="onboarding-collapsed-bar flex flex-wrap items-center justify-between/);
+  assert.match(bannerSrc, /data-onboarding-label-mobile="true"/);
+  assert.match(bannerSrc, /Setup:\s*\{completedCount\}\/\{totalSteps\}\s*complete/);
+  assert.match(bannerSrc, /Setup progress:\s*\{completedCount\}\/\{totalSteps\}\s*complete/);
+  assert.match(bannerSrc, /<span>Expand<\/span>\s*<span className="hidden sm:inline">checklist<\/span>/s);
+
+  // Ensure the collapsed header block has zero `.truncate` clipping and keeps >=36px mobile button targets
+  const collapsedStart = bannerSrc.indexOf("data-onboarding-collapsed-bar=");
+  const expandedStart = bannerSrc.indexOf("First-Run Setup");
+  assert.ok(collapsedStart > 0 && expandedStart > collapsedStart);
+  const collapsedBlock = bannerSrc.slice(collapsedStart, expandedStart);
+  assert.equal(
+    collapsedBlock.includes("truncate"),
+    false,
+    "Collapsed OnboardingBanner header must not use .truncate that clips mid-word at 390px",
+  );
+  assert.match(
+    bannerSrc,
+    /@media\s*\(max-width:\s*700px\)\s*\{[^}]*\[data-onboarding-banner="true"\]\s+button\s*\{[^}]*min-height:\s*36px/s,
+  );
+  assert.equal(bannerSrc.includes("\u2014"), false, "OnboardingBanner must contain zero em dashes");
+});
+
+
