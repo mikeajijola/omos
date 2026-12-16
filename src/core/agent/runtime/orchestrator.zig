@@ -7449,6 +7449,8 @@ fn processQueuedPromptLoop(
     var contract_selection: @import("../../workspace/contract_admission.zig").Admission = .{};
     var retrieval_turn = false;
     var conversation_tool_pruned = false;
+    var conversation_pruned_fallback_names: []const []const u8 = &.{};
+    var conversation_pruned_fallback_functions: []const @import("../../tooling/model_tool_schema.zig").FunctionSchema = &.{};
     var resolved_route: @import("../../workspace/request_routing.zig").Route = .work;
     const has_vault_login_hint = @import("../../workspace/tool_select.zig").hasVaultLoginHint(job.prompt);
     var classified_work = false;
@@ -7619,7 +7621,7 @@ fn processQueuedPromptLoop(
                         _ = summary_accumulator_ptr.reconcileTokenRequest(resolved.usage, false);
                     }
                 }
-                retrieval_turn = routing.finalizeDecision(&decision, job.prompt);
+                retrieval_turn = routing.finalizeDecisionWithHistory(&decision, job.prompt, route_history.len > 0);
                 resolved_route = decision.route;
             }
 
@@ -7694,6 +7696,20 @@ fn processQueuedPromptLoop(
                     config.provider_capabilities.fx_search = false;
                     config.agent_step_limit = if (config.agent_step_limit == 0) 6 else @min(config.agent_step_limit, 6);
                     config.step_limit_notice = "This lookup reached its inspection limit. The retained sources may be incomplete; narrow the question or request a deeper investigation.";
+                    if (decision.route == .conversation and !has_vault_login_hint) {
+                        const fallback = try tool_select.pruneForRouteWithVaultHint(
+                            arena,
+                            .retrieval,
+                            null,
+                            "",
+                            false,
+                            &.{},
+                            config.advertised_tool_names,
+                            config.advertised_functions,
+                        );
+                        conversation_pruned_fallback_names = fallback.advertised_names;
+                        conversation_pruned_fallback_functions = fallback.advertised_functions;
+                    }
                     if (tool_select.enabled() and decision.route == .conversation and !has_vault_login_hint) {
                         conversation_tool_pruned = true;
                         config.advertised_tool_names = &.{};
@@ -9155,6 +9171,43 @@ fn processQueuedPromptLoop(
                             try deps.push_system_notice(deps.ctx, "Loaded the rejected tool schema; retrying with it advertised...");
                             continue :agent_steps_loop;
                         }
+                        if (retrieval_turn and
+                            config.advertised_tool_names.len == 0 and
+                            conversation_pruned_fallback_names.len > 0 and
+                            !governance.finalizing and
+                            !retrieval_final)
+                        {
+                            conversation_tool_pruned = false;
+                            resolved_route = .retrieval;
+                            if (pending_routing_decision) |*pending| {
+                                pending.route = .retrieval;
+                                pending.reason = "conversation_unexpected_tool_fallback_retrieval";
+                            }
+                            config.advertised_tool_names = conversation_pruned_fallback_names;
+                            config.advertised_functions = conversation_pruned_fallback_functions;
+                            conversation_pruned_fallback_names = &.{};
+                            conversation_pruned_fallback_functions = &.{};
+                            debug_trace.eventf(
+                                "tooling",
+                                "tool_select_restored",
+                                step_ctx,
+                                "route=retrieval tools={d} rejected={s}",
+                                .{ config.advertised_tool_names.len, if (rejected_name.len > 0) rejected_name else "unknown" },
+                            );
+                            const restore_message = if (rejected_name.len > 0)
+                                try arena.print(
+                                    "Your previous tool call ('{s}') was not executed because read-only workspace tools were not attached yet. Safe read-only tools are now available; use only the advertised read-only tools to verify, or answer directly.",
+                                    .{rejected_name},
+                                )
+                            else
+                                try arena.dupe(
+                                    u8,
+                                    "Your previous tool call was not executed because read-only workspace tools were not attached yet. Safe read-only tools are now available; use only the advertised read-only tools to verify, or answer directly.",
+                                );
+                            try within_turn_suffix.append(arena, .{ .role = .user, .content = restore_message });
+                            try deps.push_system_notice(deps.ctx, "Restored read-only workspace tools; retrying...");
+                            continue :agent_steps_loop;
+                        }
                         try within_turn_suffix.append(arena, .{ .role = .user, .content = try arena.print("Your last tool proposal was rejected before execution because its name was missing, malformed, or absent from this request's tool definitions. No calls in that rejected response were executed. Use only the exact currently advertised names: {s}.{s} Do not repeat earlier successful actions. Return a fresh corrected proposal.", .{
                             try std.json.Stringify.valueAlloc(arena, advertised.items, .{}),
                             if (retrieval_turn) "" else " Use capability_search to discover and load any other configured tool before calling it.",
@@ -9199,6 +9252,43 @@ fn processQueuedPromptLoop(
                             return;
                         }
                         unexpected_tool_call_retries += 1;
+                        const can_restore_pruned_readonly = (conversation_tool_pruned or
+                            (retrieval_turn and config.advertised_tool_names.len == 0)) and
+                            conversation_pruned_fallback_names.len > 0 and
+                            !governance.finalizing and
+                            !retrieval_final;
+                        if (can_restore_pruned_readonly) {
+                            conversation_tool_pruned = false;
+                            resolved_route = .retrieval;
+                            if (pending_routing_decision) |*pending| {
+                                pending.route = .retrieval;
+                                pending.reason = "conversation_unexpected_tool_fallback_retrieval";
+                            }
+                            config.advertised_tool_names = conversation_pruned_fallback_names;
+                            config.advertised_functions = conversation_pruned_fallback_functions;
+                            conversation_pruned_fallback_names = &.{};
+                            conversation_pruned_fallback_functions = &.{};
+                            debug_trace.eventf(
+                                "tooling",
+                                "tool_select_restored",
+                                step_ctx,
+                                "route=retrieval tools={d} rejected={s}",
+                                .{ config.advertised_tool_names.len, if (rejected_name.len > 0) rejected_name else "unknown" },
+                            );
+                            const restore_message = if (rejected_name.len > 0)
+                                try arena.print(
+                                    "Your previous tool call ('{s}') was not executed because read-only workspace tools were not attached yet. Safe read-only tools are now available; use only the advertised read-only tools to verify, or answer directly.",
+                                    .{rejected_name},
+                                )
+                            else
+                                try arena.dupe(
+                                    u8,
+                                    "Your previous tool call was not executed because read-only workspace tools were not attached yet. Safe read-only tools are now available; use only the advertised read-only tools to verify, or answer directly.",
+                                );
+                            try within_turn_suffix.append(arena, .{ .role = .user, .content = restore_message });
+                            try deps.push_system_notice(deps.ctx, "Restored read-only workspace tools; retrying...");
+                            continue :agent_steps_loop;
+                        }
                         const correction_message = if (rejected_name.len > 0)
                             try arena.print(
                                 "Tool '{s}' is not available in this turn. Use only the advertised tools or answer directly.",
@@ -15033,5 +15123,171 @@ test "orchestrator retains shell under OMOS_TOOL_SELECT=1 when vault_login_hint 
             try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
             try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "\"name\":\"shell\"") == null);
         }
+    }
+}
+
+test "UnexpectedToolCall under OMOS_TOOL_SELECT=1 restores pruned read-only tools and completes safely" {
+    const support = @import("tests/support.zig");
+    const builtin_tools = @import("../../../builtins/tools.zig");
+    const workspace = @import("../../workspace/fossil_workspace.zig");
+    const ui_session = @import("../../workspace/ui_session.zig");
+    const alloc = std.testing.allocator;
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const project_dir = try std.Io.Dir.path.join(arena, &.{ root, "project" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, project_dir);
+    const repo_path = try std.Io.Dir.path.join(arena, &.{ root, "omos.fossil" });
+
+    var environ = std.process.Environ.Map.init(arena);
+    try environ.put("OMOS_TOOL_SELECT", "1");
+    try environ.put("HOME", root);
+    if (io_mod.getenv("PATH")) |p| try environ.put("PATH", p);
+    const prev_environ = io_mod.environMap();
+    io_mod.setEnvironMap(&environ);
+    defer if (prev_environ) |prev| io_mod.setEnvironMap(prev) else io_mod.setLibcEnviron();
+
+    var writer_queue: workspace.WriterQueue = .{};
+    defer writer_queue.deinit();
+    var manager = try workspace.Manager.init(arena, repo_path);
+    manager.writer_queue = &writer_queue;
+
+    const NoopUi = struct {
+        fn emit(_: *anyopaque, _: []const u8) !void {}
+    };
+    var dummy_ctx: u8 = 0;
+    var host: ui_session.Host = .{
+        .context = &dummy_ctx,
+        .emit_fn = NoopUi.emit,
+        .channel_context = "{}",
+    };
+
+    const base_names = [_][]const u8{
+        "workspace_content",
+        "read_file",
+        "grep_files",
+        "glob_files",
+        "shell",
+        "write_file",
+    };
+    const base_functions = [_]@import("../../tooling/model_tool_schema.zig").FunctionSchema{
+        builtin_tools.workspace_content.model_schema,
+        builtin_tools.read_file.model_schema,
+        builtin_tools.grep_files.model_schema,
+        builtin_tools.glob_files.model_schema,
+        builtin_tools.shell.model_schema,
+        builtin_tools.write_file.model_schema,
+    };
+
+    // 1. Conversation-pruned turn hits UnexpectedToolCall -> auto-restores read-only tools -> executes workspace_content -> completes cleanly.
+    {
+        var failure: agent_stream_provider.ToolIdentityFailure = .{ .kind = .unadvertised };
+        const wanted = "workspace_content";
+        @memcpy(failure.name_bytes[0..wanted.len], wanted);
+        failure.name_len = wanted.len;
+
+        const retry_calls = [_]types.ToolCall{.{
+            .id = "call_ro_1",
+            .name = "workspace_content",
+            .arguments_json = "{\"action\":\"list\"}",
+        }};
+        const completions = [_]support.FakeCompletion{
+            .{ .stream_error = error.UnexpectedToolCall, .tool_identity_failure = failure },
+            .{ .tool_calls = &retry_calls, .finish_reason = .tool_calls },
+            .{ .content = "Verified after restoring read-only workspace tools." },
+        };
+        const Observe = struct {
+            var choices: [4]types.ToolChoice = undefined;
+            var count: usize = 0;
+
+            fn onRequest(req: agent_stream_provider.ModelRequest) anyerror!void {
+                if (count < choices.len) choices[count] = req.tool_choice;
+                count += 1;
+            }
+        };
+        Observe.count = 0;
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        gateway.observe_request = Observe.onRequest;
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        fake.tool_registry = builtin_tools.registry;
+        defer fake.deinit();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.workspace_root = project_dir;
+        config.contract_review_enabled = false;
+        config.fossil_session_id = "sess-restore-readonly-on-unexpected-tool";
+        config.ui_host = &host;
+        config.advertised_tool_names = &base_names;
+        config.advertised_functions = &base_functions;
+        var job = fixture.job();
+        job.prompt = @constCast("Hello");
+
+        try support.runFakePrompt(&gateway, &fake, config, job);
+
+        try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, 3), Observe.count);
+        // Attempt 1 had tools pruned to 0 (tool_choice=none).
+        try std.testing.expectEqual(types.ToolChoice.none, Observe.choices[0]);
+        try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[0], "\"name\":\"workspace_content\"") == null);
+        // Attempt 2 restored safe read-only tools only (never mutating tools like shell/write_file).
+        try std.testing.expectEqual(types.ToolChoice.auto, Observe.choices[1]);
+        try support.expectBodyContains(&gateway, 1, "\"name\":\"workspace_content\"");
+        try support.expectBodyContains(&gateway, 1, "\"name\":\"grep_files\"");
+        try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "\"name\":\"shell\"") == null);
+        try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "\"name\":\"write_file\"") == null);
+        try std.testing.expectEqual(@as(usize, 1), fake.executed_names.items.len);
+        try std.testing.expectEqualStrings("workspace_content", fake.executed_names.items[0]);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, fake.finalized_outcome.?);
+        try std.testing.expectEqualStrings(
+            "Verified after restoring read-only workspace tools.",
+            fake.history_turns.items[0].assistant.assistant,
+        );
+    }
+
+    // 2. Disallowed/mutating tool (shell) is NEVER restored or executed even after conversation-pruned fallback.
+    {
+        var failure: agent_stream_provider.ToolIdentityFailure = .{ .kind = .unadvertised };
+        const bad_tool = "shell";
+        @memcpy(failure.name_bytes[0..bad_tool.len], bad_tool);
+        failure.name_len = bad_tool.len;
+
+        const completions = [_]support.FakeCompletion{
+            .{ .stream_error = error.UnexpectedToolCall, .tool_identity_failure = failure },
+            .{ .stream_error = error.UnexpectedToolCall, .tool_identity_failure = failure },
+            .{ .content = "Answered directly without shell." },
+        };
+        var gateway = support.FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var fake = support.FakeAgentRuntimeDeps.init(alloc);
+        fake.tool_registry = builtin_tools.registry;
+        defer fake.deinit();
+        var fixture: support.PromptFixture = .{};
+        var config = fixture.config();
+        config.workspace_root = project_dir;
+        config.contract_review_enabled = false;
+        config.fossil_session_id = "sess-never-restore-mutating-tool";
+        config.ui_host = &host;
+        config.advertised_tool_names = &base_names;
+        config.advertised_functions = &base_functions;
+        var job = fixture.job();
+        job.prompt = @constCast("Hello");
+
+        try support.runFakePrompt(&gateway, &fake, config, job);
+
+        try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+        try std.testing.expect(std.mem.find(u8, gateway.request_bodies.items[1], "\"name\":\"shell\"") == null);
+        try support.expectBodyContains(
+            &gateway,
+            2,
+            "Tool 'shell' is not available in this turn. Use only the advertised tools or answer directly.",
+        );
+        try std.testing.expectEqual(@as(usize, 0), fake.executed_names.items.len);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.completed, fake.finalized_outcome.?);
     }
 }

@@ -124,6 +124,77 @@ pub fn userRequestText(prompt: []const u8) []const u8 {
     return std.mem.trim(u8, s, " \t\r\n");
 }
 
+fn isWordChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c);
+}
+
+fn containsWordPhraseIgnoreCase(haystack: []const u8, phrase: []const u8) bool {
+    if (phrase.len == 0 or haystack.len < phrase.len) return false;
+    var i: usize = 0;
+    while (i + phrase.len <= haystack.len) : (i += 1) {
+        if (!std.ascii.eqlIgnoreCase(haystack[i .. i + phrase.len], phrase)) continue;
+        const left_ok = i == 0 or !isWordChar(haystack[i - 1]);
+        const right_ok = i + phrase.len == haystack.len or !isWordChar(haystack[i + phrase.len]);
+        if (left_ok and right_ok) return true;
+    }
+    return false;
+}
+
+/// Returns true when the latest user request asks to check, recheck, verify,
+/// confirm, or look again at workspace evidence. Such prompts must retain
+/// compact read-only tools (`.retrieval`) rather than being stripped to zero
+/// tools under `.conversation`.
+pub fn isVerificationOrRecheckPrompt(prompt: []const u8) bool {
+    const clean = userRequestText(prompt);
+    if (clean.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(clean, "sure?")) return true;
+    if (findIgnoreCase(clean, "you sure?")) |pos| {
+        if (pos == 0 or !isWordChar(clean[pos - 1])) return true;
+    }
+    for ([_][]const u8{
+        "check",
+        "recheck",
+        "re-check",
+        "checking",
+        "rechecking",
+        "verify",
+        "reverify",
+        "verifying",
+        "confirm",
+        "reconfirm",
+        "confirming",
+        "look again",
+        "another look",
+        "search again",
+        "try again",
+        "are you sure",
+        "are you certain",
+    }) |cue| {
+        if (containsWordPhraseIgnoreCase(clean, cue)) return true;
+    }
+    return false;
+}
+
+/// Returns true for explicit verification/recheck prompts or short skeptical
+/// follow-ups sent in an ongoing multi-turn session.
+pub fn isFollowUpVerificationPrompt(prompt: []const u8, has_prior_turns: bool) bool {
+    if (isVerificationOrRecheckPrompt(prompt)) return true;
+    if (!has_prior_turns) return false;
+    const clean = userRequestText(prompt);
+    if (clean.len == 0) return false;
+    for ([_][]const u8{
+        "really?",
+        "again?",
+        "positive?",
+        "certain?",
+        "are you positive?",
+    }) |exact| {
+        if (std.ascii.eqlIgnoreCase(clean, exact)) return true;
+    }
+    if (containsWordPhraseIgnoreCase(clean, "are you positive")) return true;
+    return false;
+}
+
 pub fn classifierPrefersReadOnly(decision: Decision) bool {
     const result = decision.classification orelse return false;
     if (result.decisions.len == 0) return false;
@@ -204,17 +275,25 @@ pub fn selectRouteFromClassification(
         }
     }
     const selected = std.meta.stringToEnum(Route, decision.choice) orelse .unresolved;
+    const verification_promoted = selected == .conversation and isVerificationOrRecheckPrompt(effective_message);
+    const effective_selected: Route = if (verification_promoted) .retrieval else selected;
     if (chosen >= 0.65 and chosen - alternative >= 0.25) {
-        return .{ .route = selected, .reason = "choice_threshold_v1" };
+        return .{
+            .route = effective_selected,
+            .reason = if (verification_promoted) "verification_prompt_override_retrieval" else "choice_threshold_v1",
+        };
     }
-    const read_only_selected = selected == .conversation or selected == .retrieval;
+    const read_only_selected = effective_selected == .conversation or effective_selected == .retrieval;
     if (read_only_selected and
         chosen >= 0.55 and
         chosen - alternative >= 0.25 and
         work_prob <= 0.15 and
         !@import("realisation_selection.zig").hasBrowserTaskSignal(effective_message))
     {
-        return .{ .route = selected, .reason = "readonly_margin_threshold_v1" };
+        return .{
+            .route = effective_selected,
+            .reason = if (verification_promoted) "verification_prompt_override_retrieval" else "readonly_margin_threshold_v1",
+        };
     }
     return .{ .route = .unresolved, .reason = "uncertain_choice" };
 }
@@ -440,6 +519,12 @@ pub fn finalizeDecision(decision: *Decision, prompt: []const u8) bool {
         }
         return false;
     }
+    if (decision.route == .conversation and isVerificationOrRecheckPrompt(prompt)) {
+        decision.route = .retrieval;
+        if (decision.resolution == null) {
+            decision.reason = "verification_prompt_override_retrieval";
+        }
+    }
     if (decision.route == .retrieval and selection.hasBrowserTaskSignal(prompt)) {
         if (selection.classifyDeliverable(prompt)) |cap| {
             decision.capability = cap;
@@ -455,6 +540,20 @@ pub fn finalizeDecision(decision: *Decision, prompt: []const u8) bool {
         decision.route = .work;
         if (decision.resolution == null) {
             decision.reason = "unresolved_fallback_work";
+        }
+    }
+    return decision.route == .conversation or decision.route == .retrieval;
+}
+
+/// Apply post-resolution routing invariants with awareness of whether the
+/// session already has prior turns, ensuring verification follow-ups never
+/// drop read-only tools via `.conversation`.
+pub fn finalizeDecisionWithHistory(decision: *Decision, prompt: []const u8, has_prior_turns: bool) bool {
+    const read_only = finalizeDecision(decision, prompt);
+    if (read_only and decision.route == .conversation and isFollowUpVerificationPrompt(prompt, has_prior_turns)) {
+        decision.route = .retrieval;
+        if (decision.resolution == null) {
+            decision.reason = "verification_followup_override_retrieval";
         }
     }
     return decision.route == .conversation or decision.route == .retrieval;
@@ -816,4 +915,70 @@ test "selectRouteFromClassification accepts decisive read-only leans while keepi
         },
     };
     try std.testing.expectEqual(Route.unresolved, selectRouteFromClassification(uncertain_work, "Update the plan.").route);
+}
+
+test "verification and recheck prompts route to retrieval instead of zero-tool conversation" {
+    for ([_][]const u8{
+        "Double triple check",
+        "Double, tripple check",
+        "Are you sure? Check again",
+        "Can you verify that?",
+        "Please confirm against the workspace",
+        "Recheck the records",
+        "Re-check that file",
+        "Look again",
+        "Have another look",
+        "Search again",
+        "Sure?",
+        "You sure?",
+        "Are you sure",
+    }) |prompt| {
+        try std.testing.expect(isVerificationOrRecheckPrompt(prompt));
+        var decision: Decision = .{ .route = .conversation, .reason = "choice_threshold_v1" };
+        try std.testing.expect(finalizeDecision(&decision, prompt));
+        try std.testing.expectEqual(Route.retrieval, decision.route);
+        try std.testing.expectEqualStrings("verification_prompt_override_retrieval", decision.reason);
+    }
+
+    // Classifier .conversation choices on verification prompts are promoted directly.
+    const conv_choice = classification.Decision{
+        .question = "route",
+        .choice = "conversation",
+        .confidence = 0.82,
+        .probabilities = &.{
+            .{ .label = "conversation", .probability = 0.82 },
+            .{ .label = "retrieval", .probability = 0.10 },
+            .{ .label = "work", .probability = 0.04 },
+            .{ .label = "unresolved", .probability = 0.04 },
+        },
+    };
+    const picked = selectRouteFromClassification(conv_choice, "Double triple check");
+    try std.testing.expectEqual(Route.retrieval, picked.route);
+    try std.testing.expectEqualStrings("verification_prompt_override_retrieval", picked.reason);
+
+    // Short skeptical follow-ups promote only when the session has prior turns.
+    var first_turn_really: Decision = .{ .route = .conversation, .reason = "choice_threshold_v1" };
+    try std.testing.expect(finalizeDecisionWithHistory(&first_turn_really, "Really?", false));
+    try std.testing.expectEqual(Route.conversation, first_turn_really.route);
+
+    var followup_really: Decision = .{ .route = .conversation, .reason = "choice_threshold_v1" };
+    try std.testing.expect(finalizeDecisionWithHistory(&followup_really, "Really?", true));
+    try std.testing.expectEqual(Route.retrieval, followup_really.route);
+    try std.testing.expectEqualStrings("verification_followup_override_retrieval", followup_really.reason);
+
+    // Pure greetings, explanations, acknowledgements, and non-matching words stay .conversation.
+    for ([_][]const u8{
+        "Hello",
+        "Thanks!",
+        "Sure, thanks!",
+        "Explain what an NDA protects in two bullets.",
+        "Checkout the documentation overview",
+        "Explain checkbox accessibility",
+        "<thread_repo_status>Checked records earlier</thread_repo_status>\n\nHello",
+    }) |prompt| {
+        try std.testing.expect(!isVerificationOrRecheckPrompt(prompt));
+        var decision: Decision = .{ .route = .conversation, .reason = "choice_threshold_v1" };
+        try std.testing.expect(finalizeDecisionWithHistory(&decision, prompt, true));
+        try std.testing.expectEqual(Route.conversation, decision.route);
+    }
 }

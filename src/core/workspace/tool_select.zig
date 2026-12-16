@@ -389,7 +389,11 @@ pub fn isToolAllowedForRouteWithVaultHint(
 ) bool {
     const vault_hint = has_vault_login_hint or hasVaultLoginHint(prompt);
     const vault_shell = vault_hint and std.mem.eql(u8, tool_name, "shell");
-    return switch (route) {
+    const effective_route: routing.Route = if (route == .conversation and routing.isVerificationOrRecheckPrompt(prompt))
+        .retrieval
+    else
+        route;
+    return switch (effective_route) {
         .conversation => vault_shell,
         .retrieval => vault_shell or
             routing.readTool(tool_name) or
@@ -500,7 +504,11 @@ pub fn pruneForRouteWithVaultHint(
     advertised_functions: []const schemas.FunctionSchema,
 ) !PrunedTools {
     const vault_hint = has_vault_login_hint or hasVaultLoginHint(prompt);
-    if (route == .conversation and !vault_hint) {
+    const effective_route: routing.Route = if (route == .conversation and routing.isVerificationOrRecheckPrompt(prompt))
+        .retrieval
+    else
+        route;
+    if (effective_route == .conversation and !vault_hint) {
         return .{
             .advertised_names = &.{},
             .advertised_functions = &.{},
@@ -508,8 +516,8 @@ pub fn pruneForRouteWithVaultHint(
         };
     }
 
-    const prune_work = route == .work and (shouldPruneWorkCapabilityWithVaultHint(capability_id, prompt, vault_hint, required_tools) or isReadOnlyBrowserUrlLookupWorkWithVaultHint(capability_id, prompt, vault_hint, required_tools));
-    if (route == .unresolved or (route == .work and !prune_work)) {
+    const prune_work = effective_route == .work and (shouldPruneWorkCapabilityWithVaultHint(capability_id, prompt, vault_hint, required_tools) or isReadOnlyBrowserUrlLookupWorkWithVaultHint(capability_id, prompt, vault_hint, required_tools));
+    if (effective_route == .unresolved or (effective_route == .work and !prune_work)) {
         return .{
             .advertised_names = advertised_names,
             .advertised_functions = advertised_functions,
@@ -520,7 +528,7 @@ pub fn pruneForRouteWithVaultHint(
     var kept_names: std.ArrayList([]const u8) = .empty;
     errdefer kept_names.deinit(alloc);
     for (advertised_names) |name| {
-        if (isToolAllowedForRouteWithVaultHint(route, capability_id, prompt, vault_hint, required_tools, name)) {
+        if (isToolAllowedForRouteWithVaultHint(effective_route, capability_id, prompt, vault_hint, required_tools, name)) {
             try kept_names.append(alloc, name);
         }
     }
@@ -528,7 +536,7 @@ pub fn pruneForRouteWithVaultHint(
     var kept_functions: std.ArrayList(schemas.FunctionSchema) = .empty;
     errdefer kept_functions.deinit(alloc);
     for (advertised_functions) |func| {
-        if (isToolAllowedForRouteWithVaultHint(route, capability_id, prompt, vault_hint, required_tools, func.name)) {
+        if (isToolAllowedForRouteWithVaultHint(effective_route, capability_id, prompt, vault_hint, required_tools, func.name)) {
             try kept_functions.append(alloc, func);
         }
     }
@@ -905,4 +913,43 @@ test "tool_select keeps shell advertised when vault_login_hint is present" {
         "<personal_uploads>cv.pdf</personal_uploads>\n\nSign in to portal",
         cleaned_with_other,
     );
+}
+
+test "tool_select retains compact read-only tools for verification prompts even on conversation route" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const all_names = [_][]const u8{
+        "workspace_content",
+        "read_file",
+        "glob_files",
+        "grep_files",
+        "shell",
+        "write_file",
+        "edit_file",
+    };
+    var all_funcs: [all_names.len]schemas.FunctionSchema = undefined;
+    for (all_names, 0..) |name, i| {
+        all_funcs[i] = .{ .name = name, .description = name, .input_schema = .{} };
+    }
+
+    for ([_][]const u8{ "Double triple check", "Are you sure? Check again", "Please verify" }) |prompt| {
+        const res = try pruneForRoute(alloc, .conversation, null, prompt, &.{}, &all_names, &all_funcs);
+        try std.testing.expect(res.pruned);
+        try std.testing.expectEqual(@as(usize, 4), res.advertised_names.len);
+        inline for (.{ "workspace_content", "read_file", "glob_files", "grep_files" }) |kept| {
+            try std.testing.expect(containsName(res.advertised_names, kept));
+        }
+        inline for (.{ "shell", "write_file", "edit_file" }) |dropped| {
+            try std.testing.expect(!containsName(res.advertised_names, dropped));
+        }
+    }
+
+    // Pure greetings and conversational acknowledgements still prune to zero tools.
+    for ([_][]const u8{ "Hello!", "Sure, thanks!" }) |prompt| {
+        const res = try pruneForRoute(alloc, .conversation, null, prompt, &.{}, &all_names, &all_funcs);
+        try std.testing.expect(res.pruned);
+        try std.testing.expectEqual(@as(usize, 0), res.advertised_names.len);
+    }
 }
